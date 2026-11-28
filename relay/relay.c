@@ -59,7 +59,11 @@ enum {
     UDP_BUF_BYTES = 4 * 1024 * 1024,
     PSK_TAG_LEN = 4,
     GATED_ENTER_PPM = 5000,
-    GATED_EXIT_PPM = 2500
+    GATED_EXIT_PPM = 2500,
+    DUP_QUEUE_CAP = 64,
+    DUP_STEP_MS = 8,
+    DUP_SMALL_PAYLOAD = 600,
+    DUP_EARLY_BYTES = 8192
 };
 /* 2-byte network order length; zero = TCP EOF, 65535 = peer delivered our EOF. */
 enum { END_STREAM = 0, END_DELIVERED = 65535 };
@@ -110,7 +114,16 @@ static unsigned char psk_tag[PSK_TAG_LEN];
 static const char *psk_secret;
 static enum obfs_mode obfs_mode = OBFS_NONE;
 static uint8_t obfs_pad;
+static int dup_copies = 1;
 static struct obfs_ctx obfs;
+struct dup_slot {
+    int active;
+    uint32_t due_ms;
+    struct sockaddr_in peer;
+    int len;
+    unsigned char wire[MTU + OBFS_MAX_OVERHEAD];
+};
+static struct dup_slot dup_queue[DUP_QUEUE_CAP];
 static FILE *trace_file;
 static uint64_t tx_bytes, rx_bytes, tx_packets, rx_packets, rx_dropped_auth, app_read, app_written;
 
@@ -384,6 +397,44 @@ static socket_t open_socket(int type) {
     if (s != BAD_SOCKET && nonblocking(s)) { close_socket(s); return BAD_SOCKET; }
     return s;
 }
+static int should_dup_packet(const struct flow *f, const void *buf, size_t len) {
+    if (dup_copies <= 1 || len < sizeof(struct sscp_hdr)) return 0;
+    struct sscp_hdr hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    if (hdr.flags & (SSCP_FLAG_CONNECT | SSCP_FLAG_CONNECT_ACK | SSCP_FLAG_FIN))
+        return 1;
+    if (hdr.flags & SSCP_FLAG_DATA) {
+        uint16_t plen = ntohs(hdr.len);
+        if (plen < DUP_SMALL_PAYLOAD || f->from_tcp <= DUP_EARLY_BYTES)
+            return 1;
+    }
+    return 0;
+}
+static void schedule_dup_copies(const struct sockaddr_in *peer, const unsigned char *wire, int total) {
+    uint32_t now = sscp_now_time();
+    for (int copy = 1; copy < dup_copies; ++copy) {
+        for (int i = 0; i < DUP_QUEUE_CAP; ++i) {
+            if (dup_queue[i].active) continue;
+            dup_queue[i].active = 1;
+            dup_queue[i].due_ms = now + (uint32_t)(copy * DUP_STEP_MS);
+            dup_queue[i].peer = *peer;
+            dup_queue[i].len = total;
+            memcpy(dup_queue[i].wire, wire, (size_t)total);
+            break;
+        }
+    }
+}
+static void flush_dup_queue(void) {
+    if (dup_copies <= 1) return;
+    uint32_t now = sscp_now_time();
+    for (int i = 0; i < DUP_QUEUE_CAP; ++i) {
+        if (!dup_queue[i].active || SEQ_GT(dup_queue[i].due_ms, now)) continue;
+        int n = sendto(udp, (const char *)dup_queue[i].wire, dup_queue[i].len, 0,
+                       (struct sockaddr *)&dup_queue[i].peer, sizeof(dup_queue[i].peer));
+        if (n > 0) { tx_bytes += n; ++tx_packets; }
+        dup_queue[i].active = 0;
+    }
+}
 static int udp_send(void *user, const void *buf, size_t len) {
     struct flow *f = user;
     if (obfs_mode != OBFS_NONE) {
@@ -394,6 +445,8 @@ static int udp_send(void *user, const void *buf, size_t len) {
         int n = sendto(udp, (const char *)wire, total, 0,
                        (struct sockaddr *)&f->peer, sizeof(f->peer));
         if (n > 0) { tx_bytes += n; ++tx_packets; }
+        if (n == total && should_dup_packet(f, buf, len))
+            schedule_dup_copies(&f->peer, wire, total);
         return n == total ? (int)len : -1;
     }
     if (!psk_enabled) {
@@ -613,6 +666,7 @@ static int run(void) {
         }
         if (!server && FD_ISSET(listener, &reads)) accept_client();
         if (FD_ISSET(udp, &reads)) receive_datagrams();
+        flush_dup_queue();
         sscp_timer_process();
         for (int i = 0; i < MAX_FLOWS; ++i) {
             struct flow *f = &flows[i];
@@ -663,7 +717,7 @@ static void usage(void) {
     fprintf(stderr,
             "usage: sscp-relay client|server listen-ip port destination-ip port "
             "[aimd|prob|prob-gated|cubic|cubic-loss10] [--psk KEY] [--obfs dtls|tls] "
-            "[--pad 0..64] [--prob-span MS] [--prob-loss Q16] [--trace FILE]\n");
+            "[--pad 0..64] [--dup 1..3] [--prob-span MS] [--prob-loss Q16] [--trace FILE]\n");
 }
 int main(int argc, char **argv) {
     struct sockaddr_in local = {0};
@@ -693,6 +747,12 @@ int main(int argc, char **argv) {
             long v = strtol(argv[++i], &end, 10);
             if (!*argv[i] || *end || v < 0 || v > OBFS_MAX_PAD) { usage(); return 2; }
             obfs_pad = (uint8_t)v;
+        } else if (!strcmp(argv[i], "--dup")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v < 1 || v > 3) { usage(); return 2; }
+            dup_copies = (int)v;
         } else if (!strcmp(argv[i], "--prob-span")) {
             if (i + 1 >= argc) { usage(); return 2; }
             char *end = NULL;
