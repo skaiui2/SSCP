@@ -37,11 +37,16 @@ struct sscp_timer {
 #define SSCP_DUMP_HDR  0
 
 #define RETRANS_COUNT_MAX 1000
-#define SSCP_RTO_INIT (1000U * (SSCP_TICK_SCALE))
+#define SSCP_RTO_INIT (500U * (SSCP_TICK_SCALE))
 #define SSCP_RTO_MIN (200U * (SSCP_TICK_SCALE))
 #define SSCP_RTO_MAX (2000U * (SSCP_TICK_SCALE))
-#define RETRANS_RECO_MAX 1
-#define RETRANS_GAP_MAX  4
+#define RETRANS_RECO_MAX 4
+#define RETRANS_GAP_MAX  32
+#define SSCP_IW_SEGS     10U
+#define SSCP_SACK_BLOCKS 2
+#define SSCP_SACK_MAP_WORDS 2
+#define SSCP_ACK_BATCH_MAX  8U
+#define SSCP_ACK_DELAY_MS   (15U * (SSCP_TICK_SCALE))
 #ifndef SSCP_RECV_LIMIT
 #define SSCP_RECV_LIMIT (1 << 24)
 #endif
@@ -54,7 +59,9 @@ struct sscp_timer {
 #ifndef CWND_WIN_MAX
 #define CWND_WIN_MAX  (1 << 20)
 #endif
+#ifndef MTU
 #define MTU 1460
+#endif
 #define PERSIST_INTERVAL (200U * (SSCP_TICK_SCALE))
 #define SSCP_PACING_SHIFT 32U
 #define SSCP_GAIN_ONE_Q16 (1U << 16)
@@ -81,11 +88,18 @@ struct sscp_buf {
     uint32_t seq; // save it from hdr.
     uint64_t sent_time; // planned pacing send time, Q32.32 ticks
     uint64_t pacing_work_q32; // predicted next-RTT pacing work, Q32.32
+    uint32_t last_tx_time; // actual send/retransmit timestamp in ticks
     uint8_t dir:1;
     uint8_t retransmitted:1;
+    uint8_t sacked:1;
     uint8_t *data;
     uint32_t payload_off;
 };
+
+struct sscp_sack_block {
+    uint32_t start;
+    uint32_t end;
+} __attribute__((packed));
 
 struct sscp_hdr {
     uint32_t seq;
@@ -97,6 +111,8 @@ struct sscp_hdr {
     uint16_t cksum;
     uint16_t flags;
     uint32_t time_val;
+    struct sscp_sack_block sack_blk[SSCP_SACK_BLOCKS];
+    uint64_t sack_map[SSCP_SACK_MAP_WORDS];
 } __attribute__((packed));
 
 #define SSCP_FLAG_DATA  0x01
@@ -144,6 +160,10 @@ struct sscp_stream {
     struct sscp_timer t_hs;              // handshake retry timer
     struct sscp_timer t_fin;             // FIN retry timer
     struct sscp_timer t_pacing;          // pacing timer
+    struct sscp_timer t_ack;             // delayed/batched ACK timer
+    uint16_t ack_pending;
+    uint32_t ack_echo_time;
+    uint32_t last_ooo_seq;               // RFC 2018: most recently received OOO segment seq
 
     uint32_t dst_fd;                    // remote endpoint id
     uint32_t src_fd;                    // local endpoint id
@@ -200,11 +220,13 @@ struct sscp_stream {
     uint8_t dup_acks;                   // duplicate ACK counter
 
     uint8_t fr_active;
+    uint32_t sacked_bytes;
     uint32_t last_gap_rexmit_ack;
     uint8_t  last_gap_rexmit_valid : 1;
 
     uint32_t sent_cnt;
     uint32_t loss_cnt;
+    uint32_t rtx_cnt;                   // monotonic retransmitted segment counter
     uint32_t p_ema;
     uint32_t p;
 
