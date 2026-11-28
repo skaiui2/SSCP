@@ -377,7 +377,11 @@ static void sscp_timer_retrans_cb(void *arg)
         return;
     }
 
+#if SSCP_RTO_FAST_BACKOFF
+    uint32_t next_rto = ss->rto + (ss->rto >> 1);
+#else
     uint32_t next_rto = ss->rto * 2; 
+#endif
     if (next_rto > SSCP_RTO_MAX) 
         next_rto = SSCP_RTO_MAX; 
     ss->rto = next_rto;
@@ -1101,7 +1105,11 @@ static void sscp_update_rtt(struct sscp_stream *s)
     uint32_t rtt_sample = s->cc_on_rtt(s); 
     if (s->srtt == 0) {
         s->srtt       = rtt_sample;
+#if SSCP_RTO_FAST_BACKOFF
+        s->rttvar     = rtt_sample >> 3;
+#else
         s->rttvar     = rtt_sample >> 1;
+#endif
         s->rtt_jitter = 0;
         s->rto        = s->srtt + (s->rttvar << 2);
         if (s->rto < SSCP_RTO_MIN) s->rto = SSCP_RTO_MIN;
@@ -1138,12 +1146,27 @@ static inline void sscp_update_rtt_base(struct sscp_stream *ss)
 
     if (ss->rtt_base == 0) {
         ss->rtt_base = rtt;
+#if SSCP_RTT_BASE_EXPIRE_MS > 0
+        ss->rtt_base_ts = sscp_now_time();
+#endif
         return;
     }
 
+#if SSCP_RTT_BASE_EXPIRE_MS > 0
+    {
+        uint32_t now = sscp_now_time();
+        if (rtt <= ss->rtt_base ||
+            (uint32_t)(now - ss->rtt_base_ts) >=
+                (uint32_t)(SSCP_RTT_BASE_EXPIRE_MS * (SSCP_TICK_SCALE))) {
+            ss->rtt_base = rtt;
+            ss->rtt_base_ts = now;
+        }
+    }
+#else
     if (rtt < ss->rtt_base) {
         ss->rtt_base = rtt;
     }
+#endif
 }
 
 static inline void sscp_enter_recovery(struct sscp_stream *ss)
@@ -2604,7 +2627,8 @@ static void sscp_update_cwnd_fast(struct sscp_stream *ss,
 
             {
                 float g = x * x;
-                float excess = w - (float)MSS;
+                float cwnd_min = (float)(SSCP_CWND_MIN_SEGS * (uint32_t)MSS);
+                float excess = w - cwnd_min;
                 float acked_ratio;
                 float dec;
 
@@ -2633,8 +2657,8 @@ static void sscp_update_cwnd_fast(struct sscp_stream *ss,
         }
     }
 
-    if (w < (float)MSS)
-        w = (float)MSS;
+    if (w < (float)(SSCP_CWND_MIN_SEGS * (uint32_t)MSS))
+        w = (float)(SSCP_CWND_MIN_SEGS * (uint32_t)MSS);
 
     if (w > (float)CWND_WIN_MAX)
         w = (float)CWND_WIN_MAX;

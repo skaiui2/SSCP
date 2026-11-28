@@ -15,12 +15,17 @@ endif()
 add_executable(sscp-relay relay.c "${root}/test/common/real_clock.c")
 target_compile_definitions(sscp-relay PRIVATE
   MTU=1280
-  CWND_WIN_MAX=4194304
+  CWND_WIN_MAX=2097152
   RETRANS_GAP_MAX=24
   SSCP_ACK_BATCH_MAX=4U
   SSCP_ACK_DELAY_MS=8U
   SSCP_SACK_RTX_COOL_ENABLE=1
-  SSCP_RTO_LOSS_RECOVER_ENABLE=1)
+  SSCP_RTO_LOSS_RECOVER_ENABLE=1
+  SSCP_RTT_BASE_EXPIRE_MS=10000U
+  SSCP_CWND_MIN_SEGS=8U
+  SSCP_RTO_INIT=350U
+  SSCP_RTO_MAX=1000U
+  SSCP_RTO_FAST_BACKOFF=1)
 target_link_libraries(sscp-relay PRIVATE relay_libs)
 include(CTest)
 if(BUILD_TESTING)
