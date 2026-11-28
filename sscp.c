@@ -434,7 +434,7 @@ static void sscp_schedule_ack(struct sscp_stream *ss,
     }
     if (ss->ack_pending < UINT16_MAX)
         ss->ack_pending++;
-    if (immediate || ss->fr_active || ss->rcv_buf_q.rb_node != NULL ||
+    if (immediate || ss->fr_active ||
         ss->ack_pending >= SSCP_ACK_BATCH_MAX) {
         sscp_output_ack(ss, data_sh);
         return;
@@ -996,6 +996,7 @@ static void sscp_process_data(struct sscp_stream *s, struct sscp_buf *sb)
     {
         struct rb_node *pos = rb_first_greater(&s->rcv_buf_q, &sb->rb);
         struct rb_node *prev = NULL;
+        int new_hole = 1;
 
         if (pos)
             prev = rb_prev(pos);
@@ -1014,13 +1015,15 @@ static void sscp_process_data(struct sscp_stream *s, struct sscp_buf *sb)
                 sscp_buf_free(s, sb);
                 return;
             }
+            if (SEQ_EQ(seq, p_end))
+                new_hole = 0;
         }
-    }
 
-    // new out-of-order segment
-    rb_node_init(&sb->rb);
-    rb_insert_node(&s->rcv_buf_q, &sb->rb);
-    sscp_output_ack(s, sh);
+        // new out-of-order segment: immediate SACK on new hole, batch contiguous OOO
+        rb_node_init(&sb->rb);
+        rb_insert_node(&s->rcv_buf_q, &sb->rb);
+        sscp_schedule_ack(s, sh, new_hole || payload_len < MSS);
+    }
 }
 
 /*

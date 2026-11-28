@@ -40,8 +40,12 @@ struct sscp_timer {
 #define SSCP_RTO_INIT (500U * (SSCP_TICK_SCALE))
 #define SSCP_RTO_MIN (200U * (SSCP_TICK_SCALE))
 #define SSCP_RTO_MAX (2000U * (SSCP_TICK_SCALE))
+#ifndef RETRANS_RECO_MAX
 #define RETRANS_RECO_MAX 1
+#endif
+#ifndef RETRANS_GAP_MAX
 #define RETRANS_GAP_MAX  4
+#endif
 #define SSCP_SACK_MAX_WORDS 64U
 #ifndef SSCP_IW_SEGS
 #define SSCP_IW_SEGS     10U

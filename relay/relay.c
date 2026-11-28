@@ -103,6 +103,8 @@ static socket_t udp, listener = BAD_SOCKET;
 static int server;
 static uint32_t next_id;
 static enum relay_cc_mode cc_mode = RELAY_CC_AIMD;
+static uint32_t prob_span_ms = 100U;
+static uint32_t prob_loss_q16 = 8000U;
 static int psk_enabled;
 static unsigned char psk_tag[PSK_TAG_LEN];
 static const char *psk_secret;
@@ -427,13 +429,13 @@ static struct flow *new_flow(int id, struct sockaddr_in peer) {
         else if (cc_mode == RELAY_CC_CUBIC || cc_mode == RELAY_CC_CUBIC_LOSS10) base_cc = SSCP_CC_CUBIC;
         sscp_set_cc(id, base_cc);
         if (cc_mode == RELAY_CC_PROB) {
-            sscp_prob_configure(f->stream, 100, 8000);
+            sscp_prob_configure(f->stream, prob_span_ms, prob_loss_q16);
         } else if (cc_mode == RELAY_CC_CUBIC_LOSS10) {
             f->stream->cc_on_loss    = cubic_loss10_on_loss;
             f->stream->cc_on_timeout = cubic_loss10_on_timeout;
         } else if (cc_mode == RELAY_CC_PROB_GATED) {
             if (!ct_calibration.prob_beta_q16)
-                sscp_prob_configure(&ct_calibration, 100, 8000);
+                sscp_prob_configure(&ct_calibration, prob_span_ms, prob_loss_q16);
             f->native_ack = f->stream->cc_on_ack;
             f->stream->cc_on_ack      = gated_on_sender_ack;
             f->stream->cc_on_loss     = gated_on_loss;
@@ -660,7 +662,8 @@ static int run(void) {
 static void usage(void) {
     fprintf(stderr,
             "usage: sscp-relay client|server listen-ip port destination-ip port "
-            "[aimd|prob|prob-gated|cubic|cubic-loss10] [--psk KEY] [--obfs dtls|tls] [--pad 0..64] [--trace FILE]\n");
+            "[aimd|prob|prob-gated|cubic|cubic-loss10] [--psk KEY] [--obfs dtls|tls] "
+            "[--pad 0..64] [--prob-span MS] [--prob-loss Q16] [--trace FILE]\n");
 }
 int main(int argc, char **argv) {
     struct sockaddr_in local = {0};
@@ -690,6 +693,18 @@ int main(int argc, char **argv) {
             long v = strtol(argv[++i], &end, 10);
             if (!*argv[i] || *end || v < 0 || v > OBFS_MAX_PAD) { usage(); return 2; }
             obfs_pad = (uint8_t)v;
+        } else if (!strcmp(argv[i], "--prob-span")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v <= 0 || v > 10000) { usage(); return 2; }
+            prob_span_ms = (uint32_t)v;
+        } else if (!strcmp(argv[i], "--prob-loss")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v < 0 || v > 65536) { usage(); return 2; }
+            prob_loss_q16 = (uint32_t)v;
         } else if (!strcmp(argv[i], "--trace")) {
             if (i + 1 >= argc || !argv[i + 1][0]) { usage(); return 2; }
             trace_path = argv[++i];

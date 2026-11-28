@@ -13,7 +13,12 @@ else()
   target_link_libraries(relay_libs PUBLIC m)
 endif()
 add_executable(sscp-relay relay.c "${root}/test/common/real_clock.c")
-target_compile_definitions(sscp-relay PRIVATE MTU=1280 CWND_WIN_MAX=2097152)
+target_compile_definitions(sscp-relay PRIVATE
+  MTU=1280
+  CWND_WIN_MAX=4194304
+  RETRANS_GAP_MAX=24
+  SSCP_ACK_BATCH_MAX=4U
+  SSCP_ACK_DELAY_MS=8U)
 target_link_libraries(sscp-relay PRIVATE relay_libs)
 include(CTest)
 if(BUILD_TESTING)
