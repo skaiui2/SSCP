@@ -495,7 +495,7 @@ static void receive_datagrams(void) {
         if (!hdr.fd || hdr.fd > INT_MAX) continue;
         struct flow *f = flow_for_fd(hdr.fd);
         if (!f && server && hdr.flags == SSCP_FLAG_CONNECT && plen == (int)sizeof(hdr)
-            && !hdr.len && !in_checksum(payload, plen))
+            && !hdr.len && !sscp_checksum(payload, (size_t)plen))
             f = new_flow((int)hdr.fd, peer);
         if (!f || f->peer.sin_addr.s_addr != peer.sin_addr.s_addr || f->peer.sin_port != peer.sin_port)
             continue;
@@ -505,8 +505,7 @@ static void receive_datagrams(void) {
                 hashmap_get(&sscp_stream_map, (void *)(uintptr_t)f->id);
             if (s && s->state == SSCP_ESTABLISHED) {
                 uint32_t ack = ntohl(hdr.ack);
-                uint32_t sack = ntohl(hdr.sack);
-                if (ack == s->snd_una && sscp_sack_gap_valid(s, ack, sack)) {
+                if (ack == s->snd_una && (hdr.flags & SSCP_FLAG_SACK)) {
                     f->pending_hole = ack;
                     f->hole_pending = 1;
                 }
