@@ -18,7 +18,8 @@ target_compile_definitions(sscp-relay PRIVATE
   CWND_WIN_MAX=4194304
   RETRANS_GAP_MAX=24
   SSCP_ACK_BATCH_MAX=4U
-  SSCP_ACK_DELAY_MS=8U)
+  SSCP_ACK_DELAY_MS=8U
+  SSCP_SACK_RTX_COOL_ENABLE=1)
 target_link_libraries(sscp-relay PRIVATE relay_libs)
 include(CTest)
 if(BUILD_TESTING)

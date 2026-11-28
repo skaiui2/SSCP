@@ -46,6 +46,9 @@ struct sscp_timer {
 #ifndef RETRANS_GAP_MAX
 #define RETRANS_GAP_MAX  4
 #endif
+#ifndef SSCP_SACK_RTX_COOL_ENABLE
+#define SSCP_SACK_RTX_COOL_ENABLE 0
+#endif
 #define SSCP_SACK_MAX_WORDS 64U
 #ifndef SSCP_IW_SEGS
 #define SSCP_IW_SEGS     10U
@@ -96,6 +99,7 @@ struct sscp_buf {
     size_t len;
     uint32_t seq; // save it from hdr.
     uint32_t pkt_id;
+    uint32_t last_tx_time;
     uint64_t sent_time; // planned pacing send time, Q32.32 ticks
     uint64_t pacing_work_q32; // predicted next-RTT pacing work, Q32.32
     uint8_t dir:1;
