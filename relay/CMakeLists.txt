@@ -19,7 +19,8 @@ target_compile_definitions(sscp-relay PRIVATE
   RETRANS_GAP_MAX=24
   SSCP_ACK_BATCH_MAX=4U
   SSCP_ACK_DELAY_MS=8U
-  SSCP_SACK_RTX_COOL_ENABLE=1)
+  SSCP_SACK_RTX_COOL_ENABLE=1
+  SSCP_RTO_LOSS_RECOVER_ENABLE=1)
 target_link_libraries(sscp-relay PRIVATE relay_libs)
 include(CTest)
 if(BUILD_TESTING)

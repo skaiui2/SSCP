@@ -49,6 +49,9 @@ struct sscp_timer {
 #ifndef SSCP_SACK_RTX_COOL_ENABLE
 #define SSCP_SACK_RTX_COOL_ENABLE 0
 #endif
+#ifndef SSCP_RTO_LOSS_RECOVER_ENABLE
+#define SSCP_RTO_LOSS_RECOVER_ENABLE 0
+#endif
 #define SSCP_SACK_MAX_WORDS 64U
 #ifndef SSCP_IW_SEGS
 #define SSCP_IW_SEGS     10U
@@ -234,6 +237,7 @@ struct sscp_stream {
     uint8_t dup_acks;                   // duplicate ACK counter
 
     uint8_t fr_active;
+    uint8_t rto_active;
     uint32_t sacked_bytes;
 
     uint32_t sent_cnt;
@@ -252,6 +256,7 @@ struct sscp_stream {
 
     uint32_t ssthresh;
     uint32_t recover_seq;
+    uint32_t rto_recover_seq;
 
     uint32_t cubic_epoch_start; // CA epoch start timestamp (0 = inactive)
     uint32_t cubic_w_max;       // W_max before last loss reduction (bytes)

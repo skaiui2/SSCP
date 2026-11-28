@@ -362,6 +362,10 @@ static void sscp_timer_retrans_cb(void *arg)
     /* First RTO keeps SACKed state; second consecutive RTO clears it (RFC 2018). */
     sscp_rto_reset_snd_q(ss, ss->timeout_count >= 1);
     sscp_retransmit(ss);
+#if SSCP_RTO_LOSS_RECOVER_ENABLE
+    ss->rto_active = 1;
+    ss->rto_recover_seq = ss->snd_nxt;
+#endif
 
     ss->timeout_count++;
 
@@ -1368,6 +1372,49 @@ static int sscp_sack_mark_and_retransmit(struct sscp_stream *ss,
     return sent_frags;
 }
 
+#if SSCP_RTO_LOSS_RECOVER_ENABLE
+static int sscp_rto_continue(struct sscp_stream *ss)
+{
+    struct list_node *n;
+    struct sscp_buf *sb;
+    uint32_t limit;
+    uint32_t sent;
+
+    if (!ss->rto_active)
+        return 0;
+    if (SEQ_GEQ(ss->snd_una, ss->rto_recover_seq)) {
+        ss->rto_active = 0;
+        ss->rto_recover_seq = 0;
+        return 0;
+    }
+
+    limit = ss->cwnd / (uint32_t)MSS;
+    if (limit < 2U)
+        limit = 2U;
+    if (limit > 8U)
+        limit = 8U;
+
+    sent = 0;
+    for (n = ss->snd_q.next; n != &ss->snd_q; n = n->next) {
+        sb = container_of(n, struct sscp_buf, list);
+        if (SEQ_GEQ(sb->seq, ss->rto_recover_seq))
+            break;
+        if (sb->sacked || sb->retransmitted)
+            continue;
+
+        sb->retransmitted = 1;
+        ss->loss_cnt++;
+        ss->rtx_cnt++;
+        sscp_output_data(ss, sb);
+        sent++;
+        if (sent >= limit)
+            break;
+    }
+
+    return (int)sent;
+}
+#endif
+
 static int sscp_handle_sack(struct sscp_stream *ss,
                             const struct sscp_buf *sb_ack)
 {
@@ -1463,6 +1510,9 @@ static void sscp_process_ack(struct sscp_stream *ss,
 
     // New data ACKed
     if (SEQ_GT(ss->snd_una, old_una)) {
+#if SSCP_RTO_LOSS_RECOVER_ENABLE
+        rexmit_sent += sscp_rto_continue(ss);
+#endif
         ss->timeout_count = 0;
         ss->dup_acks = 0;
 
