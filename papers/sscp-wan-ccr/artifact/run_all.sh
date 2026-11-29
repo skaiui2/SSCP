@@ -28,8 +28,9 @@ LIB_SRCS=(
   "${REPO_ROOT}/lib/src/rbtree.c"
 )
 
-OUT_DIR="${SCRIPT_DIR}/repro_out"
+OUT_DIR="${SCRIPT_DIR}/repro_out_$(date +%Y%m%d_%H%M%S)_$$"
 mkdir -p "${OUT_DIR}"
+echo "Using fresh output directory: ${OUT_DIR}"
 
 echo "[1/5] Compiling & running Dynamic Bottleneck Responsiveness (~10s)..."
 gcc "${WAN_FLAGS[@]}" \
@@ -38,6 +39,7 @@ gcc "${WAN_FLAGS[@]}" \
   -o "${OUT_DIR}/dynamic_bottleneck"
 (cd "${OUT_DIR}" && ./dynamic_bottleneck)
 
+COMPARE_ARGS=("--repro-dir" "${OUT_DIR}")
 if [[ "${RUN_MATRIX}" == "1" ]]; then
   echo "[2/5] Compiling & running full 342-run Multi-Topology/Multi-Flow Matrix (~90s)..."
   gcc "${WAN_FLAGS[@]}" \
@@ -45,12 +47,13 @@ if [[ "${RUN_MATRIX}" == "1" ]]; then
     "${SCRIPT_DIR}/multiflow_matrix.c" "${LIB_SRCS[@]}" -lm \
     -o "${OUT_DIR}/multiflow_matrix"
   "${OUT_DIR}/multiflow_matrix" "${OUT_DIR}/virtual-multiflow-matrix-repro.csv"
+  COMPARE_ARGS+=("--require-matrix")
 else
   echo "[2/5] Skipping 342-run matrix (pass RUN_MATRIX=1 to execute all 342 runs)."
 fi
 
 echo "[3/5] Diffing freshly reproduced CSVs against archived data/..."
-python3 "${SCRIPT_DIR}/compare_repro.py"
+python3 "${SCRIPT_DIR}/compare_repro.py" "${COMPARE_ARGS[@]}"
 
 echo "[4/5] Verifying all paper tables directly from archived raw CSVs..."
 python3 "${PAPER_DIR}/verify_tables.py"
@@ -58,4 +61,4 @@ python3 "${PAPER_DIR}/verify_tables.py"
 echo "[5/5] Regenerating all 3 vector PDF figures from raw CSVs..."
 python3 "${PAPER_DIR}/build_figures.py"
 
-echo "DONE! Fresh simulation outputs match archived data/, and all tables/figures verified."
+echo "DONE! Fresh simulation outputs in ${OUT_DIR} match archived data/, and all tables/figures verified."

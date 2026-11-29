@@ -5,6 +5,13 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
+function Assert-LastExit {
+    param([string]$StepName)
+    if ($LASTEXITCODE -ne 0) {
+        throw "$StepName failed with exit code $LASTEXITCODE"
+    }
+}
+
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PaperDir  = Split-Path -Parent $ScriptDir
 if (-not $RepoRoot) {
@@ -24,8 +31,10 @@ if (-not $gcc) {
 if (-not $gcc) { throw "MinGW gcc not found in PATH or JetBrains toolchain." }
 $env:PATH = (Split-Path $gcc) + ";" + $env:PATH
 
-$OutDir = Join-Path $ScriptDir "repro_out"
+$RunStamp = Get-Date -Format "yyyyMMdd_HHmmss"
+$OutDir = Join-Path $ScriptDir ("repro_out_" + $RunStamp + "_" + $PID)
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+Write-Host "Using fresh output directory: $OutDir"
 
 $WanFlags = @(
     "-O3", "-std=c99",
@@ -45,25 +54,37 @@ $LibSrcs = @(
 
 Write-Host "[1/5] Compiling & running Dynamic Bottleneck Responsiveness using $RepoRoot..."
 & $gcc @WanFlags "$ScriptDir\dynamic_bottleneck.c" @LibSrcs -lws2_32 -lm -o "$OutDir\dynamic_bottleneck.exe"
+Assert-LastExit "Compiling dynamic_bottleneck.c"
 Push-Location $OutDir
-try { & "$OutDir\dynamic_bottleneck.exe" } finally { Pop-Location }
+try {
+    & "$OutDir\dynamic_bottleneck.exe"
+    Assert-LastExit "Running dynamic_bottleneck.exe"
+} finally {
+    Pop-Location
+}
 
+$CompareArgs = @("$ScriptDir\compare_repro.py", "--repro-dir", $OutDir)
 if ($RunMatrix) {
     Write-Host "[2/5] Compiling & running 342-run Multi-Topology/Multi-Flow Matrix (~90s)..."
     & $gcc @WanFlags "$ScriptDir\multiflow_matrix.c" @LibSrcs -lws2_32 -lm -o "$OutDir\multiflow_matrix.exe"
+    Assert-LastExit "Compiling multiflow_matrix.c"
     & "$OutDir\multiflow_matrix.exe" "$OutDir\virtual-multiflow-matrix-repro.csv"
+    Assert-LastExit "Running multiflow_matrix.exe"
+    $CompareArgs += "--require-matrix"
 } else {
     Write-Host "[2/5] Skipping 342-run matrix (pass -RunMatrix to re-run all 342 simulations)."
 }
 
 Write-Host "[3/5] Diffing freshly reproduced CSVs against archived data/..."
-python "$ScriptDir\compare_repro.py"
-if ($LASTEXITCODE -ne 0) { throw "Reproduced CSVs differed from archived data/!" }
+python @CompareArgs
+Assert-LastExit "compare_repro.py"
 
 Write-Host "[4/5] Verifying all paper tables from archived raw CSVs..."
 python "$PaperDir\verify_tables.py"
+Assert-LastExit "verify_tables.py"
 
 Write-Host "[5/5] Regenerating all 3 vector PDF figures from raw CSVs..."
 python "$PaperDir\build_figures.py"
+Assert-LastExit "build_figures.py"
 
-Write-Host "DONE! Fresh simulation outputs match archived data/, and all tables/figures verified."
+Write-Host "DONE! Fresh simulation outputs in $OutDir match archived data/, and all tables/figures verified."

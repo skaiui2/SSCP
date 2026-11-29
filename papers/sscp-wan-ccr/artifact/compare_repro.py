@@ -1,11 +1,12 @@
-"""Compare freshly reproduced CSVs in repro_out/ against archived data/ CSVs."""
+"""Compare freshly reproduced CSVs against archived data/ CSVs."""
+import argparse
 import csv
 import pathlib
 import sys
 
 ART_DIR = pathlib.Path(__file__).resolve().parent
 DATA_DIR = ART_DIR.parent / "data"
-REPRO_DIR = ART_DIR / "repro_out"
+DEFAULT_REPRO_DIR = ART_DIR / "repro_out"
 
 
 def compare_csv(repro_path: pathlib.Path, ref_path: pathlib.Path, tol: float = 1e-6) -> list:
@@ -32,6 +33,21 @@ def compare_csv(repro_path: pathlib.Path, ref_path: pathlib.Path, tol: float = 1
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Diff reproduced artifact CSVs against archived data/.")
+    parser.add_argument(
+        "--repro-dir",
+        type=pathlib.Path,
+        default=DEFAULT_REPRO_DIR,
+        help="Directory containing freshly reproduced CSV outputs (default: artifact/repro_out).",
+    )
+    parser.add_argument(
+        "--require-matrix",
+        action="store_true",
+        help="Fail if virtual-multiflow-matrix-repro.csv is missing instead of skipping it.",
+    )
+    args = parser.parse_args()
+    repro_dir = args.repro_dir.resolve()
+
     pairs = [
         ("dyn_100_8k_q256_loss15.csv", "dyn_100_8k_q256_loss15.csv"),
         ("dyn_100_8k_q64_loss15.csv", "dyn_100_8k_q64_loss15.csv"),
@@ -41,13 +57,13 @@ def main() -> int:
         ("dyn_100_8k_q256_loss10.csv", "dyn_100_8k_q256_loss10.csv"),
         ("dyn_100_8k_q64_loss10.csv", "dyn_100_8k_q64_loss10.csv"),
     ]
-    mat_repro = REPRO_DIR / "virtual-multiflow-matrix-repro.csv"
-    if mat_repro.exists():
+    mat_repro = repro_dir / "virtual-multiflow-matrix-repro.csv"
+    if args.require_matrix or mat_repro.exists():
         pairs.append(("virtual-multiflow-matrix-repro.csv", "virtual-multiflow-matrix-9062b8e.csv"))
 
     failures = 0
     for repro_name, ref_name in pairs:
-        rp = REPRO_DIR / repro_name
+        rp = repro_dir / repro_name
         ap = DATA_DIR / ref_name
         if not rp.exists():
             print(f"[FAIL] missing reproduced file: {rp}")
@@ -63,7 +79,7 @@ def main() -> int:
             print(f"[EXACT MATCH] {repro_name} == data/{ref_name}")
 
     if failures:
-        print(f"REPRODUCTION CHECK FAILED ({failures} file(s) differed).")
+        print(f"REPRODUCTION CHECK FAILED ({failures} file(s) missing or differed).")
         return 1
     print(f"ALL {len(pairs)} REPRODUCED CSV(s) MATCH ARCHIVED data/ EXACTLY.")
     return 0
