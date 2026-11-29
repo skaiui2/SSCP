@@ -1,0 +1,419 @@
+\documentclass[sigconf]{acmart}
+
+% ACM SIGCOMM CCR Short Paper (6 pages excluding references)
+\setcopyright{none}
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{microtype}
+
+\setlength{\emergencystretch}{1.5em}
+\setlength{\textfloatsep}{4pt plus 1pt minus 1pt}
+\setlength{\dbltextfloatsep}{5pt plus 1pt minus 1pt}
+\setlength{\abovecaptionskip}{2pt plus 0.5pt minus 0.5pt}
+\setlength{\belowcaptionskip}{0.5pt plus 0.5pt minus 0.5pt}
+
+\newtheorem{proposition}{Proposition}
+\newcommand{\logit}{\operatorname{logit}}
+\newcommand{\clip}{\operatorname{clip}}
+\newcommand{\clamp}{\operatorname{clamp}}
+\newcommand{\sscp}{\textsc{SSCP-PROB}}
+
+\begin{document}
+
+\title{\sscp: Probability-Driven Congestion Control and Low-Overhead Recovery for Lossy Intercontinental WANs}
+
+\author{Skai Uijing}
+\affiliation{%
+  \institution{Independent Researcher}
+  \country{China}
+}
+\email{skaiuijing@gmail.com}
+
+\begin{abstract}
+Lossy intercontinental WANs ($200$--$300$\,ms RTT, $10$--$25\%$ end-to-end loss, sub-$1500$\,B path MTUs) collapse TCP CUBIC ($<0.2$\,Mbit/s), drive deployed mKCP into $3\times$--$7.6\times$ IP traffic amplification, and stall Linux~5.15 BBRv1 under heavy bursts. We present \sscp{}, a reliable transport that decouples congestion inference from loss recovery by unifying queueing delay and EWMA retransmission cost into a two-anchor completion-time score driving a Schmitt-trigger window oscillator, backed by five WAN recovery mechanisms. On live US-West$\leftrightarrow$China cellular paths ($5 \times 20$\,MiB MTU-1280 showdown, kernel \texttt{iptables} IP accounting), \sscp{} completes all $5$ transfers using $74.6\%$ fewer total IP bytes than mKCP ($163.7$ vs.\ $644.6$\,MB) at higher median goodput ($11.46$ vs.\ $5.74$\,Mbit/s; peak $29.3$\,Mbit/s across evening pools) while outperforming MTU-matched Linux BBRv1 and CUBIC. In controlled dynamic-bottleneck and 342-run matrices, \sscp{} is first observed in \texttt{DEC} within $+1$--$3$\,s on three $5\times$-drop regimes ($+14.0$\,s on shallow $q=64$ at $15\%$ loss) under constant $10$--$15\%$ injected loss, and sustains $0.96$--$1.00$ homogeneous Jain fairness for $2$--$4$ flows ($0.88$--$0.99$ for $8$ flows).
+\end{abstract}
+
+\begin{CCSXML}
+<ccs2012>
+ <concept>
+  <concept_id>10003033.10003039.10003040</concept_id>
+  <concept_desc>Networks~Transport protocols</concept_desc>
+  <concept_significance>500</concept_significance>
+ </concept>
+</ccs2012>
+\end{CCSXML}
+\ccsdesc[500]{Networks~Transport protocols}
+
+\keywords{congestion control, lossy intercontinental WANs, completion-time log-odds, nonlinear hysteresis, SACK recovery, wire amplification}
+
+\maketitle
+\pagestyle{plain}
+
+% ============================================================
+\section{Introduction}
+\label{sec:intro}
+
+Transcontinental consumer and overlay traffic increasingly traverses long propagation delays ($200$--$300$\,ms), congested peering edges with bursty policing, asymmetric cellular last hops, and reduced path MTUs ($\le 1400$\,B). Measuring live US-West$\leftrightarrow$China cellular paths during evening peak (where end-to-end observed loss reaches $15$--$25\%$, mixing policing, wireless, and transit drops) exposes a structural trilemma across deployed transports:
+\begin{enumerate}
+  \item \textbf{Loss-based TCP collapses.} Because Reno and CUBIC~\cite{jacobson1988,ha2008cubic,rfc9438} treat every loss as congestion and slash \texttt{cwnd} multiplicatively, evening-peak goodput over a $20$\,MiB encrypted transfer falls to $0.00$--$0.25$\,Mbit/s even after clamping TCP MSS to avoid fragmentation.
+  \item \textbf{Aggressive UDP overlays incur severe wire amplification.} Deployed mKCP~\cite{kcp} tunnels (configured in production with \texttt{congestion=true}, $100$\,MB/s capacity settings, default \texttt{mtu=1350}, \texttt{tti=50}\,ms) sustain high-loss transfers only at $2.67\times$--$7.61\times$ IP-layer wire amplification ($56$--$160$\,MB on the wire per $20$\,MiB payload), dropping to $5.3$--$5.9$\,Mbit/s medians during heavy evening loss while burning $6.9\times$--$7.6\times$ IP traffic.
+  \item \textbf{Linux BBRv1 remains vulnerable to heavy WAN loss bursts.} Even after clamping TCP MSS to match \texttt{MTU=1280} (eliminating default-MSS PMTUD blackholes on $1400$\,B cellular paths), heavy evening loss bursts stall kernel Linux~5.15 BBRv1~\cite{cardwell2016bbr} ($0/5$ completions, $0.26$\,Mbit/s mean in our 5-round heavy-loss showdown).
+\end{enumerate}
+
+\paragraph{Design Stance} Motivated in part by RFC~9743~\cite{rfc9743} (§5.2.1)---which clarifies that strict Reno/CUBIC friendliness is not a requirement for new congestion controllers---\sscp{} is \emph{not} designed to reproduce loss-based TCP's square-root collapse ($<0.2$\,Mbit/s) on high-loss intercontinental paths. Rather than claiming general-purpose TCP replacement or full RFC~9743 Internet-wide deployment qualification, its goal is to decouple \emph{congestion inference} from \emph{loss recovery}: tolerating high ambient loss when capacity is available, while re-establishing closed-loop \emph{congestion responsiveness} and low-overhead delivery whenever bottleneck capacity shrinks.
+
+We design, analyze, implement, and deploy \sscp{} on live transcontinental Internet paths, making four contributions:
+\begin{itemize}
+  \item \textbf{Completion-time congestion scoring and hysteretic control (\S\ref{sec:cc}).} \sscp{} converts estimated packet loss into an equivalent retransmission time cost, uniting queueing delay and loss inside one completion-time residual mapped via two physical anchors $(L, p_0)$ into a Bayesian-inspired congestion score $q_t = \sigma(\gamma + \beta d_t) \in (0,1)$. A Schmitt-trigger oscillator over $[0.4, 0.6]$ drives smooth window growth and geometric contraction with no-op loss/timeout hooks. We characterize the operating midpoint, hysteresis band, and exact fixed-signal per-ACK branch non-expansiveness ($0.7 \le F_D'(w) \le 1$).
+  \item \textbf{Closing the simulation-to-WAN recovery gap (\S\ref{sec:recovery}).} Live deployment exposed five transport failure modes resolved via: (i)~single-field delayed-ACK hold deduction ($0.0$\,ms RTT bias); (ii)~contiguous out-of-order (OOO) SACK batching (paired with S1 tuning, observed evening median uplink IP dropped $5.04 \to 1.61$\,MB); (iii)~cooldown-gated secondary SACK fast retransmit (S2 release observed evening median goodput $9.77 \to 14.13$\,Mbit/s); (iv)~RTO partial-ACK tail recovery (controlled $200$\,ms tail blackout: $9{,}844 \to 606$\,ms, $16.2\times$ faster than SSCP's original single-packet RTO baseline); and (v)~staggered small-packet redundancy (\texttt{--dup 3}) cutting live HTTP~204 latency $>2\times$ at $+0.08\%$ bulk overhead.
+  \item \textbf{Real transcontinental WAN evaluation (\S\ref{sec:wan}).} With exact VPS kernel \texttt{iptables} IP accounting over interleaved $20$\,MiB encrypted transfers, \sscp{} delivers $11.5$--$24.3$\,Mbit/s evening medians ($29.3$\,Mbit/s peak, $38.6$\,Mbit/s off-peak) at $1.26\times$--$1.44\times$ median $A_{\mathrm{delivered}}$---completing $5/5$ MTU-1280 heavy-loss rounds using $74.6\%$ fewer total IP bytes than mKCP ($163.7$ vs.\ $644.6$\,MB) at $11.46$ vs.\ $5.74$\,Mbit/s median speed, while outperforming MTU-matched Linux~5.15 BBRv1 and CUBIC.
+  \item \textbf{Congestion responsiveness, CI, and 342-run matrix (\S\ref{sec:wan}--\ref{sec:matrix}).} Controlled dynamic-bottleneck tests ($50 \!\to\! 10 \!\to\! 50$\,Mbit/s and $100 \!\to\! 20 \!\to\! 100$\,Mbit/s at $250$\,ms under constant $10$--$15\%$ injected loss, $0.5$\,s sampling, seed~1) confirm \texttt{DEC} backoff across all four regimes (first observed in \texttt{DEC} at $+1$--$3$\,s on three regimes, $+14.0$\,s on shallow $q=64$ at $15\%$ loss), smooth geometric contraction, and $+0.5$\,s recovery. Across an 80-environment CI suite ($400/400$ PASS) and a 342-run matrix, \sscp{} reaches up to $105.2\times$ same-stack CUBIC goodput at $20\%$ loss and $0.96$--$1.00$ homogeneous Jain fairness for $2$--$4$ flows.
+\end{itemize}
+
+% ============================================================
+\section{Probability-Driven Congestion Control}
+\label{sec:cc}
+
+\subsection{Unified Completion-Time Log-Odds Score}
+Let $H_0$ denote an uncongested lossy path (ambient loss $p_0$) and $H_1$ a congested state ($p_C > p_0$ or growing queue). Under binomial loss models $K \mid H_k \sim \mathrm{Binomial}(N, p_k)$ with $\hat p = K/N$ and conditionally independent exponential-tail queueing delay $d^{(r)}$, the posterior log-odds $z = \ln\frac{\pi_1}{\pi_0} + \ln\frac{p(\mathbf{y}\mid H_1)}{p(\mathbf{y}\mid H_0)}$ is affine in both signals:
+\begin{equation}
+  z = \gamma + \alpha \hat p + \beta d^{(r)} = \gamma + \beta\bigl(d^{(r)} + \hat p\, T_R\bigr),
+  \qquad q = \sigma(z) = \frac{1}{1+e^{-z}},
+  \label{eq:logodds}
+\end{equation}
+where $T_R := \alpha/\beta$ converts loss probability into an equivalent retransmission completion-time cost. The central modeling idea is projecting heterogeneous delay and loss evidence into a \emph{single physical completion-time variable}. Because $(\gamma, \beta, T_R)$ are anchored by engineering parameters rather than fitted to labeled congestion traces, the implemented $q_t \in (0,1)$ acts as a \emph{Bayesian-inspired normalized congestion likelihood score} rather than a statistically calibrated posterior probability.
+
+\sscp{} computes~\eqref{eq:logodds} inside its per-ACK RTT filter in $O(1)$ state. Every $N_p = 32$ transmitted segments (\texttt{P\_WND}), the sender settles $\hat p_{\mathrm{blk}} = \mathrm{loss\_cnt}/\mathrm{sent\_cnt}$ (Q16.16)---directly measuring the retransmission fraction among transmission attempts---and updates a slow EWMA $\hat p_t = \frac{31}{32}\hat p_{t-1} + \frac{1}{32}\hat p_{\mathrm{blk}}$. On each valid ACK with raw RTT sample $r_t$, \sscp{} forms the effective completion-time sample
+\begin{equation}
+  r_t^{\mathrm{eff}} = r_t + \hat p_t\, T_{\mathrm{RTO,min}},
+  \label{eq:eff-rtt}
+\end{equation}
+with $T_{\mathrm{RTO,min}} = 200$\,ms, and feeds $r_t^{\mathrm{eff}}$ into the RFC~6298~\cite{rfc6298} $\frac{7}{8}$--$\frac{1}{8}$ smoother to obtain $\mathrm{SRTT}_t$. Separately, $r_{\min}$ tracks minimum \emph{raw} $r_t$ so retransmission cost never corrupts propagation delay. Because cellular routing shifts can strand a stale off-peak $r_{\min}$ $60$--$90$\,ms below the current baseline on long-lived flows, \sscp{} refreshes $r_{\min}$ whenever $r_t \le r_{\min}$ or its age exceeds $T_{\mathrm{exp}} = 10$\,s (\texttt{SSCP\_RTT\_BASE\_EXPIRE\_MS}), reflecting the classic delay-estimator trade-off between adapting to long-term propagation shifts and sensitivity to strictly stationary queues persisting past $10$\,s.
+
+The completion-time residual, score, and smoothed score are then
+\begin{equation}
+  d_t = [\mathrm{SRTT}_t - r_{\min}]_+,\;
+  q_t = \sigma(\gamma + \beta d_t),\;
+  \bar q_t = \tfrac{7}{8}\bar q_{t-1} + \tfrac{1}{8} q_t.
+  \label{eq:residual}
+\end{equation}
+
+\subsection{Two-Point Anchor Calibration}
+Rather than exposing opaque control gains, \texttt{sscp\_prob\_configure} $(L, p_0)$ sets $(\gamma, \beta)$ from two interpretable physical quantities: operating delay span $L > 0$ (ms) and ambient baseline loss $p_0 \in [0, 1]$. Setting $d_{\min} = p_0 T_{\mathrm{RTO,min}}$ and anchoring $q(d_{\min}) = 0.2$ and $q(d_{\min} + L) = 0.8$ yields
+\begin{equation}
+  \beta = \frac{\logit(0.8) - \logit(0.2)}{L} = \frac{2\ln 4}{L}, \qquad
+  \gamma = -\ln 4 - \beta\, d_{\min}.
+  \label{eq:calib}
+\end{equation}
+All log-odds math runs in Q16.16 fixed point ($\logit(0.8)-\logit(0.2) = 181{,}704$). Our recommended WAN profile \texttt{prob-100-8k} ($L=100$\,ms, $p_0=8192/65536=12.5\%$) yields $d_{\min}=25$\,ms, $\beta_{\mathrm{Q16}}=1817$, $\gamma_{\mathrm{Q16}}=-136{,}277$ (and $d_{\min}=24$\,ms, $\gamma_{\mathrm{Q16}}=-134{,}460$ for $p_0=8000/65536$ in our 342-run matrix).
+
+\subsection{Schmitt-Trigger Nonlinear Window Actuation}
+\label{subsec:hysteresis}
+Single-threshold delay controllers chatter under WAN jitter. \sscp{} runs a two-phase Schmitt-trigger oscillator between $q_L = 0.4$ and $q_H = 0.6$: $\mathrm{INC} \to \mathrm{DEC}$ fires at $q_t \ge q_H$ (latching $\mathrm{ssthresh} \leftarrow \min(\mathrm{ssthresh}, w_t)$ only if $\bar q_t \ge q_H$ as well, avoiding jitter-triggered slow-start exits), and $\mathrm{DEC} \to \mathrm{INC}$ fires at $q_t \le q_L$.
+
+To preserve non-vanishing restoring force across $[q_L, q_H]$, we place branch virtual zeros at a $\lambda = 2$ logit expansion:
+\begin{equation}
+  q_{\mathrm{inc}}^* = \sigma\bigl(2\logit(0.6)\bigr) = \tfrac{9}{13}, \quad
+  q_{\mathrm{dec}}^* = \sigma\bigl(2\logit(0.4)\bigr) = \tfrac{4}{13}.
+\end{equation}
+Let $b_t$ be newly cumulatively ACKed bytes, $M$ be MSS, $w_t = \mathrm{cwnd}$, and $w_{\min} = c_{\min} M$ ($c_{\min}=1$ core, $c_{\min}=8$ WAN relay so SACK keeps the pipe clocked under bursts). In $\mathrm{INC}$, with $x_I = \clip(q_t / q_{\mathrm{inc}}^*, 0, 1)$ and $\phi_I(q_t) = 1 - x_I^2$:
+\begin{equation}
+  w_{t+1} = w_t + \max\!\bigl(1,\ \phi_I(q_t)\, \Delta_I(w_t, b_t)\bigr),
+  \label{eq:inc}
+\end{equation}
+where $\Delta_I(w_t, b_t) = b_t$ for $w_t < \mathrm{ssthresh}$ (probability-weighted slow start paired with predicted-work pacing) and $\Delta_I(w_t, b_t) = M b_t / w_t$ for $w_t \ge \mathrm{ssthresh}$ (congestion avoidance). In $\mathrm{DEC}$, with $q_{\mathrm{dec}} = \max(\bar q_t, q_t)$, $x_D = \clip\!\bigl(\frac{q_{\mathrm{dec}} - q_{\mathrm{dec}}^*}{1 - q_{\mathrm{dec}}^*}, 0, 1\bigr)$, $g(q_{\mathrm{dec}}) = x_D^2$, and $k_{\mathrm{dec}} = 0.3$:
+\begin{equation}
+  w_{t+1} = w_t - k_{\mathrm{dec}}\, g(q_{\mathrm{dec}})\, (w_t - w_{\min}) \cdot \min\!\left(1,\, \frac{b_t}{w_t}\right),
+  \label{eq:dec}
+\end{equation}
+clamped to $[w_{\min}, W_{\max}]$ ($W_{\max}=2$\,MiB in WAN relay). Crucially, \texttt{cc\_on\_loss} and \texttt{cc\_on\_timeout} are intentional no-ops, and partial ACKs during SACK recovery continue calling~\eqref{eq:inc}--\eqref{eq:dec}. Thus random loss never halves \texttt{cwnd}, while sustained queueing or loss drives $q_t \ge q_H$ and engages smooth backoff~\eqref{eq:dec}.
+
+\subsection{Operating Midpoint and Branch Properties}
+\begin{proposition}[Operating Midpoint and Hysteresis Band]
+\label{prop:eq}
+Under~\eqref{eq:calib}, the score midpoint $q(d^*) = 0.5$ and Schmitt switching thresholds $q(d_L)=0.4$, $q(d_H)=0.6$ satisfy
+\[
+  d^* = d_{\min} + \tfrac{1}{2}L, \qquad
+  d_{L,H} = d^* \mp \frac{\ln(3/2)}{2\ln 4}\, L \approx d^* \mp 0.1462\, L.
+\]
+\end{proposition}
+\begin{proof}
+Setting $\gamma + \beta d^* = 0$ via~\eqref{eq:calib} gives $d^* = -\gamma/\beta = d_{\min} + L/2$. Solving $\beta(d_{H,L} - d^*) = \pm\ln(3/2)$ yields $d_{L,H} = d^* \mp \frac{\ln(3/2)}{2\ln 4} L$.
+\end{proof}
+
+Note that $d^*$ is the calibrated center of the hysteresis band rather than a static fixed point ($\phi_I(0.5)\!\approx\!0.478\!>\!0$ in $\mathrm{INC}$ and $g(0.5)\!\approx\!0.077\!>\!0$ in $\mathrm{DEC}$, so the controller actively oscillates across $[d_L, d_H]$). In quasi-steady state ($d_t \approx d_{\mathrm{queue}} + \hat p T_{\mathrm{RTO,min}}$), entering $\mathrm{DEC}$ reduces to the intuitive excess-cost criterion $d_{\mathrm{queue}} + (\hat p - p_0) T_{\mathrm{RTO,min}} \ge 0.6462\, L$. Proposition~\ref{prop:eq} directly explains our parameter contrast (\S\ref{sec:wan}): \texttt{prob-100-8k} ($L=100$\,ms, $p_0=12.5\%$) sets $[d_L, d^*, d_H] = [60.4, 75.0, 89.6]$\,ms, actively bounding queues, whereas over-relaxed \texttt{prob-200-16k} ($L=200$\,ms, $p_0=25\%$) pushes $d_H = 179.2$\,ms, suppressing \texttt{DEC} ($0.0\%$).
+
+\begin{proposition}[Invariance and Fixed-Signal Branch Non-Expansiveness]
+\label{prop:contract}
+In the continuous-window model~\eqref{eq:inc}--\eqref{eq:dec} (prior to integer byte truncation and the $1$\,B CA floor), any sequence $(q_t, b_t)$ preserves $w_t \in [w_{\min}, W_{\max}]$. Holding the input signal $(q_t, b_t)$ fixed with $b_t \le w_t$:
+(i)~in CA, $F_I(w) = w + \phi_I M b_t / w$ satisfies $F_I'(w) = 1 - \phi_I M b_t / w^2 \in [0, 1]$ for $w \ge \sqrt{M b_t}$;
+(ii)~in $\mathrm{DEC}$, $F_D(w) = w - c (w - w_{\min})(b_t/w)$ with $c = k_{\mathrm{dec}} g(q_{\mathrm{dec}}) \in [0, 0.3]$ satisfies $F_D'(w) = 1 - c\, b_t w_{\min}/w^2 \in [0.7, 1]$;
+(iii)~setting $u_i := w_i - w_{\min}$, consecutive per-ACK $\mathrm{DEC}$ updates satisfy the exact geometric product $u_m = u_0 \prod_{i=0}^{m-1}(1 - c_i b_i / w_i)$ (with aggregated single-RTT approximation $w_{n+1} - w_{\min} \approx (1 - c)(w_n - w_{\min})$ for $\sum b_i \approx w_n$).
+\end{proposition}
+\begin{proof}
+Invariance follows from clamping and $c \le 0.3 < 1$. Differentiating $F_I$ yields $1 - \phi_I M b_t/w^2 \in [0,1]$. Writing $F_D(w) = w - c b_t + c b_t w_{\min}/w$ gives $F_D'(w) = 1 - c b_t w_{\min}/w^2 \in [1-c, 1] \subseteq [0.7, 1]$ since $b_t, w_{\min} \le w$. Subtracting $w_{\min}$ from~\eqref{eq:dec} gives $u_{i+1} = u_i(1 - c_i b_i/w_i)$, yielding the product form and its single-step approximation at $b_i = w_i$.
+\end{proof}
+
+Proposition~\ref{prop:contract} establishes boundedness and local fixed-signal non-expansiveness of the actuation maps (distinct from full delayed-RTT closed-loop stability, which depends on feedback coupling $c(q(w))$; backoff and recovery across tested bottleneck shifts are observed empirically in \S\ref{sec:eval}).
+
+% ============================================================
+\section{Closing the Simulation-to-WAN Recovery Gap}
+\label{sec:recovery}
+
+Deploying \sscp{} over live US-West$\leftrightarrow$China cellular links (wrapped in a zero-dependency UDP relay providing SHA-256 directional keys, ChaCha20-Poly1305 AEAD, DTLS~1.2 outer headers, random padding, and a 64-bit replay bitmap; \texttt{MTU=1280} keeping IP packets $\le 1342$\,B below the $1400$\,B cellular Path MTU) exposed five production failure modes invisible in standard simulations.
+
+\subsection{30-Byte Header and Single-Field Hold Deduction}
+Compacting \texttt{sscp\_hdr} from $58$\,B to $30$\,B with an optional \texttt{SSCP\_FLAG\_SACK} extension ($6$\,B descriptor plus $1$--$64$ 32-bit packet-ID bitmap words, covering $2{,}048$ in-flight packets) cuts fixed overhead and handles multi-hole losses. Adding RFC~5681~\cite{rfc5681} delayed ACKs ($2{:}1$, $\le 4$\,ms core; $4{:}1$, $\le 8$\,ms WAN) initially introduced $+4$\,ms RTT inflation, triggering false HyStart exits on $200$\,ms links ($14.60 \to 22.58$\,s). Rather than adding a separate ACK-delay wire field as in QUIC~\cite{rfc9000}, the receiver records arrival time $t_{\mathrm{rx}}$ and advances the single echoed 32-bit \texttt{time\_val} by its clamped local hold duration upon delayed-ACK firing:
+\begin{equation}
+  t_{\mathrm{echo}}' = t_{\mathrm{echo}} + \min\bigl(t_{\mathrm{now}} - t_{\mathrm{rx}},\ \mathrm{SSCP\_ACK\_DELAY\_MS}\bigr).
+  \label{eq:hold}
+\end{equation}
+The sender computes $r_t = t_{\mathrm{now}} - t_{\mathrm{echo}}'$ unchanged, achieving $0.0$\,ms RTT bias ($200.0/200.0$\,ms SRTT) with zero extra header bytes.
+
+\subsection{Contiguous OOO SACK Batching}
+At $15$--$25\%$ downlink loss, \texttt{rcv\_buf\_q} is nearly always non-empty; firing an immediate SACK per OOO packet drove median total uplink IP bytes to $5.04$\,MB per $20$\,MiB download ($1.08{:}1$ DL:UL packet ratio), stressing asymmetric cellular uplinks. Restricting immediate SACKs in \texttt{sscp\_process\_data} to state transitions---opening a new hole (\texttt{new\_hole}), filling a hole (\texttt{filled\_hole}), or short segments ($<M$)---while batching contiguous OOO packets up to $4{:}1$ (deployed in S1 \texttt{e9d8ad8} alongside \texttt{RETRANS\_GAP\_MAX=24} and build window/delay tuning) coincided with median evening uplink IP traffic dropping from $5.04$ to $1.61$\,MB and DL:UL packet ratio rising to $3.36{:}1$.
+
+\subsection{Cooldown-Gated Secondary SACK Retransmit}
+Single-shot SACK retransmit forbids re-retransmitting a marked segment until RTO; at $20\%$ loss, $1/5$ of fast retransmits drop again, forcing $500$--$2000$\,ms RTO stalls. Inspired by time-based loss detection such as RACK-TLP~\cite{rfc8985} but tailored for low-state repeat-drop recovery on high-loss paths, \texttt{SSCP\_SACK\_RTX\_COOL\_ENABLE} tracks \texttt{last\_tx\_time} per \texttt{sscp\_buf} and allows secondary SACK retransmit after a jitter-safe cooldown:
+\begin{equation}
+  t_{\mathrm{cool}} = \clamp\!\bigl(\mathrm{SRTT} + 2\sigma_r + \delta_{\mathrm{ack}},\ \mathrm{SRTT} + \delta_{\mathrm{ack}},\ \mathrm{RTO} + \delta_{\mathrm{ack}}\bigr),
+  \label{eq:cool}
+\end{equation}
+where $\sigma_r = \mathrm{RTTVAR}$. In our S2 WAN release (\texttt{dd53ac8}) adding this mechanism, observed evening median goodput increased from $9.77$ to $14.13$\,Mbit/s ($+44.6\%$ vs.\ S1) at $1.329\times$ median $A_{\mathrm{delivered}}$.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.87\textwidth]{figures/fig1_wan_pareto_ablation.pdf}
+  \caption{Real transcontinental US-West$\leftrightarrow$China cellular WAN ($20$\,MiB encrypted transfers, kernel \texttt{iptables} IP accounting). (a)~Goodput vs.\ $A_{\mathrm{delivered}}$ across interleaved evening runs: \sscp{} sustains high speed near $1.3\times$ overhead while deployed mKCP reaches $3\times$--$7.6\times$ wire amplification and Linux BBRv1/CUBIC stall under heavy bursts. (b)~4-stage WAN release progression (computed directly from archived CSVs across evening builds S0$\to$S3), tracking median goodput $8.36 \to 24.34$\,Mbit/s and median total uplink IP bytes $5.04 \to 1.24$\,MB.}
+  \Description{Two-panel figure showing real transcontinental WAN scatter of goodput versus delivered IP wire amplification for SSCP-PROB, mKCP, Linux TCP BBR-1280, and Linux TCP CUBIC-1280, alongside a 4-stage WAN release progression bar chart.}
+  \label{fig:wan-pareto}
+\end{figure*}
+
+\subsection{RTO Partial-ACK Tail Recovery}
+Evening transfers occasionally stalled at $99.8\%$ completion ($\sim 35$\,KB remaining). Injecting a controlled $200$\,ms tail blackout ($28$--$30$ lost packets at $0\%$ random loss) showed why: without trailing packets to elicit SACKs, SSCP's original \texttt{RETRANS\_RECO\_MAX=1} sent only one packet per RTO without continuing on returning partial ACKs, degrading recovery to $O(N_{\mathrm{lost}}\cdot\mathrm{RTO})$ ($9{,}844$\,ms at $0\%$ random loss; $>20$\,s under $20\%$ WAN loss). With RTO loss recovery (\texttt{SSCP\_RTO\_LOSS\_RECOVER\_ENABLE}), an RTO still sends one safe probe and latches \texttt{rto\_recover\_seq = snd\_nxt}; once the probe ACK advances \texttt{snd\_una}, each advancing ACK re-establishes the ACK clock by dispatching $\clamp(\mathrm{cwnd}/M, 2, 8)$ un-SACKed segments below \texttt{rto\_recover\_seq}. Controlled tail-burst recovery drops from $9{,}844$\,ms to $606$\,ms ($16.2\times$ faster than SSCP's original single-packet RTO baseline, $-3.7\%$ retransmits), eliminating $99.8\%$ tail stalls in subsequent WAN runs. We also cap RTO at $1000$\,ms (\texttt{SSCP\_RTO\_INIT=350}\,ms, $1.5\times$ backoff).
+
+\subsection{Staggered Small-Packet Duplication}
+Short interactive flows (SYN/FIN, TLS ClientHello, HTTP requests) lack trailing packets for SACK. At the relay layer (\texttt{--dup 3}), we emit two staggered copies ($+8$\,ms, $+16$\,ms) \emph{only} for control frames, payloads $<600$\,B, or the first $8$\,KB per flow. Identical ciphertexts are silently deduplicated by the receiver's 64-bit AEAD replay bitmap without modifying the SSCP core, adding only $\approx 16$\,KB ($+0.08\%$) on $20$\,MiB bulk flows while cutting live HTTP~204 latency $>2\times$. (Empirical IPv4 DSCP tests across $5$ classes on the same path confirmed $100\%$ ISP uplink remarking to \texttt{TOS=0x28} and zero downlink QoS gain---BE $12.0\%$ loss vs.\ $13.3$--$15.3\%$ for AF41/EF/CS6/CS7---confirming resilience must be achieved end-to-end.)
+
+% ============================================================
+\section{Evaluation}
+\label{sec:eval}
+
+We evaluate \sscp{} on live transcontinental US-West$\leftrightarrow$China cellular paths (\S\ref{sec:wan}), controlled dynamic bottlenecks (\S\ref{sec:wan}), and an 80-environment CI suite plus 342-run controlled matrix (\S\ref{sec:matrix}).
+
+\subsection{Real Transcontinental WAN Evaluation}
+\label{sec:wan}
+
+\paragraph{Setup, Batches \& Accounting}
+A Windows~11 client tethered to a cellular hotspot (measured Path MTU $= 1400$\,B) connects via a direct \texttt{/32} route to a US-West VPS (CentOS~7, Linux~5.15.60, \texttt{fq}, $8$\,MiB socket buffers). Three experimental batches are reported in Table~\ref{tab:wan}: (i)~\emph{off-peak} transfers fetch a $20$\,MiB Cloudflare HTTPS object over VMess; (ii)~\emph{morning 5-CCA} (Exp~1) fetches a $20.00$\,MiB ($20{,}971{,}520$\,B) VPS RAM HTTP object directly without VMess under a $45$\,s nominal timeout; (iii)~\emph{evening comparisons} (Exp~3--11) fetch the identical $20.00$\,MiB VPS RAM HTTP object over Xray~25.5.16 + V2Ray VMess encryption, interleaved round-by-round under a $35$\,s nominal timeout. Goodput always equals delivered bytes divided by actual elapsed time. Per-port VPS kernel \texttt{iptables -vnx} counters yield delivered wire amplification $A_{\mathrm{delivered}} = (\text{IP DL} + \text{IP UL}) / \text{delivered bytes}$ (identical to $/20$\,MiB on completed transfers; every run rounding to $0.00$\,Mbit/s delivered $5.9$--$16.1$\,KB and all incomplete runs delivered $\ge 5.9$\,KB---e.g., $5.75$\,MB in Exp~11 R4 BBRv1---so $A_{\mathrm{delivered}}$ is strictly finite with zero excluded samples across Table~\ref{tab:wan} and Figure~\ref{fig:wan-pareto}(a)). \sscp{} uses \texttt{MTU=1280} (\texttt{--obfs dtls --pad 32}); deployed mKCP runs Xray~25.5.16 $\leftrightarrow$ V2Ray with \texttt{congestion=true}, \texttt{uplink/downlinkCapacity=100}\,MB/s, default \texttt{mtu=1350}, \texttt{tti=50}\,ms, $2$\,MB buffers, and \texttt{header=dtls}; fair Linux TCP baselines clamp \texttt{TCP\_MAXSEG=1240} + \texttt{iptables TCPMSS} (verified $10/10$ via \texttt{getsockopt(TCP\_CONGESTION)} as \texttt{bbr}/\texttt{cubic}, \texttt{mss=1240}). Same-stack SSCP baselines share the \emph{exact same} header, pacing, SACK, RTO recovery, and window cap (isolating the CCA), whereas mKCP and Linux TCP compare end-to-end transport stacks.
+
+\begin{table*}[t]
+  \centering
+  \caption{Live transcontinental WAN benchmarks ($20.00$\,MiB transfers, interleaved rounds, VPS kernel \texttt{iptables} IP accounting, $A_{\mathrm{delivered}}$).}
+  \label{tab:wan}
+  \scriptsize
+  \setlength{\tabcolsep}{3.8pt}
+  \begin{tabular}{@{}llcccccc@{}}
+    \toprule
+    Regime / Experiment & Protocol / Config & Comp. & Mean (Mbit/s) & Med. (Mbit/s) & Peak (Mbit/s) & Med. $A_{\mathrm{deliv}}$ & Mean $A_{\mathrm{deliv}}$ \\
+    \midrule
+    \emph{Off-peak ($<0.7\%$ loss, $175$\,ms)} & \textbf{\sscp{}} & 3/3 & \textbf{38.56} & \textbf{38.6} & --- & \textbf{1.156$\times$} & \textbf{1.156$\times$} \\
+    (Cloudflare 20\,MiB, VMess) & mKCP (dtls) / AIMD / CUBIC & 3/3 & 34.21 / 30.72 / 9.74 & 34.2 & --- & 1.285$\times$ & 1.285$\times$ \\
+    \midrule
+    \emph{Morning pure 5-CCA (same stack)} & \textbf{\sscp{}} / PROB-Gated & 2/3 / 2/3 & \textbf{21.98} / 16.47 & \textbf{30.06} / 8.91 & 32.74 / 37.16 & \textbf{1.159$\times$} / 1.126$\times$ & --- \\
+    ($190$--$221$\,ms, burst policing) & SSCP-CUBIC / CUBIC-10\% / AIMD & 2/1/0 & 7.54 / 4.64 / 0.82 & 10.72 / 0.09 / 0.84 & 13.75 & 1.126$\times$ & --- \\
+    \midrule
+    \emph{Evening pooled 6-rnd (Exp 6+8)} & \textbf{\sscp{} (100/8k)} & 5/6 & \textbf{16.20} & 15.25 & \textbf{29.33} & 1.319$\times$ & \textbf{1.325$\times$} \\
+    ($255$--$286$\,ms, $\sim 15$--$25\%$ loss) & \sscp{} (200/16k, over-relaxed) & 5/6 & 15.55 & 16.15 & 27.51 & \textbf{1.312$\times$} & 1.319$\times$ \\
+    & mKCP (dtls) & 6/6 & 15.83 & 18.87 & 24.26 & 2.791$\times$ & 4.060$\times$ \\
+    \midrule
+    \emph{Evening 5-rnd 6-way (Exp 9)} & \textbf{\sscp{} (100/8k)} / (200/16k) & 4/5 / 4/5 & 12.34 / \textbf{13.18} & \textbf{14.35} / 13.81 & 18.56 / \textbf{22.15} & \textbf{1.345$\times$} / 1.387$\times$ & \textbf{1.438$\times$} / 1.545$\times$ \\
+    (default TCP MSS $= 1460$) & mKCP (dtls) / PROB-Gated & 5/5 / 1/5 & 8.15 / 4.21 & 5.93 / 4.10 & 17.03 / 5.64 & 6.905$\times$ / 2.169$\times$ & 6.338$\times$ / 1.942$\times$ \\
+    & Linux BBRv1 / CUBIC (default MSS) & 1/5 / 0/5 & 1.39 / 0.16 & 0.00 / 0.15 & 6.96 / 0.32 & 5.604$\times$ / 1.240$\times$ & --- \\
+    \midrule
+    \emph{MTU-1280 Moderate Peak (Exp 10)} & \textbf{\sscp{} (100/8k)} / mKCP (dtls) & 2/2 / 2/2 & \textbf{17.87} / 16.07 & \textbf{17.87} / 16.07 & \textbf{25.45} / 18.16 & 1.370$\times$ / 2.967$\times$ & 1.370$\times$ / 2.967$\times$ \\
+    (clean R1--R2, MSS $= 1240$) & Linux BBRv1-1280 / CUBIC-1280 & 2/2 / 0/2 & 14.31 / 0.14 & 14.31 / 0.14 & 14.66 / 0.25 & \textbf{1.266$\times$} / --- & \textbf{1.266$\times$} / --- \\
+    \midrule
+    \emph{MTU-1280 Heavy Loss 5-rnd (Exp 11)} & \textbf{\sscp{} (100/8k, pure ARQ)} & \textbf{5/5} & \textbf{10.41} & \textbf{11.46} & \textbf{18.26} & \textbf{1.369$\times$} & \textbf{1.561$\times$} \\
+    (verified MSS $= 1240$, 10/10 kernel) & mKCP (dtls) & \textbf{5/5} & 7.07 & 5.74 & 10.05 & 7.265$\times$ & 6.147$\times$ \\
+    & Linux BBRv1-1280 / CUBIC-1280 & 0/5 / 0/5 & 0.26 / 0.04 & 0.00 / 0.02 & 1.31 / 0.13 & 5.082$\times$ / 2.041$\times$ & 4.629$\times$ / 3.271$\times$ \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.84\textwidth]{figures/fig2_live_closed_loop_trace.pdf}
+  \caption{Closed-loop regulation and dynamic congestion responsiveness. (a)~Live $100$\,ms VPS traces over the active transfer window (until \texttt{tcp\_read} peaks) contrasting \texttt{prob-100-8k} (\texttt{9062b8e}, $W_{\max}=2$\,MiB; \texttt{DEC}$=46.3\%$ active / $66.6\%$ incl.\ drain, \texttt{cwnd} backs off $2.0 \to 1.29$\,MiB) against earlier over-relaxed \texttt{prob-200-16k} (\texttt{e658063}, $W_{\max}=4$\,MiB; \texttt{DEC}$=0.0\%$, SRTT $414$\,ms). (b)~Controlled dynamic bottleneck ($50 \!\to\! 10 \!\to\! 50$\,Mbit/s, $250$\,ms RTT, \emph{constant $10\%$ injected random loss}, shallow $q=64$, $W_{\max}=2$\,MiB): \texttt{100/8k} ignores $10\%$ loss when capacity is ample (\texttt{DEC}$=0\%$), contracts \texttt{cwnd} $9.2\times$ ($2.0 \to 0.22$\,MiB, steady-state \texttt{DEC}$=97.6\%$) during the $10$\,Mbit/s squeeze, and recovers cleanly.}
+  \Description{Two-panel figure: panel (a) shows live transcontinental VPS cwnd and SRTT traces for prob-100-8k versus prob-200-16k over the active transfer window; panel (b) shows controlled dynamic bottleneck responsiveness as capacity drops from 50 to 10 to 50 Mbit/s under constant 10 percent random loss on a shallow 64-packet buffer.}
+  \label{fig:trace}
+\end{figure*}
+
+\paragraph{WAN Speed and IP Efficiency vs.\ mKCP, BBRv1, and CUBIC}
+Table~\ref{tab:wan} and Figure~\ref{fig:wan-pareto}(a) synthesize our live WAN measurements:
+\begin{enumerate}
+  \item \textbf{$74.6\%$ fewer total IP bytes than mKCP on identical $5 \times 20$\,MiB transfers.} In Exp~11 (5-round MTU-1280 showdown where both protocols completed $5/5$ rounds, delivering an identical $100$\,MiB), \texttt{prob-100-8k} consumed $163.67$\,MB total VPS IP traffic vs.\ mKCP's $644.56$\,MB---a $74.6\%$ total byte reduction ($5/5$ wins on IP overhead; median $A_{\mathrm{delivered}}$ $1.369\times$ vs.\ $7.265\times$)---while leading in median goodput ($11.46$ vs.\ $5.74$\,Mbit/s, $2.00\times$ median ratio, $1.20\times$ paired per-round median speedup, $3/5$ round wins; R5 $18.26$ vs.\ $5.57$\,Mbit/s). Across the 6-round evening pool (Exp~6+8), \texttt{prob-100-8k} achieved $16.20$\,Mbit/s mean ($29.33$\,Mbit/s peak, $5/6$ completions) at $1.325\times$ mean $A_{\mathrm{delivered}}$ (raw per-run mean $22.74$\,MB; $27.16$\,MB across the $5$ completed runs) vs.\ mKCP's $15.83$\,Mbit/s ($6/6$) at $4.060\times$ ($85.14$\,MB/run). Off-peak ($<0.7\%$ loss), \sscp{} also led mKCP ($38.56$ vs.\ $34.21$\,Mbit/s; TTFB $0.70$ vs.\ $1.20$\,s).
+  \item \textbf{Outperforming MTU-matched Linux~5.15 BBRv1 and CUBIC.} Default-MSS TCP hit a $1400$\,B cellular PMTUD blackhole ($1/5$ in Exp~9, a path-MTU hazard). Clamping MSS to $1240$\,B restored BBRv1 to $14.66/13.96$\,Mbit/s ($1.266\times$) in moderate peak (Exp~10), where \texttt{prob-100-8k} led in mean ($17.87$ vs.\ $14.31$\,Mbit/s; peak $25.45$\,Mbit/s). In the 5-round heavy-loss showdown (Exp~11), both BBRv1-1280 ($0/5$, $0.26$\,Mbit/s) and CUBIC-1280 ($0/5$, $0.04$\,Mbit/s) stalled while \texttt{prob-100-8k} completed $5/5$ ($10.41$\,Mbit/s mean, $11.46$\,Mbit/s median, $1.369\times$).
+  \item \textbf{Same-stack CCA isolation and 4-stage WAN progression.} In Exp~1 (same recovery stack), \sscp{} outperforms \texttt{SSCP-CUBIC} $2.92\times$ ($21.98$ vs.\ $7.54$\,Mbit/s) and \texttt{SSCP-AIMD} $26.8\times$ ($0.82$\,Mbit/s); in Exp~9, an AIMD gate (\texttt{prob-gated}) fell to $4.10$\,Mbit/s median vs.\ pure \sscp{}'s $14.35$\,Mbit/s. Figure~\ref{fig:wan-pareto}(b) tracks evening release progression S0$\to$S3 ($8.36 \to 24.34$\,Mbit/s, $5.04 \to 1.24$\,MB median total uplink IP; single-mechanism causality rests on the controlled $200$\,ms blackout test in \S\ref{sec:recovery}).
+\end{enumerate}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.82\textwidth]{figures/fig3_virtual_matrix_fairness.pdf}
+  \caption{342-run deterministic fixed-tick matrix directly executing the production \texttt{sscp.c} core ($3$ seeds/point, $L=100$\,ms, $p_0=12.2\%$). (a)~Single-flow goodput vs.\ bidirectional random loss (same recovery stack for \sscp{} and \texttt{SSCP-CUBIC}): \sscp{} matches CUBIC at $0\%$ loss on $100$\,Mbit/s/$250$\,ms and reaches $105.2\times$ CUBIC goodput at $20\%$ loss ($1.49\times$ wire amp). (b)~Homogeneous $2$/$4$/$8$-flow \sscp{} Jain fairness on a shared $50$\,Mbit/s, $200$\,ms bottleneck across shallow ($q=32$) and deep ($q=256$) queues.}
+  \Description{Two-panel controlled matrix figure showing log-scale goodput versus 0 to 20 percent random packet loss for SSCP-PROB and SSCP-CUBIC, and Jain fairness index for 2, 4, and 8 homogeneous SSCP-PROB flows across shallow and deep queues.}
+  \label{fig:matrix}
+\end{figure*}
+
+\paragraph{Closed-Loop Regulation, Dynamic Bottleneck Responsiveness \& Interactive Latency}
+Figure~\ref{fig:trace}(a) confirms live closed-loop backoff (uniformly trimmed until \texttt{tcp\_read} peaks): \texttt{100/8k} (\texttt{9062b8e}, $d_H=89.6$\,ms, $W_{\max}=2$\,MiB) crosses $q_H=0.6$ at $t\!\approx\!14$\,s, engaging \texttt{DEC} for $46.3\%$ of active samples ($120/259$; $277/416\!=\!66.6\%$ incl.\ FIN drain) and contracting \texttt{cwnd} $2.0 \to 1.29$\,MiB (med.\ SRTT $333$\,ms), vs.\ earlier \texttt{200/16k} (\texttt{e658063}, $W_{\max}=4$\,MiB, \texttt{DEC}$=0.0\%$, $0/91$ active). To isolate congestion responsiveness under injected non-congestion loss with zero $W_{\max}$ confound, Figure~\ref{fig:trace}(b) runs production \texttt{sscp.c} ($W_{\max}=2$\,MiB, $0.5$\,s sampling, seed~1) on a $50 \!\to\! 10 \!\to\! 50$\,Mbit/s bottleneck ($250$\,ms, constant $10\%$ loss, shallow $q=64$): P1 sustains $18.64$\,Mbit/s ($1.25\times$ wire, \texttt{DEC}$=0\%$); after the $t=20$\,s drop, \texttt{DEC} is first observed at $+3.0$\,s ($t=23.0$\,s; $97.6\%$ steady-state $25$--$45$\,s / $82.0\%$ full $20$--$45$\,s; goodput $7.14$\,Mbit/s), contracting \texttt{cwnd} $9.2\times$ ($2048 \to 222$\,KiB by $t=44.5$\,s, near the $312$\,KiB BDP); after recovery at $t=45$\,s, \texttt{INC} resumes in $+0.5$\,s, regaining $2.0$\,MiB by $t=47.5$\,s ($16.84$\,Mbit/s). On deep $q=256$ ($50 \!\to\! 10 \!\to\! 50$\,Mbit/s, $10\%$ loss), \texttt{DEC} is first observed at $+1.0$\,s ($4$\,RTTs; $75.6\%$ steady-state / $76.0\%$ full), contracting \texttt{cwnd} $2048 \to 379$\,KiB by $t=42.5$\,s ($8.62$\,Mbit/s, $1.41\times$ wire, $5{,}734$ P2 overflow drops) and recovering in $+0.5$\,s to $18.47$\,Mbit/s ($0$ queue drops in P3 recovery). Under matched-$W_{\max}=2$\,MiB $100 \!\to\! 20 \!\to\! 100$\,Mbit/s ($15\%$ loss), \texttt{100/8k} is first observed in \texttt{DEC} at $+2.0$\,s on $q=256$ ($63.4\%$ steady-state / $60.0\%$ full, SRTT $332$\,ms) vs.\ \texttt{200/16k}'s $0.0\%$ ($349$\,ms); on shallow $q=64$ ($64$\,pkts serialize in $32$\,ms $< d_H$), \texttt{100/8k} is first observed in \texttt{DEC} at $+14.0$\,s ($t=34.0$\,s, $q=0.5689<0.6$ retained by Schmitt hysteresis; $34.1\%$ steady-state). Thus \texttt{DEC} engages in all four regimes, with detection latency governed by queue serialization depth.
+
+On $5$ interleaved live HTTP~204 probes (\texttt{cp.cloudflare.com}), staggered \texttt{--dup 3} cut \sscp{} latency from $2{,}214$--$3{,}245$\,ms (pre-dup) to $1{,}219$\,ms mean ($817$--$1{,}772$\,ms), tracking connectionless mKCP ($1{,}016$\,ms mean, $408$--$2{,}607$\,ms) within the exact $409$\,ms 1-RTT handshake delta while tightening worst-case tail latency $32\%$.
+
+\subsection{Controlled CI and 342-Run Multi-Flow Matrix}
+\label{sec:matrix}
+
+\paragraph{80-Environment Core CI Validation}
+The core transport improvements (\texttt{IW10}, probability-weighted slow start, $30$\,B header + dynamic bitmap SACK, hold deduction~\eqref{eq:hold}) passed all $400/400$ CI tests plus $4 \times 1$\,GiB transfers (ASAN+UBSAN+LSan and \texttt{-O3}), raising mean goodput $+15.76\%$ ($51$ wins vs.\ $10$ losses $>2\%$), cutting median RTOs $-41.9\%$ ($3{,}863 \to 2{,}245$), and yielding exact $200.0/200.0$\,ms SRTT on $200$\,ms links.
+
+\begin{table}[t]
+  \centering
+  \caption{Shared-bottleneck homogeneous \sscp{} multi-flow fairness and utilization ($50$\,Mbit/s, $200$\,ms RTT, 3 seeds, medians).}
+  \label{tab:multiflow}
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \begin{tabular}{@{}cccccc@{}}
+    \toprule
+    $n$ & $q$ & Loss & Agg.\ (Mbit/s) & Util. (\%) & Jain (Weakest) \\
+    \midrule
+    2 & 256 & 1 / 10 / 20\% & 35.9 / 29.8 / 23.2 & 72 / 60 / 47 & 0.994 / 0.999 / 0.997 (0.95) \\
+    2 & 32  & 1 / 10 / 20\% & 27.3 / 23.5 / 19.1 & 55 / 47 / 38 & 0.971 / 0.989 / 1.000 (0.98) \\
+    4 & 256 & 1 / 10 / 20\% & 41.7 / 37.9 / 33.9 & 83 / 76 / 68 & 0.990 / 0.997 / 0.992 (0.87) \\
+    4 & 32  & 1 / 10 / 20\% & 34.3 / 32.0 / 29.6 & 69 / 64 / 59 & 0.962 / 0.986 / 0.993 (0.90) \\
+    8 & 256 & 1 / 10 / 20\% & 44.0 / 42.6 / 41.0 & 88 / 85 / 82 & 0.966 / 0.941 / 0.876 (0.72*) \\
+    8 & 32  & 1 / 10 / 20\% & 36.9 / 37.0 / 35.1 & 74 / 74 / 70 & 0.958 / 0.977 / 0.988 (0.82) \\
+    \bottomrule
+  \end{tabular}
+  \par\vspace{2pt}
+  \noindent\raggedright\tiny *Weakest-flow ratio shown at 10\% loss for $n=8, q=256$.
+\end{table}
+
+\paragraph{Multi-Topology Sensitivity and Multi-Flow Fairness}
+Executing production \texttt{sscp.c} (identical WAN recovery stack across all CCAs) in a $1$\,ms timing-wheel harness, we ran $342$ simulations ($3$ seeds/point): $270$ single-flow runs across $6$ topologies ($10$\,Mbit/s/$50$\,ms/$q16$ through $100$\,Mbit/s/$250$\,ms/$q500$) $\times 5$ loss rates ($0$--$20\%$) $\times 3$ CCAs, plus $72$ shared-bottleneck multi-flow runs ($n \in \{2,4,8\}$, $q \in \{32,256\}$, $1$--$20\%$ loss at $50$\,Mbit/s, $200$\,ms).
+
+Figure~\ref{fig:matrix}(a) confirms consistent loss resilience across all $6$ topologies: on $100$\,Mbit/s/$250$\,ms ($q64, q500$), \sscp{} matches same-stack CUBIC at $0\%$ loss ($57.59$ vs.\ $57.72$\,Mbit/s, $1.04\times$) and reaches $19.0\times$, $58.6\times$, $81.9\times$, and $105.2\times$ CUBIC goodput at $1, 5, 10, 20\%$ loss ($9.15$ vs.\ $0.09$\,Mbit/s, $1.49\times$ wire amp); on shallow queues ($50$\,Mbit/s/$100$\,ms/$q32$ and $10$\,Mbit/s/$50$\,ms/$q16$), gains span $10.6\times$--$84.1\times$ and $2.8\times$--$24.0\times$. Table~\ref{tab:multiflow} and Figure~\ref{fig:matrix}(b) show $0.962$--$1.000$ homogeneous Jain fairness for $2$--$4$ flows (weakest $0.72$--$0.995$), and $70$--$88\%$ utilization for $8$ flows with Jain $0.958$--$0.988$ on shallow $q=32$ vs.\ $0.934$--$0.966$ at $1$--$10\%$ loss ($0.876$ at $20\%$) on deep $q=256$---because faster queue drainage keeps hysteresis phases and ACK clocks synchronized on shallow buffers.
+
+% ============================================================
+\section{Related Work}
+\label{sec:related}
+
+Loss-based CCAs (Reno~\cite{jacobson1988,rfc5681}, CUBIC~\cite{ha2008cubic,rfc9438}) collapse under $1$--$25\%$ non-congestion loss; delay-based (Vegas~\cite{brakmo1995vegas}, FAST~\cite{wei2006fast}, Copa~\cite{arun2018copa}) and wireless/hybrid variants (Westwood+~\cite{mascolo2001westwood}, Veno~\cite{fu2003veno}, TCP-Illinois~\cite{liu2008illinois}) still rely on discrete loss halving or delay-only signals. \sscp{} projects loss into equivalent retransmission time inside one completion-time score driving a Schmitt-trigger oscillator without discrete loss halving.
+
+BBRv1~\cite{cardwell2016bbr} stalls under heavy WAN bursts, while BBRv3~\cite{cardwell2024bbrv3} adds explicit loss/inflight bounds for future evaluation. PCC~\cite{dong2015pcc} decouples utility inference from rate search; \sscp{} applies an analogous split to per-ACK window control with closed-form anchor calibration, motivated by RFC~9743's~\cite{rfc9743} congestion-responsiveness perspective. Unlike deployed KCP/mKCP~\cite{kcp} ($3\times$--$7.6\times$ overhead), \sscp{} pairs closed-loop control with single-field hold deduction, bitmap SACK, cooldown secondary retransmit (cf.\ QUIC~\cite{rfc9000,rfc9002}, RACK-TLP~\cite{rfc8985}), and RTO partial-ACK recovery.
+
+% ============================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+On lossy intercontinental WANs, TCP CUBIC collapses, deployed mKCP incurs $3\times$--$7.6\times$ wire amplification, and Linux~5.15 BBRv1 stalls under heavy bursts. \sscp{} decouples congestion inference from loss recovery via a two-anchor completion-time score, Schmitt-trigger window control, and five WAN recovery mechanisms. On live US-West$\leftrightarrow$China cellular paths, \sscp{} completes $5/5$ MTU-1280 transfers using $74.6\%$ fewer total IP bytes than mKCP ($163.7$ vs.\ $644.6$\,MB) at higher median speed ($11.46$ vs.\ $5.74$\,Mbit/s), outperforms MTU-matched Linux BBRv1 and CUBIC, is first observed in \texttt{DEC} at $+1$--$3$\,s on three dynamic-bottleneck regimes ($+14.0$\,s on shallow $q=64$ at $15\%$ loss) under constant $10$--$15\%$ injected loss, and sustains $0.96$--$1.00$ homogeneous fairness for $2$--$4$ flows.
+
+\paragraph{Artifacts} Code and data at \url{https://github.com/skaiui2/SSCP}: core \texttt{254f3f8} (\texttt{main}), WAN relay \texttt{9062b8e} (\texttt{feat/sscp-relay-wan}), and tag \texttt{ccr-wan-artifact} with \texttt{papers/sscp-wan-ccr/} (PDF, CSVs, C harnesses, and diff-verified scripts).
+
+\newpage
+\begin{thebibliography}{19}
+\footnotesize
+\setlength{\itemsep}{1.2pt}
+
+\bibitem{rfc5681}
+M.~Allman, V.~Paxson, and E.~Blanton.
+\newblock TCP congestion control. RFC 5681, IETF, 2009.
+
+\bibitem{arun2018copa}
+V.~Arun and H.~Balakrishnan.
+\newblock Copa: Practical delay-based congestion control for the Internet.
+\newblock In {\em USENIX NSDI}, pages 329--342, 2018.
+
+\bibitem{brakmo1995vegas}
+L.~S. Brakmo and L.~L. Peterson.
+\newblock TCP Vegas: End to end congestion avoidance on a global Internet.
+\newblock {\em IEEE JSAC}, 13(8):1465--1480, 1995.
+
+\bibitem{cardwell2016bbr}
+N.~Cardwell, Y.~Cheng, C.~S. Gunn, S.~H. Yeganeh, and V.~Jacobson.
+\newblock BBR: Congestion-based congestion control.
+\newblock {\em ACM Queue}, 14(5):20--53, 2016.
+
+\bibitem{cardwell2024bbrv3}
+N.~Cardwell, I.~Swett, and J.~Beshay.
+\newblock BBR congestion control. Internet-Draft \texttt{draft-ietf-ccwg-bbr}, IETF, 2024.
+
+\bibitem{rfc8985}
+Y.~Cheng, N.~Cardwell, N.~Dukkipati, and P.~Jha.
+\newblock The RACK-TLP loss detection algorithm for TCP. RFC 8985, IETF, 2021.
+
+\bibitem{dong2015pcc}
+M.~Dong, Q.~Li, D.~Zarchy, P.~B. Godfrey, and M.~Schapira.
+\newblock PCC: Re-architecting congestion control for consistent high performance.
+\newblock In {\em USENIX NSDI}, pages 395--408, 2015.
+
+\bibitem{rfc9743}
+M.~Duke and G.~Fairhurst, editors.
+\newblock Specifying new congestion control algorithms. RFC 9743, IETF, 2025.
+
+\bibitem{fu2003veno}
+C.~P. Fu and S.~C. Liew.
+\newblock TCP Veno: TCP enhancement for transmission over wireless access networks.
+\newblock {\em IEEE JSAC}, 21(2):216--228, 2003.
+
+\bibitem{ha2008cubic}
+S.~Ha, I.~Rhee, and L.~Xu.
+\newblock CUBIC: A new TCP-friendly high-speed TCP variant.
+\newblock {\em ACM SIGOPS OSR}, 42(5):64--74, 2008.
+
+\bibitem{rfc9002}
+J.~Iyengar and I.~Swett.
+\newblock QUIC loss detection and congestion control. RFC 9002, IETF, 2021.
+
+\bibitem{rfc9000}
+J.~Iyengar and M.~Thomson.
+\newblock QUIC: A UDP-based multiplexed and secure transport. RFC 9000, IETF, 2021.
+
+\bibitem{jacobson1988}
+V.~Jacobson.
+\newblock Congestion avoidance and control.
+\newblock In {\em ACM SIGCOMM}, pages 314--329, 1988.
+
+\bibitem{liu2008illinois}
+S.~Liu, T.~Ba\c{s}ar, and R.~Srikant.
+\newblock TCP-Illinois: A loss- and delay-based congestion control algorithm for high-speed networks.
+\newblock {\em Performance Evaluation}, 65(6--7):417--440, 2008.
+
+\bibitem{mascolo2001westwood}
+S.~Mascolo, C.~Casetti, M.~Gerla, M.~Y. Sanadidi, and R.~Wang.
+\newblock TCP Westwood: Bandwidth estimation for enhanced transport over wireless links.
+\newblock In {\em ACM MobiCom}, pages 287--297, 2001.
+
+\bibitem{rfc6298}
+V.~Paxson, M.~Allman, J.~Chu, and M.~Sargent.
+\newblock Computing TCP's retransmission timer. RFC 6298, IETF, 2011.
+
+\bibitem{kcp}
+Skywind.
+\newblock KCP: A fast and reliable ARQ protocol. \url{https://github.com/skywind3000/kcp}, 2015.
+
+\bibitem{wei2006fast}
+D.~X. Wei, C.~Jin, S.~H. Low, and S.~Hegde.
+\newblock FAST TCP: Motivation, architecture, algorithms, performance.
+\newblock {\em IEEE/ACM ToN}, 14(6):1246--1259, 2006.
+
+\bibitem{rfc9438}
+L.~Xu, S.~Ha, I.~Rhee, V.~Goel, and L.~Eggert.
+\newblock CUBIC for fast and long-distance networks. RFC 9438, IETF, 2023.
+
+\end{thebibliography}
+
+\end{document}
