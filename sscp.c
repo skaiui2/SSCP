@@ -2930,8 +2930,10 @@ static void sscp_cubic_on_ack(struct sscp_stream *ss,
 
     if (ss->cwnd < ss->ssthresh) {
         uint32_t thresh = ss->rtt_jitter << 2;
-        if (thresh < SSCP_TICK_SCALE)
-            thresh = SSCP_TICK_SCALE;
+        uint32_t min_thresh = (ss->rtt_base >> 3) > (4U * SSCP_TICK_SCALE)
+            ? (ss->rtt_base >> 3) : (4U * SSCP_TICK_SCALE);
+        if (thresh < min_thresh)
+            thresh = min_thresh;
         if (!ss->cubic_w_max && ss->cwnd >= 16U * MSS &&
             ss->srtt > ss->rtt_base + thresh) {
             ss->ssthresh = ss->cwnd;

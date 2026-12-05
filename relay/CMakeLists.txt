@@ -8,7 +8,7 @@ add_library(relay_libs STATIC
 target_include_directories(relay_libs PUBLIC "${root}" "${root}/lib/include")
 if(WIN32)
   target_include_directories(relay_libs PUBLIC "${root}/test/virtual/compat")
-  target_link_libraries(relay_libs PUBLIC ws2_32 advapi32)
+  target_link_libraries(relay_libs PUBLIC ws2_32 advapi32 winmm)
 else()
   target_link_libraries(relay_libs PUBLIC m)
 endif()

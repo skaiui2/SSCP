@@ -85,16 +85,33 @@ static void test_obfs_mode(enum obfs_mode mode) {
     int dlen = obfs_unwrap(&srv, wire, (size_t)wlen, dec, sizeof(dec));
     assert(dlen == (int)sizeof(msg));
     assert(memcmp(dec, msg, sizeof(msg)) == 0);
-    /* Exact replay must be rejected. */
-    assert(obfs_unwrap(&srv, wire, (size_t)wlen, dec, sizeof(dec)) < 0);
+    /* Exact replay must be rejected with OBFS_ERR_REPLAY_DUP. */
+    assert(obfs_unwrap(&srv, wire, (size_t)wlen, dec, sizeof(dec)) == OBFS_ERR_REPLAY_DUP);
 
-    /* Out-of-order delivery within 64-packet window must succeed. */
-    uint8_t w2[2048], w3[2048];
-    int l2 = obfs_wrap(&cli, msg, sizeof(msg), w2, sizeof(w2));
-    int l3 = obfs_wrap(&cli, msg, sizeof(msg), w3, sizeof(w3));
-    assert(obfs_unwrap(&srv, w3, (size_t)l3, dec, sizeof(dec)) == (int)sizeof(msg));
-    assert(obfs_unwrap(&srv, w2, (size_t)l2, dec, sizeof(dec)) == (int)sizeof(msg));
-    assert(obfs_unwrap(&srv, w2, (size_t)l2, dec, sizeof(dec)) < 0);
+    /* Out-of-order delivery across 4096-packet window must succeed, >=4096 must return OBFS_ERR_REPLAY_LATE. */
+    uint8_t w_early[2048], w_edge[2048], w_tmp[2048];
+    int l_early = obfs_wrap(&cli, msg, sizeof(msg), w_early, sizeof(w_early)); /* seq 2 */
+    int l_edge = obfs_wrap(&cli, msg, sizeof(msg), w_edge, sizeof(w_edge));   /* seq 3 */
+    for (int i = 0; i < 4095; ++i) {
+        int lt = obfs_wrap(&cli, msg, sizeof(msg), w_tmp, sizeof(w_tmp));     /* seq 4..4098 */
+        if (i == 4094) {
+            /* Advance rx_max_seq to 4098. diff(seq=3)=4095 (in window), diff(seq=2)=4096 (late). */
+            assert(obfs_unwrap(&srv, w_tmp, (size_t)lt, dec, sizeof(dec)) == (int)sizeof(msg));
+        }
+    }
+    assert(obfs_unwrap(&srv, w_edge, (size_t)l_edge, dec, sizeof(dec)) == (int)sizeof(msg));
+    assert(obfs_unwrap(&srv, w_edge, (size_t)l_edge, dec, sizeof(dec)) == OBFS_ERR_REPLAY_DUP);
+    assert(obfs_unwrap(&srv, w_early, (size_t)l_early, dec, sizeof(dec)) == OBFS_ERR_REPLAY_LATE);
+
+    /* Stateless probe frame from a separate boot_id must NOT reset session replay window. */
+    struct obfs_ctx probe_cli;
+    assert(obfs_ctx_init(&probe_cli, mode, 0, "super-secret-psk", 32) == 0);
+    uint8_t probe[OBFS_PROBE_LEN] = {0,0,0,0,'S','P','L','T', 1, 0, 0, 1};
+    int lp = obfs_wrap(&probe_cli, probe, sizeof(probe), w_tmp, sizeof(w_tmp));
+    assert(obfs_unwrap(&srv, w_tmp, (size_t)lp, dec, sizeof(dec)) == OBFS_PROBE_LEN);
+    assert(obfs_is_probe_payload(dec, OBFS_PROBE_LEN));
+    /* Original session's seq=3 must STILL be recognized as duplicate (window unperturbed)! */
+    assert(obfs_unwrap(&srv, w_edge, (size_t)l_edge, dec, sizeof(dec)) == OBFS_ERR_REPLAY_DUP);
 }
 
 int main(void) {
@@ -102,6 +119,6 @@ int main(void) {
     test_rfc8439_aead_vector();
     test_obfs_mode(OBFS_DTLS);
     test_obfs_mode(OBFS_TLS);
-    puts("PASS SHA-256 NIST + RFC 8439 ChaCha20-Poly1305 + DTLS/TLS AEAD/replay/pad");
+    puts("PASS SHA-256 NIST + RFC 8439 ChaCha20-Poly1305 + 4096-bit Replay + Stateless Probe");
     return 0;
 }

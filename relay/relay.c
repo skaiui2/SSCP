@@ -3,6 +3,7 @@
 #define _DEFAULT_SOURCE 1
 #endif
 #define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
 #ifdef _WIN32
 #define NOMINMAX
 #ifndef FD_SETSIZE
@@ -10,10 +11,25 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mmsystem.h>
 typedef SOCKET socket_t;
 #define BAD_SOCKET INVALID_SOCKET
 #define close_socket closesocket
 #define SHUT_WRITE SD_SEND
+static int win_timer_active;
+static void win_timer_cleanup(void) {
+    if (win_timer_active) {
+        timeEndPeriod(1);
+        win_timer_active = 0;
+    }
+}
+static uint64_t relay_now_us(void) {
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER cnt;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return (uint64_t)((cnt.QuadPart * 1000000LL) / freq.QuadPart);
+}
 static int transient(void) {
     int e = WSAGetLastError();
     return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS || e == WSAEINTR;
@@ -28,11 +44,17 @@ static int nonblocking(socket_t s) {
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
+#include <time.h>
 #include <sys/select.h>
 typedef int socket_t;
 #define BAD_SOCKET (-1)
 #define close_socket close
 #define SHUT_WRITE SHUT_WR
+static uint64_t relay_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
 static int transient(void) {
     return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS || errno == EINTR;
 }
@@ -59,11 +81,17 @@ enum {
     UDP_BUF_BYTES = 4 * 1024 * 1024,
     PSK_TAG_LEN = 4,
     GATED_ENTER_PPM = 5000,
+    GATED_FAST_ENTER_PPM = 200000,
     GATED_EXIT_PPM = 2500,
-    DUP_QUEUE_CAP = 64,
+    DUP_QUEUE_CAP = 256,
     DUP_STEP_MS = 8,
     DUP_SMALL_PAYLOAD = 600,
-    DUP_EARLY_BYTES = 8192
+    DUP_EARLY_BYTES = 8192,
+    LOTTERY_MAX_CAND = 32,
+    LOTTERY_MAX_PROBES = 50,
+    LOTTERY_PROBE_INTERVAL_MS = 35,
+    LOTTERY_TAIL_DRAIN_MS = 450,
+    LOTTERY_MAX_BACKOFF_RETRIES = 3
 };
 /* 2-byte network order length; zero = TCP EOF, 65535 = peer delivered our EOF. */
 enum { END_STREAM = 0, END_DELIVERED = 65535 };
@@ -73,10 +101,13 @@ enum relay_cc_mode {
     RELAY_CC_PROB = 1,
     RELAY_CC_CUBIC = 2,
     RELAY_CC_PROB_GATED = 3,
-    RELAY_CC_CUBIC_LOSS10 = 4
+    RELAY_CC_CUBIC_LOSS10 = 4,
+    RELAY_CC_PROB_GATED_CUBIC = 5
 };
 
-static const char *const relay_cc_names[] = {"aimd", "prob", "cubic", "prob-gated", "cubic-loss10"};
+static const char *const relay_cc_names[] = {
+    "aimd", "prob", "cubic", "prob-gated", "cubic-loss10", "prob-gated-cubic"
+};
 
 enum { CUBIC_LOSS10_Q16 = 6554 }; /* 10.0% loss threshold in Q16.16 */
 
@@ -90,6 +121,7 @@ struct flow {
     unsigned char outgoing[BLOCK + 2], incoming[BLOCK], header[2];
     int queued, header_used, remaining, start, end;
     uint64_t from_tcp, to_tcp;
+    uint32_t last_rtx_cnt;
     /* Paper-aligned Gated SCP-PROB per-flow state. */
     void (*native_ack)(struct sscp_stream *, uint32_t);
     uint32_t block_tick, block_segments, block_gaps, recent_ppm, prev_ppm;
@@ -99,6 +131,11 @@ struct flow {
     uint32_t cubic_guard_seq;
     int hole_pending, prob_active, high_evidence, queued_in_block, backlog_blocked;
     double max_backlog_packets, live_ppm, raw_srtt;
+    /* Smooth multi-signal congestion gate state for prob-gated-cubic. */
+    double backlog_ewma;
+    uint32_t block_acks, block_queued_acks;
+    uint32_t block_unloaded_gaps, block_queued_gaps;
+    uint32_t low_loss_since_ms;
 };
 static struct flow flows[MAX_FLOWS];
 static struct sscp_stream ct_calibration;
@@ -115,7 +152,22 @@ static const char *psk_secret;
 static enum obfs_mode obfs_mode = OBFS_NONE;
 static uint8_t obfs_pad;
 static int dup_copies = 1;
+static uint32_t dup_step_ms = DUP_STEP_MS;
 static struct obfs_ctx obfs;
+static struct obfs_ctx probe_obfs;
+static int bind_ip_set;
+static struct in_addr bind_ip_addr;
+static int lottery_cand_count;
+static int lottery_probes_per_cand = 15;
+static uint32_t lottery_backoff_sec = 20U;
+static int lottery_runs;
+static int lottery_backoff_retries;
+static int lottery_retry_pending;
+static uint32_t lottery_retry_due_ms;
+static uint16_t active_local_port;
+static uint16_t active_pub_port;
+static double lottery_best_rtt_ms;
+static double lottery_best_loss_pct;
 struct dup_slot {
     int active;
     uint32_t due_ms;
@@ -125,14 +177,114 @@ struct dup_slot {
 };
 static struct dup_slot dup_queue[DUP_QUEUE_CAP];
 static FILE *trace_file;
-static uint64_t tx_bytes, rx_bytes, tx_packets, rx_packets, rx_dropped_auth, app_read, app_written;
+static FILE *diag_file;
+static const char *diag_path;
+static uint64_t diag_max_bytes = 2048ULL * 1024ULL;
+static uint64_t diag_bytes_written;
+static uint32_t stats_interval_sec = 1U;
+static int stats_skip_idle;
+static uint64_t tx_bytes, rx_bytes, tx_packets, rx_packets;
+static uint64_t rx_dropped_auth, rx_dropped_replay, rx_dropped_late;
+static uint64_t dup_tx_packets, dup_queue_drops, probe_rx_packets;
+static uint64_t app_read, app_written, flows_closed_total, rtx_closed_total, mode_switches_closed_total;
+static uint64_t last_stat_tx_pkts, last_stat_rx_pkts, last_stat_app_read, last_stat_app_written;
+static uint64_t last_stat_us;
+static double peak_read_mbps, peak_written_mbps;
 
-static void stats(void) {
-    printf("{\"event\":\"stats\",\"udp_tx_bytes\":%" PRIu64 ",\"udp_rx_bytes\":%" PRIu64
-           ",\"udp_tx_packets\":%" PRIu64 ",\"udp_rx_packets\":%" PRIu64
-           ",\"udp_dropped_auth\":%" PRIu64
-           ",\"tcp_read_bytes\":%" PRIu64 ",\"tcp_written_bytes\":%" PRIu64 "}\n",
-           tx_bytes, rx_bytes, tx_packets, rx_packets, rx_dropped_auth, app_read, app_written);
+static void diag_write_line(const char *line) {
+    if (!diag_file || !line) return;
+    size_t len = strlen(line);
+    if (diag_bytes_written + len + 1U > diag_max_bytes && diag_path) {
+        fclose(diag_file);
+        diag_file = NULL;
+        char bak[1024];
+        snprintf(bak, sizeof(bak), "%s.1", diag_path);
+        remove(bak);
+        rename(diag_path, bak);
+        diag_file = fopen(diag_path, "wb");
+        diag_bytes_written = 0;
+        if (!diag_file) return;
+    }
+    fwrite(line, 1, len, diag_file);
+    fputc('\n', diag_file);
+    fflush(diag_file);
+    diag_bytes_written += len + 1U;
+}
+
+static void emit_json_line(const char *line) {
+    puts(line);
+    diag_write_line(line);
+}
+
+static void stats(int periodic) {
+    if (periodic && stats_skip_idle &&
+        tx_packets == last_stat_tx_pkts && rx_packets == last_stat_rx_pkts) {
+        return;
+    }
+    uint64_t now_u = relay_now_us();
+    double dt_s = (last_stat_us && now_u > last_stat_us)
+        ? ((double)(now_u - last_stat_us) / 1000000.0) : 0.0;
+    double read_mbps = 0.0, written_mbps = 0.0;
+    if (dt_s >= 0.05) {
+        read_mbps = (double)(app_read - last_stat_app_read) * 8.0 / (dt_s * 1000000.0);
+        written_mbps = (double)(app_written - last_stat_app_written) * 8.0 / (dt_s * 1000000.0);
+        if (read_mbps > peak_read_mbps) peak_read_mbps = read_mbps;
+        if (written_mbps > peak_written_mbps) peak_written_mbps = written_mbps;
+    }
+    if (periodic || !last_stat_us) {
+        last_stat_tx_pkts = tx_packets;
+        last_stat_rx_pkts = rx_packets;
+        last_stat_app_read = app_read;
+        last_stat_app_written = app_written;
+        last_stat_us = now_u;
+    }
+
+    int active_flows = 0, prob_active_flows = 0;
+    uint64_t rtx_total = rtx_closed_total;
+    uint64_t mode_switches_total = mode_switches_closed_total;
+    uint32_t min_base = 0, srtt_sum = 0, srtt_cnt = 0;
+    uint64_t cwnd_sum = 0;
+    for (int i = 0; i < MAX_FLOWS; ++i) {
+        if (!flows[i].id) continue;
+        ++active_flows;
+        if (cc_mode == RELAY_CC_PROB || flows[i].prob_active) ++prob_active_flows;
+        mode_switches_total += (uint64_t)flows[i].mode_switches;
+        const struct sscp_stream *s =
+            hashmap_get(&sscp_stream_map, (void *)(uintptr_t)flows[i].id);
+        if (!s) {
+            rtx_total += (uint64_t)flows[i].last_rtx_cnt;
+            continue;
+        }
+        flows[i].last_rtx_cnt = s->rtx_cnt;
+        rtx_total += (uint64_t)s->rtx_cnt;
+        cwnd_sum += (uint64_t)s->cwnd;
+        if (s->rtt_base && (!min_base || s->rtt_base < min_base)) min_base = s->rtt_base;
+        if (s->srtt) { srtt_sum += s->srtt; ++srtt_cnt; }
+    }
+    double rtt_min_ms = min_base ? ((double)min_base / SSCP_TICK_SCALE) : 0.0;
+    double rtt_srtt_ms = srtt_cnt ? ((double)srtt_sum / ((double)srtt_cnt * SSCP_TICK_SCALE)) : 0.0;
+
+    char buf[1024];
+    snprintf(buf, sizeof(buf),
+             "{\"event\":\"stats\",\"udp_tx_bytes\":%" PRIu64 ",\"udp_rx_bytes\":%" PRIu64
+             ",\"udp_tx_packets\":%" PRIu64 ",\"udp_rx_packets\":%" PRIu64
+             ",\"udp_dropped_auth\":%" PRIu64 ",\"udp_dropped_replay\":%" PRIu64
+             ",\"udp_dropped_late\":%" PRIu64 ",\"udp_dup_tx\":%" PRIu64
+             ",\"dup_queue_drops\":%" PRIu64 ",\"tcp_read_bytes\":%" PRIu64
+             ",\"tcp_written_bytes\":%" PRIu64 ",\"active_flows\":%d,\"flows_closed\":%" PRIu64
+             ",\"prob_active_flows\":%d,\"mode_switches\":%" PRIu64
+             ",\"rtx_packets\":%" PRIu64 ",\"rtt_min_ms\":%.1f,\"rtt_srtt_ms\":%.1f"
+             ",\"cwnd_kb\":%" PRIu64 ",\"tcp_read_mbps\":%.2f,\"tcp_written_mbps\":%.2f"
+             ",\"tcp_read_peak_mbps\":%.2f,\"tcp_written_peak_mbps\":%.2f"
+             ",\"local_port\":%u,\"pub_port\":%u,\"lottery_runs\":%d}",
+             tx_bytes, rx_bytes, tx_packets, rx_packets,
+             rx_dropped_auth, rx_dropped_replay, rx_dropped_late,
+             dup_tx_packets, dup_queue_drops, app_read, app_written,
+             active_flows, flows_closed_total, prob_active_flows, mode_switches_total,
+             rtx_total, rtt_min_ms, rtt_srtt_ms,
+             cwnd_sum / UINT64_C(1024), read_mbps, written_mbps, peak_read_mbps, peak_written_mbps,
+             (unsigned)active_local_port, (unsigned)active_pub_port, lottery_runs);
+    emit_json_line(buf);
 }
 
 static void trace_row(const char *event, const struct flow *f) {
@@ -359,6 +511,200 @@ static uint64_t gated_pacing_work(struct sscp_stream *stream, uint32_t frag_len)
     return sscp_aimd_pacing_work(stream, frag_len);
 }
 
+static void assess_evidence_cubic(struct flow *f, struct sscp_stream *stream, uint32_t acked) {
+    uint32_t now = sscp_now_time();
+    uint32_t segs, gap;
+
+    if (!f->block_tick) f->block_tick = now;
+    if (stream->rtt_sample) {
+        double r = (double)stream->rtt_sample / SSCP_TICK_SCALE;
+        f->raw_srtt = f->raw_srtt > 0.0 ? (0.875 * f->raw_srtt + 0.125 * r) : r;
+    }
+    f->block_acked_bytes += acked;
+    segs = f->block_acked_bytes / (uint32_t)MSS;
+    f->block_acked_bytes %= (uint32_t)MSS;
+    f->block_segments += segs;
+
+    /* Signal 1: Scale-invariant standing queue delay + EWMA backlog (immune to 5G jitter at high BDP). */
+    double base_ms = stream->rtt_base ? ((double)stream->rtt_base / SSCP_TICK_SCALE) : 0.0;
+    double jitter_ms = (double)(stream->rtt_jitter << 1) / SSCP_TICK_SCALE;
+    double srtt_ms = f->raw_srtt > 0.0 ? f->raw_srtt : ((double)stream->srtt / SSCP_TICK_SCALE);
+    double standing_q_ms = (base_ms > 0.0 && srtt_ms > base_ms + jitter_ms)
+        ? (srtt_ms - base_ms - jitter_ms) : 0.0;
+    double q_thresh_ms = fmax(2.0, 0.12 * base_ms);
+    double inst_bl = observed_backlog_packets(stream);
+    if (inst_bl > f->max_backlog_packets) f->max_backlog_packets = inst_bl;
+    f->backlog_ewma = f->block_acks ? (0.875 * f->backlog_ewma + 0.125 * inst_bl) : inst_bl;
+    int srtt_high = (base_ms > 0.0 && standing_q_ms >= q_thresh_ms);
+    int ack_queued = srtt_high && (inst_bl >= 3.0);
+    ++f->block_acks;
+    if (ack_queued) ++f->block_queued_acks;
+
+    /* Signal 2: Loss-queue coincidence (separate FIFO tail-drop from unloaded random loss). */
+    gap = stream->rtx_cnt - f->prev_rtx_cnt;
+    f->prev_rtx_cnt = stream->rtx_cnt;
+    f->block_gaps += gap;
+    if (gap > 0) {
+        if (f->backlog_ewma >= 3.0 || inst_bl >= 3.0 || srtt_high)
+            f->block_queued_gaps += gap;
+        else
+            f->block_unloaded_gaps += gap;
+    }
+    if (f->prob_active && (segs > 0 || gap > 0)) {
+        uint32_t tx_segs = segs + gap;
+        double win_segs = fmax(64.0, 2.0 * (double)stream->cwnd / MSS);
+        double alpha = fmin(1.0, (double)tx_segs / win_segs);
+        double step_ppm = ((double)gap * 1000000.0) / (double)tx_segs;
+        f->live_ppm = (1.0 - alpha) * f->live_ppm + alpha * step_ppm;
+    }
+
+    uint32_t block_tx_now = f->block_segments + f->block_gaps;
+    int block_ready = ((now - f->block_tick >= 1500U * SSCP_TICK_SCALE && block_tx_now >= 16) ||
+                       block_tx_now >= 64);
+    double queued_frac = f->block_acks ? ((double)f->block_queued_acks / (double)f->block_acks) : 0.0;
+    uint32_t unloaded_ppm = 0U;
+
+    if (block_ready) {
+        uint32_t block_tx = block_tx_now;
+        f->prev_ppm = f->recent_ppm;
+        f->recent_ppm = block_tx
+            ? (uint32_t)((uint64_t)f->block_gaps * 1000000U / block_tx) : 0U;
+        unloaded_ppm = block_tx
+            ? (uint32_t)((uint64_t)f->block_unloaded_gaps * 1000000U / block_tx) : 0U;
+        int enough = block_tx >= 16;
+        int sustained_queue = (f->backlog_ewma >= 3.5) || (queued_frac >= 0.40) || !queue_allows_prob(stream);
+        int severe_queue = !queue_allows_prob(stream);
+        int loss_is_congestive = (f->block_queued_gaps > f->block_unloaded_gaps);
+
+        if (enough && !sustained_queue && !loss_is_congestive && unloaded_ppm >= GATED_FAST_ENTER_PPM) {
+            /* Fast-path: overwhelming non-congestive loss (>= 3.0%), promote in 1 block. */
+            f->qualifying_blocks = 2;
+            f->low_loss_blocks = 0;
+            f->low_loss_since_ms = 0;
+            f->high_evidence = 1;
+        } else if (enough && !sustained_queue && !loss_is_congestive && unloaded_ppm >= GATED_ENTER_PPM) {
+            ++f->qualifying_blocks;
+            f->low_loss_blocks = 0;
+            f->low_loss_since_ms = 0;
+            if (f->qualifying_blocks >= 2) f->high_evidence = 1;
+        } else {
+            f->qualifying_blocks = 0;
+            if (enough && f->recent_ppm <= GATED_EXIT_PPM) {
+                ++f->low_loss_blocks;
+                if (!f->low_loss_since_ms) f->low_loss_since_ms = now ? now : 1U;
+            } else {
+                f->low_loss_blocks = 0;
+                f->low_loss_since_ms = 0;
+            }
+            /* Time-scaled demotion guard: require >= max(2000ms, 4*RTT) of low loss to avoid
+             * false demotion inside a quiet refractory phase of a 288ms periodic loss cycle. */
+            uint32_t demote_ms = 2000U * SSCP_TICK_SCALE;
+            if (stream->rtt_base && (stream->rtt_base << 2) > demote_ms)
+                demote_ms = stream->rtt_base << 2;
+            int sustained_low_loss = (f->low_loss_blocks >= 2 && f->low_loss_since_ms &&
+                                      (now - f->low_loss_since_ms) >= demote_ms);
+            if (!enough || sustained_low_loss || severe_queue ||
+                (!f->prob_active && (sustained_queue || loss_is_congestive)))
+                f->high_evidence = 0;
+        }
+
+        f->block_tick = now;
+        f->block_segments = 0;
+        f->block_gaps = 0;
+        f->block_acks = 0;
+        f->block_queued_acks = 0;
+        f->block_unloaded_gaps = 0;
+        f->block_queued_gaps = 0;
+        f->max_backlog_packets = 0;
+    }
+
+    if (stream->fr_active && !f->prob_active) return;
+    if (!queue_allows_prob(stream)) {
+        f->high_evidence = 0;
+        f->qualifying_blocks = 0;
+    }
+    int next_mode = f->high_evidence && queue_allows_prob(stream);
+    if (next_mode == f->prob_active) return;
+
+    f->prob_active = next_mode;
+    ++f->mode_switches;
+    stream->cc_id = f->prob_active ? SSCP_CC_PROB : SSCP_CC_CUBIC;
+    if (f->prob_active) {
+        uint32_t adm = f->recent_ppm > f->prev_ppm ? f->recent_ppm : f->prev_ppm;
+        if (adm > 800000U) adm = 800000U;
+        f->admission_ppm = adm ? adm : GATED_ENTER_PPM;
+        f->live_ppm = (double)f->admission_ppm;
+        uint32_t adm_q16 = (uint32_t)(((uint64_t)f->admission_ppm * 65536ULL) / 1000000ULL);
+        if (adm_q16 < prob_loss_q16 / 2U) adm_q16 = prob_loss_q16 / 2U;
+        if (adm_q16 > 52428U) adm_q16 = 52428U; /* cap 80% */
+        sscp_prob_configure(stream, prob_span_ms, adm_q16);
+        stream->cc_phase = SSCP_CC_PHASE_INC;
+        stream->cong_q_ema = 0;
+        stream->ssthresh = CWND_WIN_MAX;
+    } else {
+        /* Smooth handoff back to RFC 9438 CUBIC from current cwnd (zero stale-epoch jump). */
+        stream->cubic_epoch_start = 0;
+        stream->cubic_w_max = stream->cwnd;
+        stream->cubic_origin = stream->cwnd;
+        stream->cubic_k = 0;
+        stream->cubic_tcp_cwnd = stream->cwnd;
+        stream->cubic_ack_cnt = 0;
+        stream->ssthresh = stream->cwnd;
+    }
+    char sbuf[256];
+    snprintf(sbuf, sizeof(sbuf),
+             "{\"event\":\"cc_switch\",\"flow\":%d,\"to\":\"%s\",\"recent_ppm\":%u"
+             ",\"unloaded_ppm\":%u,\"backlog_ewma\":%.2f,\"queued_frac\":%.2f,\"cwnd_kb\":%u}",
+             f->id, f->prob_active ? "prob" : "cubic",
+             f->recent_ppm, unloaded_ppm, f->backlog_ewma, queued_frac,
+             (unsigned)(stream->cwnd / 1024U));
+    diag_write_line(sbuf);
+    if (trace_file) {
+        trace_row("switch", f);
+        fflush(trace_file);
+    }
+}
+
+static void gated_cubic_on_sender_ack(struct sscp_stream *stream, uint32_t acked) {
+    struct flow *f = flow_for_fd(stream->src_fd);
+    if (!f) {
+        sscp_cubic_on_ack(stream, acked);
+        return;
+    }
+    unsigned phase_before = stream->cc_phase;
+    int active_before = f->prob_active;
+    assess_evidence_cubic(f, stream, acked);
+    if (f->prob_active)
+        gated_prob_ack(f, stream, acked);
+    else
+        f->native_ack(stream, acked);
+    if (active_before && f->prob_active && phase_before != stream->cc_phase)
+        ++f->phase_switches;
+}
+
+static void gated_cubic_on_loss(struct sscp_stream *stream) {
+    struct flow *f = flow_for_fd(stream->src_fd);
+    if (f && f->prob_active)
+        sscp_prob_on_loss(stream);
+    else
+        sscp_cubic_on_loss(stream);
+}
+
+static void gated_cubic_on_timeout(struct sscp_stream *stream) {
+    struct flow *f = flow_for_fd(stream->src_fd);
+    if (f && f->prob_active)
+        sscp_prob_on_timeout(stream);
+    else
+        sscp_cubic_on_timeout(stream);
+}
+
+static uint64_t gated_cubic_pacing_work(struct sscp_stream *stream, uint32_t frag_len) {
+    struct flow *f = flow_for_fd(stream->src_fd);
+    if (f && f->prob_active)
+        return sscp_prob_pacing_work(stream, frag_len);
+    return sscp_cubic_pacing_work(stream, frag_len);
+}
+
 static void cubic_loss10_on_loss(struct sscp_stream *stream) {
     struct flow *f = flow_for_fd(stream->src_fd);
     if (f && f->cubic_guard_seq && SEQ_LT(stream->snd_una, f->cubic_guard_seq)) {
@@ -413,15 +759,18 @@ static int should_dup_packet(const struct flow *f, const void *buf, size_t len) 
 static void schedule_dup_copies(const struct sockaddr_in *peer, const unsigned char *wire, int total) {
     uint32_t now = sscp_now_time();
     for (int copy = 1; copy < dup_copies; ++copy) {
+        int placed = 0;
         for (int i = 0; i < DUP_QUEUE_CAP; ++i) {
             if (dup_queue[i].active) continue;
             dup_queue[i].active = 1;
-            dup_queue[i].due_ms = now + (uint32_t)(copy * DUP_STEP_MS);
+            dup_queue[i].due_ms = now + (uint32_t)copy * dup_step_ms;
             dup_queue[i].peer = *peer;
             dup_queue[i].len = total;
             memcpy(dup_queue[i].wire, wire, (size_t)total);
+            placed = 1;
             break;
         }
+        if (!placed) ++dup_queue_drops;
     }
 }
 static void flush_dup_queue(void) {
@@ -431,7 +780,7 @@ static void flush_dup_queue(void) {
         if (!dup_queue[i].active || SEQ_GT(dup_queue[i].due_ms, now)) continue;
         int n = sendto(udp, (const char *)dup_queue[i].wire, dup_queue[i].len, 0,
                        (struct sockaddr *)&dup_queue[i].peer, sizeof(dup_queue[i].peer));
-        if (n > 0) { tx_bytes += n; ++tx_packets; }
+        if (n > 0) { tx_bytes += n; ++tx_packets; ++dup_tx_packets; }
         dup_queue[i].active = 0;
     }
 }
@@ -479,7 +828,8 @@ static struct flow *new_flow(int id, struct sockaddr_in peer) {
         f->id = id;
         enum sscp_cc_id base_cc = SSCP_CC_AIMD;
         if (cc_mode == RELAY_CC_PROB) base_cc = SSCP_CC_PROB;
-        else if (cc_mode == RELAY_CC_CUBIC || cc_mode == RELAY_CC_CUBIC_LOSS10) base_cc = SSCP_CC_CUBIC;
+        else if (cc_mode == RELAY_CC_CUBIC || cc_mode == RELAY_CC_CUBIC_LOSS10 ||
+                 cc_mode == RELAY_CC_PROB_GATED_CUBIC) base_cc = SSCP_CC_CUBIC;
         sscp_set_cc(id, base_cc);
         if (cc_mode == RELAY_CC_PROB) {
             sscp_prob_configure(f->stream, prob_span_ms, prob_loss_q16);
@@ -494,6 +844,14 @@ static struct flow *new_flow(int id, struct sockaddr_in peer) {
             f->stream->cc_on_loss     = gated_on_loss;
             f->stream->cc_on_timeout  = gated_on_timeout;
             f->stream->cc_pacing_work = gated_pacing_work;
+        } else if (cc_mode == RELAY_CC_PROB_GATED_CUBIC) {
+            if (!ct_calibration.prob_beta_q16)
+                sscp_prob_configure(&ct_calibration, prob_span_ms, prob_loss_q16);
+            f->native_ack = f->stream->cc_on_ack;
+            f->stream->cc_on_ack      = gated_cubic_on_sender_ack;
+            f->stream->cc_on_loss     = gated_cubic_on_loss;
+            f->stream->cc_on_timeout  = gated_cubic_on_timeout;
+            f->stream->cc_pacing_work = gated_cubic_pacing_work;
         }
         return f;
     }
@@ -515,10 +873,236 @@ static void accept_client(void) {
     f->tcp = s;
     if (sscp_connect(f->id)) start_close(f);
 }
+static uint16_t socket_local_port(socket_t s) {
+    struct sockaddr_in sa = {0};
+    socklen_t slen = sizeof(sa);
+    if (getsockname(s, (struct sockaddr *)&sa, &slen) == 0)
+        return ntohs(sa.sin_port);
+    return 0;
+}
+
+static int send_probe_frame(socket_t s, const struct sockaddr_in *dst,
+                            const uint8_t payload[OBFS_PROBE_LEN]) {
+    unsigned char wire[OBFS_PROBE_LEN + OBFS_MAX_OVERHEAD + PSK_TAG_LEN];
+    int total = 0;
+    if (obfs_mode != OBFS_NONE) {
+        total = obfs_wrap(&probe_obfs, payload, OBFS_PROBE_LEN, wire, sizeof(wire));
+        if (total < 0) return -1;
+    } else if (psk_enabled) {
+        memcpy(wire, psk_tag, PSK_TAG_LEN);
+        memcpy(wire + PSK_TAG_LEN, payload, OBFS_PROBE_LEN);
+        total = PSK_TAG_LEN + OBFS_PROBE_LEN;
+    } else {
+        memcpy(wire, payload, OBFS_PROBE_LEN);
+        total = OBFS_PROBE_LEN;
+    }
+    int n = sendto(s, (const char *)wire, total, 0,
+                   (const struct sockaddr *)dst, sizeof(*dst));
+    return n == total ? 0 : -1;
+}
+
+static int unwrap_probe_frame(const unsigned char *pkt, int n, uint8_t out[OBFS_PROBE_LEN]) {
+    unsigned char plain[MTU + OBFS_MAX_OVERHEAD + 1];
+    const unsigned char *payload = pkt;
+    int plen = n;
+    if (obfs_mode != OBFS_NONE) {
+        plen = obfs_unwrap(&probe_obfs, pkt, (size_t)n, plain, sizeof(plain));
+        if (plen < OBFS_PROBE_LEN) return -1;
+        payload = plain;
+    } else if (psk_enabled) {
+        if (n < PSK_TAG_LEN + OBFS_PROBE_LEN || memcmp(pkt, psk_tag, PSK_TAG_LEN) != 0)
+            return -1;
+        payload = pkt + PSK_TAG_LEN;
+        plen = n - PSK_TAG_LEN;
+    }
+    if (!obfs_is_probe_payload(payload, (size_t)plen)) return -1;
+    memcpy(out, payload, OBFS_PROBE_LEN);
+    return 0;
+}
+
+static void handle_server_probe(const struct sockaddr_in *peer, const unsigned char *payload) {
+    if (!server || payload[8] != 1) return; /* Only respond to PING (kind=1). */
+    uint8_t rsp[OBFS_PROBE_LEN];
+    memcpy(rsp, payload, OBFS_PROBE_LEN);
+    rsp[8] = 2; /* PONG */
+    uint16_t pub_port = ntohs(peer->sin_port);
+    rsp[20] = (uint8_t)(pub_port >> 8);
+    rsp[21] = (uint8_t)(pub_port & 0xffU);
+    rsp[22] = 0; rsp[23] = 0;
+    ++probe_rx_packets;
+    send_probe_frame(udp, peer, rsp);
+}
+
+static int run_port_lottery(int n_cand, int n_probes, socket_t *out_sock,
+                            uint16_t *out_local_port, uint16_t *out_pub_port,
+                            double *out_loss_pct, double *out_min_rtt_ms, int *out_all_slow) {
+    if (n_cand < 1) n_cand = 1;
+    if (n_cand > LOTTERY_MAX_CAND) n_cand = LOTTERY_MAX_CAND;
+    if (n_probes < 5) n_probes = 5;
+    if (n_probes > LOTTERY_MAX_PROBES) n_probes = LOTTERY_MAX_PROBES;
+
+    socket_t socks[LOTTERY_MAX_CAND];
+    uint16_t lports[LOTTERY_MAX_CAND];
+    uint16_t pports[LOTTERY_MAX_CAND];
+    int rx_cnt[LOTTERY_MAX_CAND];
+    double min_rtt[LOTTERY_MAX_CAND];
+    uint64_t seen_mask[LOTTERY_MAX_CAND];
+    int opened = 0;
+
+    for (int i = 0; i < n_cand; ++i) {
+        socks[i] = open_socket(SOCK_DGRAM);
+        lports[i] = 0; pports[i] = 0; rx_cnt[i] = 0;
+        min_rtt[i] = 1e9; seen_mask[i] = 0ULL;
+        if (socks[i] == BAD_SOCKET) continue;
+        int buf_sz = UDP_BUF_BYTES;
+        setsockopt(socks[i], SOL_SOCKET, SO_RCVBUF, (const char *)&buf_sz, sizeof(buf_sz));
+        setsockopt(socks[i], SOL_SOCKET, SO_SNDBUF, (const char *)&buf_sz, sizeof(buf_sz));
+        struct sockaddr_in bind_sa = {0};
+        bind_sa.sin_family = AF_INET;
+        bind_sa.sin_addr.s_addr = bind_ip_set ? bind_ip_addr.s_addr : htonl(INADDR_ANY);
+        bind_sa.sin_port = 0;
+        if (bind(socks[i], (struct sockaddr *)&bind_sa, sizeof(bind_sa)) != 0) {
+            close_socket(socks[i]);
+            socks[i] = BAD_SOCKET;
+            continue;
+        }
+        lports[i] = socket_local_port(socks[i]);
+        ++opened;
+    }
+    if (opened == 0) return -1;
+
+    uint64_t t_start = relay_now_us();
+    uint64_t end_send = t_start + (uint64_t)n_probes * (uint64_t)LOTTERY_PROBE_INTERVAL_MS * 1000ULL;
+    uint64_t t_end = end_send + (uint64_t)LOTTERY_TAIL_DRAIN_MS * 1000ULL;
+    int next_round = 0;
+    uint64_t next_tx_us = t_start;
+
+    for (;;) {
+        uint64_t now_u = relay_now_us();
+        if (next_round < n_probes && now_u >= next_tx_us) {
+            for (int c = 0; c < n_cand; ++c) {
+                if (socks[c] == BAD_SOCKET) continue;
+                uint8_t req[OBFS_PROBE_LEN] = {0};
+                req[4] = 'S'; req[5] = 'P'; req[6] = 'L'; req[7] = 'T';
+                req[8] = 1; /* PING */
+                req[9] = (uint8_t)c;
+                req[10] = (uint8_t)((next_round >> 8) & 0xff);
+                req[11] = (uint8_t)(next_round & 0xff);
+                uint64_t tx_ts = relay_now_us();
+                for (int b = 0; b < 8; ++b)
+                    req[12 + b] = (uint8_t)((tx_ts >> (56 - b * 8)) & 0xffU);
+                send_probe_frame(socks[c], &target, req);
+            }
+            ++next_round;
+            next_tx_us = t_start + (uint64_t)next_round * (uint64_t)LOTTERY_PROBE_INTERVAL_MS * 1000ULL;
+        }
+        now_u = relay_now_us();
+        if (now_u >= t_end) break;
+
+        uint64_t wake_u = (next_round < n_probes && next_tx_us < t_end) ? next_tx_us : t_end;
+        uint64_t wait_u = (wake_u > now_u) ? (wake_u - now_u) : 0ULL;
+        if (wait_u > 10000ULL) wait_u = 10000ULL;
+
+        fd_set rset;
+        FD_ZERO(&rset);
+        socket_t maxfd = 0;
+        for (int c = 0; c < n_cand; ++c) {
+            if (socks[c] == BAD_SOCKET) continue;
+            FD_SET(socks[c], &rset);
+            if (socks[c] > maxfd) maxfd = socks[c];
+        }
+        struct timeval tv;
+        tv.tv_sec = (long)(wait_u / 1000000ULL);
+        tv.tv_usec = (long)(wait_u % 1000000ULL);
+        int rv = select((int)maxfd + 1, &rset, NULL, NULL, &tv);
+        if (rv <= 0) continue;
+
+        uint64_t rx_ts = relay_now_us();
+        unsigned char pkt[MTU + OBFS_MAX_OVERHEAD + 1];
+        for (int c = 0; c < n_cand; ++c) {
+            if (socks[c] == BAD_SOCKET || !FD_ISSET(socks[c], &rset)) continue;
+            for (;;) {
+                struct sockaddr_in from = {0};
+                socklen_t flen = sizeof(from);
+                int rn = recvfrom(socks[c], (char *)pkt, sizeof(pkt), 0,
+                                  (struct sockaddr *)&from, &flen);
+                if (rn <= 0) break;
+                uint8_t rsp[OBFS_PROBE_LEN];
+                if (unwrap_probe_frame(pkt, rn, rsp) != 0) continue;
+                if (rsp[8] != 2 || rsp[9] != (uint8_t)c) continue;
+                unsigned seq = ((unsigned)rsp[10] << 8) | (unsigned)rsp[11];
+                if (seq >= (unsigned)n_probes) continue;
+                if (seen_mask[c] & (UINT64_C(1) << seq)) continue;
+                seen_mask[c] |= (UINT64_C(1) << seq);
+                uint64_t tx_ts = 0;
+                for (int b = 0; b < 8; ++b) tx_ts = (tx_ts << 8) | (uint64_t)rsp[12 + b];
+                double rtt_ms = (rx_ts >= tx_ts) ? ((double)(rx_ts - tx_ts) / 1000.0) : 0.0;
+                if (rtt_ms < min_rtt[c]) min_rtt[c] = rtt_ms;
+                pports[c] = (uint16_t)(((uint16_t)rsp[20] << 8) | (uint16_t)rsp[21]);
+                ++rx_cnt[c];
+            }
+        }
+    }
+
+    int best = -1;
+    double best_score = 1e18;
+    int fast_cnt = 0;
+    for (int c = 0; c < n_cand; ++c) {
+        if (socks[c] == BAD_SOCKET) continue;
+        double loss = 100.0 * (double)(n_probes - rx_cnt[c]) / (double)n_probes;
+        if (rx_cnt[c] > 0 && loss < 15.0) ++fast_cnt;
+        double score = (rx_cnt[c] > 0) ? (loss * 4.0 + min_rtt[c]) : 1e12;
+        if (best < 0 || score < best_score) {
+            best = c;
+            best_score = score;
+        }
+    }
+    if (best < 0) return -1;
+
+    double best_loss = 100.0 * (double)(n_probes - rx_cnt[best]) / (double)n_probes;
+    double best_rtt = rx_cnt[best] > 0 ? min_rtt[best] : 0.0;
+    int all_slow = (rx_cnt[best] == 0 || best_loss >= 30.0) ? 1 : 0;
+    uint64_t elapsed_ms = (relay_now_us() - t_start) / 1000ULL;
+    ++lottery_runs;
+
+    /* Emit compact structured telemetry event for all candidates. */
+    char jbuf[2048];
+    int pos = snprintf(jbuf, sizeof(jbuf),
+                       "{\"event\":\"lottery\",\"run\":%d,\"candidates\":%d,\"probes\":%d"
+                       ",\"winner_idx\":%d,\"local_port\":%u,\"pub_port\":%u"
+                       ",\"loss_pct\":%.1f,\"min_rtt_ms\":%.1f,\"fast_ports\":%d"
+                       ",\"all_slow\":%s,\"elapsed_ms\":%" PRIu64 ",\"ports\":[",
+                       lottery_runs, opened, n_probes, best,
+                       (unsigned)lports[best], (unsigned)pports[best],
+                       best_loss, best_rtt, fast_cnt,
+                       all_slow ? "true" : "false", elapsed_ms);
+    for (int c = 0; c < n_cand && pos < (int)sizeof(jbuf) - 80; ++c) {
+        if (socks[c] == BAD_SOCKET) continue;
+        double loss = 100.0 * (double)(n_probes - rx_cnt[c]) / (double)n_probes;
+        double mr = rx_cnt[c] > 0 ? min_rtt[c] : 0.0;
+        pos += snprintf(jbuf + pos, sizeof(jbuf) - (size_t)pos,
+                        "%s{\"lp\":%u,\"pp\":%u,\"loss\":%.1f,\"rtt\":%.1f}",
+                        (c == 0 ? "" : ","), (unsigned)lports[c], (unsigned)pports[c], loss, mr);
+    }
+    snprintf(jbuf + pos, sizeof(jbuf) - (size_t)pos, "]}");
+    emit_json_line(jbuf);
+
+    for (int c = 0; c < n_cand; ++c) {
+        if (c != best && socks[c] != BAD_SOCKET) close_socket(socks[c]);
+    }
+    *out_sock = socks[best];
+    *out_local_port = lports[best];
+    *out_pub_port = pports[best];
+    *out_loss_pct = best_loss;
+    *out_min_rtt_ms = best_rtt;
+    *out_all_slow = all_slow;
+    return 0;
+}
+
 static void receive_datagrams(void) {
     unsigned char packet[MTU + OBFS_MAX_OVERHEAD + 1];
     unsigned char plain[MTU + OBFS_MAX_OVERHEAD + 1];
-    for (int count = 0; count < 128; ++count) {
+    for (int count = 0; count < 256; ++count) {
         struct sockaddr_in peer = {0};
         socklen_t size = sizeof(peer);
         int n = recvfrom(udp, (char *)packet, sizeof(packet), 0, (struct sockaddr *)&peer, &size);
@@ -528,6 +1112,16 @@ static void receive_datagrams(void) {
         int plen = n;
         if (obfs_mode != OBFS_NONE) {
             int dlen = obfs_unwrap(&obfs, packet, (size_t)n, plain, sizeof(plain));
+            if (dlen < 0) {
+                if (dlen == OBFS_ERR_REPLAY_DUP) ++rx_dropped_replay;
+                else if (dlen == OBFS_ERR_REPLAY_LATE) ++rx_dropped_late;
+                else ++rx_dropped_auth;
+                continue;
+            }
+            if (obfs_is_probe_payload(plain, (size_t)dlen)) {
+                handle_server_probe(&peer, plain);
+                continue;
+            }
             if (dlen < (int)sizeof(struct sscp_hdr) || dlen > MTU) {
                 ++rx_dropped_auth;
                 continue;
@@ -535,15 +1129,28 @@ static void receive_datagrams(void) {
             payload = plain;
             plen = dlen;
         } else if (psk_enabled) {
-            if (n < PSK_TAG_LEN + (int)sizeof(struct sscp_hdr) || n > MTU + PSK_TAG_LEN ||
-                memcmp(packet, psk_tag, PSK_TAG_LEN) != 0) {
+            if (n < PSK_TAG_LEN || memcmp(packet, psk_tag, PSK_TAG_LEN) != 0) {
                 ++rx_dropped_auth;
                 continue;
             }
             payload = packet + PSK_TAG_LEN;
             plen = n - PSK_TAG_LEN;
-        } else if (n < (int)sizeof(struct sscp_hdr) || n > MTU) {
-            continue;
+            if (obfs_is_probe_payload(payload, (size_t)plen)) {
+                handle_server_probe(&peer, payload);
+                continue;
+            }
+            if (plen < (int)sizeof(struct sscp_hdr) || plen > MTU) {
+                ++rx_dropped_auth;
+                continue;
+            }
+        } else {
+            if (obfs_is_probe_payload(packet, (size_t)n)) {
+                handle_server_probe(&peer, packet);
+                continue;
+            }
+            if (n < (int)sizeof(struct sscp_hdr) || n > MTU) {
+                continue;
+            }
         }
         struct sscp_hdr hdr;
         memcpy(&hdr, payload, sizeof(hdr));
@@ -555,7 +1162,8 @@ static void receive_datagrams(void) {
         if (!f || f->peer.sin_addr.s_addr != peer.sin_addr.s_addr || f->peer.sin_port != peer.sin_port)
             continue;
         sscp_input(NULL, payload, (size_t)plen);
-        if (cc_mode == RELAY_CC_PROB_GATED && (hdr.flags & SSCP_FLAG_ACK)) {
+        if ((cc_mode == RELAY_CC_PROB_GATED || cc_mode == RELAY_CC_PROB_GATED_CUBIC) &&
+            (hdr.flags & SSCP_FLAG_ACK)) {
             struct sscp_stream *s =
                 hashmap_get(&sscp_stream_map, (void *)(uintptr_t)f->id);
             if (s && s->state == SSCP_ESTABLISHED) {
@@ -582,7 +1190,7 @@ static void enqueue_header(struct flow *f, unsigned length) {
     f->queued = 2;
 }
 static int pump_upload(struct flow *f, int readable) {
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 16; ++i) {
         if (f->stream->snd_seq_q - f->stream->snd_una >= BACKLOG) break;
         if (!f->queued && f->confirm_pending) {
             enqueue_header(f, END_DELIVERED);
@@ -672,19 +1280,28 @@ static int run(void) {
             struct flow *f = &flows[i];
             if (!f->id) continue;
             if (sscp_is_closed(f->id)) {
+                const struct sscp_stream *cs =
+                    hashmap_get(&sscp_stream_map, (void *)(uintptr_t)f->id);
+                rtx_closed_total += (uint64_t)(cs ? cs->rtx_cnt : f->last_rtx_cnt);
+                mode_switches_closed_total += (uint64_t)f->mode_switches;
                 if (trace_file) {
                     trace_row("close", f);
                     fflush(trace_file);
                 }
                 if (f->tcp != BAD_SOCKET) close_socket(f->tcp);
-                printf("{\"event\":\"closed\",\"flow\":%d,\"tcp_read\":%" PRIu64 ",\"tcp_written\":%" PRIu64 "}\n",
-                       f->id, f->from_tcp, f->to_tcp);
+                ++flows_closed_total;
+                char cbuf[256];
+                snprintf(cbuf, sizeof(cbuf),
+                         "{\"event\":\"closed\",\"flow\":%d,\"tcp_read\":%" PRIu64 ",\"tcp_written\":%" PRIu64 "}",
+                         f->id, f->from_tcp, f->to_tcp);
+                emit_json_line(cbuf);
                 f->id = 0;
                 f->stream = NULL;
-                stats();
+                stats(0);
                 continue;
             }
             if (f->closing || f->stream->state != SSCP_ESTABLISHED) continue;
+            f->last_rtx_cnt = f->stream->rtx_cnt;
             if (server && f->tcp == BAD_SOCKET && open_destination(f)) { start_close(f); continue; }
             if (f->connecting) {
                 if (!FD_ISSET(f->tcp, &writes) && !FD_ISSET(f->tcp, &errors)) continue;
@@ -698,6 +1315,41 @@ static int run(void) {
                 start_close(f);
         }
         uint32_t now = sscp_now_time();
+        if (!server && lottery_retry_pending && !SEQ_GT(lottery_retry_due_ms, now)) {
+            int any_active = 0;
+            for (int i = 0; i < MAX_FLOWS; ++i) {
+                if (flows[i].id) { any_active = 1; break; }
+            }
+            if (!any_active) {
+                socket_t nsock = BAD_SOCKET;
+                uint16_t nlp = 0, npp = 0;
+                double nloss = 100.0, nrtt = 0.0;
+                int nall_slow = 1;
+                if (run_port_lottery(lottery_cand_count, lottery_probes_per_cand,
+                                     &nsock, &nlp, &npp, &nloss, &nrtt, &nall_slow) == 0) {
+                    if (nloss < lottery_best_loss_pct ||
+                        (nloss <= lottery_best_loss_pct + 2.0 && nrtt > 0.0 &&
+                         (lottery_best_rtt_ms <= 0.0 || nrtt < lottery_best_rtt_ms))) {
+                        close_socket(udp);
+                        udp = nsock;
+                        active_local_port = nlp;
+                        active_pub_port = npp;
+                        lottery_best_loss_pct = nloss;
+                        lottery_best_rtt_ms = nrtt;
+                    } else {
+                        close_socket(nsock);
+                    }
+                    ++lottery_backoff_retries;
+                    if (nall_slow && lottery_backoff_retries < LOTTERY_MAX_BACKOFF_RETRIES) {
+                        lottery_retry_due_ms = sscp_now_time() + lottery_backoff_sec * 1000U;
+                    } else {
+                        lottery_retry_pending = 0;
+                    }
+                } else {
+                    lottery_retry_pending = 0;
+                }
+            }
+        }
         if (trace_file && now - last_trace >= 100) {
             for (int i = 0; i < MAX_FLOWS; ++i) {
                 struct flow *f = &flows[i];
@@ -706,8 +1358,8 @@ static int run(void) {
             }
             last_trace = now;
         }
-        if (now - last >= 1000) {
-            stats();
+        if (stats_interval_sec > 0U && now - last >= stats_interval_sec * 1000U) {
+            stats(1);
             if (trace_file) fflush(trace_file);
             last = now;
         }
@@ -716,8 +1368,11 @@ static int run(void) {
 static void usage(void) {
     fprintf(stderr,
             "usage: sscp-relay client|server listen-ip port destination-ip port "
-            "[aimd|prob|prob-gated|cubic|cubic-loss10] [--psk KEY] [--obfs dtls|tls] "
-            "[--pad 0..64] [--dup 1..3] [--prob-span MS] [--prob-loss Q16] [--trace FILE]\n");
+            "[aimd|prob|prob-gated|prob-gated-cubic|cubic|cubic-loss10] [--psk KEY] [--obfs dtls|tls] "
+            "[--pad 0..64] [--dup 1..3] [--dup-step 1..500] "
+            "[--port-lottery 0..32] [--lottery-probes 5..50] [--lottery-backoff SEC] [--bind-ip IP] "
+            "[--stats-interval SEC] [--stats-skip-idle] [--diag-log FILE] [--diag-max-kb N] "
+            "[--prob-span MS] [--prob-loss Q16] [--trace FILE]\n");
 }
 int main(int argc, char **argv) {
     struct sockaddr_in local = {0};
@@ -753,6 +1408,53 @@ int main(int argc, char **argv) {
             long v = strtol(argv[++i], &end, 10);
             if (!*argv[i] || *end || v < 1 || v > 3) { usage(); return 2; }
             dup_copies = (int)v;
+        } else if (!strcmp(argv[i], "--dup-step")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v < 1 || v > 500) { usage(); return 2; }
+            dup_step_ms = (uint32_t)v;
+        } else if (!strcmp(argv[i], "--port-lottery")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v < 0 || v > LOTTERY_MAX_CAND) { usage(); return 2; }
+            lottery_cand_count = (int)v;
+        } else if (!strcmp(argv[i], "--lottery-probes")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v < 5 || v > LOTTERY_MAX_PROBES) { usage(); return 2; }
+            lottery_probes_per_cand = (int)v;
+        } else if (!strcmp(argv[i], "--lottery-backoff")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v < 5 || v > 600) { usage(); return 2; }
+            lottery_backoff_sec = (uint32_t)v;
+        } else if (!strcmp(argv[i], "--bind-ip")) {
+            if (i + 1 >= argc || inet_pton(AF_INET, argv[i + 1], &bind_ip_addr) != 1) {
+                usage(); return 2;
+            }
+            ++i;
+            bind_ip_set = 1;
+        } else if (!strcmp(argv[i], "--stats-interval")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v < 0 || v > 3600) { usage(); return 2; }
+            stats_interval_sec = (uint32_t)v;
+        } else if (!strcmp(argv[i], "--stats-skip-idle")) {
+            stats_skip_idle = 1;
+        } else if (!strcmp(argv[i], "--diag-log")) {
+            if (i + 1 >= argc || !argv[i + 1][0]) { usage(); return 2; }
+            diag_path = argv[++i];
+        } else if (!strcmp(argv[i], "--diag-max-kb")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v < 16 || v > 102400) { usage(); return 2; }
+            diag_max_bytes = (uint64_t)v * 1024ULL;
         } else if (!strcmp(argv[i], "--prob-span")) {
             if (i + 1 >= argc) { usage(); return 2; }
             char *end = NULL;
@@ -772,6 +1474,7 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "aimd")) cc_mode = RELAY_CC_AIMD;
             else if (!strcmp(argv[i], "prob")) cc_mode = RELAY_CC_PROB;
             else if (!strcmp(argv[i], "prob-gated")) cc_mode = RELAY_CC_PROB_GATED;
+            else if (!strcmp(argv[i], "prob-gated-cubic")) cc_mode = RELAY_CC_PROB_GATED_CUBIC;
             else if (!strcmp(argv[i], "cubic")) cc_mode = RELAY_CC_CUBIC;
             else if (!strcmp(argv[i], "cubic-loss10")) cc_mode = RELAY_CC_CUBIC_LOSS10;
             else { usage(); return 2; }
@@ -787,8 +1490,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, "--obfs requires --psk KEY\n");
             return 2;
         }
-        if (obfs_ctx_init(&obfs, obfs_mode, server, psk_secret, obfs_pad) != 0) {
+        if (obfs_ctx_init(&obfs, obfs_mode, server, psk_secret, obfs_pad) != 0 ||
+            obfs_ctx_init(&probe_obfs, obfs_mode, server, psk_secret, obfs_pad) != 0) {
             fprintf(stderr, "failed to initialize AEAD obfs context\n");
+            return 1;
+        }
+    }
+    if (diag_path) {
+        diag_file = fopen(diag_path, "wb");
+        if (!diag_file) {
+            fprintf(stderr, "cannot open diag log file: %s\n", diag_path);
             return 1;
         }
     }
@@ -806,30 +1517,68 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 1;
+    if (timeBeginPeriod(1) == TIMERR_NOERROR) {
+        win_timer_active = 1;
+        atexit(win_timer_cleanup);
+    }
 #else
     signal(SIGPIPE, SIG_IGN);
 #endif
-    udp = open_socket(SOCK_DGRAM);
-    if (!server) listener = open_socket(SOCK_STREAM);
-    socket_t bound = server ? udp : listener;
-    if (udp == BAD_SOCKET || bound == BAD_SOCKET ||
-        bind(bound, (struct sockaddr *)&local, sizeof(local)) || (!server && listen(listener, MAX_FLOWS))) {
-        fprintf(stderr, "cannot open relay listener at %s:%s\n", argv[2], argv[3]);
-        return 1;
-    }
-    int buf_sz = UDP_BUF_BYTES;
-    setsockopt(udp, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_sz, sizeof(buf_sz));
-    setsockopt(udp, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_sz, sizeof(buf_sz));
-    /* Winsock requires a bound datagram socket before selecting it for reads. */
-    if (!server) {
-        struct sockaddr_in ephemeral = {0};
-        ephemeral.sin_family = AF_INET;
-        if (bind(udp, (struct sockaddr *)&ephemeral, sizeof(ephemeral))) return 1;
+    if (server) {
+        udp = open_socket(SOCK_DGRAM);
+        if (udp == BAD_SOCKET || bind(udp, (struct sockaddr *)&local, sizeof(local))) {
+            fprintf(stderr, "cannot open relay listener at %s:%s\n", argv[2], argv[3]);
+            return 1;
+        }
+        int buf_sz = UDP_BUF_BYTES;
+        setsockopt(udp, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_sz, sizeof(buf_sz));
+        setsockopt(udp, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_sz, sizeof(buf_sz));
+        active_local_port = socket_local_port(udp);
+    } else {
+        listener = open_socket(SOCK_STREAM);
+        if (listener == BAD_SOCKET ||
+            bind(listener, (struct sockaddr *)&local, sizeof(local)) ||
+            listen(listener, MAX_FLOWS)) {
+            fprintf(stderr, "cannot open relay listener at %s:%s\n", argv[2], argv[3]);
+            return 1;
+        }
+        if (lottery_cand_count > 0) {
+            int all_slow = 0;
+            if (run_port_lottery(lottery_cand_count, lottery_probes_per_cand, &udp,
+                                 &active_local_port, &active_pub_port,
+                                 &lottery_best_loss_pct, &lottery_best_rtt_ms,
+                                 &all_slow) != 0) {
+                fprintf(stderr, "port lottery failed to open UDP sockets\n");
+                return 1;
+            }
+            if (all_slow) {
+                lottery_retry_pending = 1;
+                lottery_retry_due_ms = sscp_now_time() + lottery_backoff_sec * 1000U;
+            }
+        } else {
+            udp = open_socket(SOCK_DGRAM);
+            if (udp == BAD_SOCKET) return 1;
+            int buf_sz = UDP_BUF_BYTES;
+            setsockopt(udp, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_sz, sizeof(buf_sz));
+            setsockopt(udp, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_sz, sizeof(buf_sz));
+            struct sockaddr_in ephemeral = {0};
+            ephemeral.sin_family = AF_INET;
+            ephemeral.sin_addr.s_addr = bind_ip_set ? bind_ip_addr.s_addr : htonl(INADDR_ANY);
+            if (bind(udp, (struct sockaddr *)&ephemeral, sizeof(ephemeral))) return 1;
+            active_local_port = socket_local_port(udp);
+        }
     }
     if (sscp_init(MAX_FLOWS)) return 1;
     if (sscp_prob_configure(&ct_calibration, 100, 8000)) return 1;
     setvbuf(stdout, NULL, _IONBF, 0);
     next_id = sscp_now_time() % INT_MAX;
-    puts("{\"event\":\"ready\"}");
+    last_stat_us = relay_now_us();
+    char rbuf[256];
+    snprintf(rbuf, sizeof(rbuf),
+             "{\"event\":\"ready\",\"role\":\"%s\",\"cc\":\"%s\",\"dup\":%d,\"dup_step_ms\":%u"
+             ",\"local_port\":%u,\"pub_port\":%u,\"replay_bits\":%d,\"stats_interval\":%u}",
+             server ? "server" : "client", relay_cc_names[cc_mode], dup_copies, dup_step_ms,
+             (unsigned)active_local_port, (unsigned)active_pub_port, OBFS_REPLAY_BITS, stats_interval_sec);
+    emit_json_line(rbuf);
     return run();
 }

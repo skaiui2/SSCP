@@ -5,7 +5,8 @@
  *   - Outer DTLS 1.2 Application Data (13B: 17 fe fd 00 01 <seq48> <len16>)
  *     or TLS 1.2 Application Data (5B: 17 03 03 <len16>) header
  *   - Per-process 32-bit OS CSPRNG boot_id + 48-bit monotonic seq (80-bit unique nonce)
- *   - Encrypted random padding for small packets + 64-bit sliding anti-replay window
+ *   - Encrypted random padding for small packets + 4096-bit sliding anti-replay window
+ *   - Stateless AEAD-authenticated probe frames (zero replay-window perturbation)
  */
 #ifndef SSCP_RELAY_OBFS_H
 #define SSCP_RELAY_OBFS_H
@@ -36,9 +37,23 @@ enum {
     OBFS_SEQ_LEN      = 6,
     OBFS_TAG_LEN      = 16,
     OBFS_MAX_PAD      = 64,
+    OBFS_REPLAY_WORDS = 64,
+    OBFS_REPLAY_BITS  = OBFS_REPLAY_WORDS * 64,
+    /* Unwrap error codes (all < 0 for backwards compatibility). */
+    OBFS_ERR_AUTH        = -1,
+    OBFS_ERR_REPLAY_DUP  = -2,
+    OBFS_ERR_REPLAY_LATE = -3,
+    /* Stateless encrypted Port-Lottery probe framing (fd == 0 + "SPLT"). */
+    OBFS_PROBE_LEN       = 24,
     /* Worst-case overhead: 13B DTLS + 4B boot_id + 1B pad_len + 64B pad + 16B tag = 98B */
     OBFS_MAX_OVERHEAD = OBFS_DTLS_HDR_LEN + OBFS_BOOT_LEN + 1 + OBFS_MAX_PAD + OBFS_TAG_LEN
 };
+
+static int obfs_is_probe_payload(const uint8_t *pt, size_t len) {
+    return len >= OBFS_PROBE_LEN &&
+           pt[0] == 0 && pt[1] == 0 && pt[2] == 0 && pt[3] == 0 &&
+           pt[4] == 'S' && pt[5] == 'P' && pt[6] == 'L' && pt[7] == 'T';
+}
 
 /* ---------- OS CSPRNG ---------- */
 
@@ -428,11 +443,11 @@ struct obfs_ctx {
     uint8_t rx_salt[2];
     uint8_t tx_boot[OBFS_BOOT_LEN];
     uint64_t tx_seq;
-    /* 64-bit sliding anti-replay window for authenticated peer packets. */
+    /* 1024-bit sliding anti-replay window for authenticated peer packets. */
     int rx_replay_init;
     uint8_t rx_boot[OBFS_BOOT_LEN];
     uint64_t rx_max_seq;
-    uint64_t rx_bitmap;
+    uint64_t rx_bitmap[OBFS_REPLAY_WORDS];
     uint32_t pad_rng;
 };
 
@@ -548,36 +563,62 @@ static int obfs_wrap(struct obfs_ctx *ctx, const uint8_t *pt, size_t pt_len,
     return (int)total_len;
 }
 
+static void obfs_bitmap_shift_left(uint64_t bm[OBFS_REPLAY_WORDS], uint64_t shift) {
+    if (shift >= OBFS_REPLAY_BITS) {
+        memset(bm, 0, sizeof(uint64_t) * OBFS_REPLAY_WORDS);
+        return;
+    }
+    unsigned word_shift = (unsigned)(shift >> 6);
+    unsigned bit_shift = (unsigned)(shift & 63U);
+    if (word_shift > 0) {
+        for (int i = OBFS_REPLAY_WORDS - 1; i >= (int)word_shift; --i)
+            bm[i] = bm[i - word_shift];
+        for (unsigned i = 0; i < word_shift; ++i)
+            bm[i] = 0ULL;
+    }
+    if (bit_shift > 0) {
+        for (int i = OBFS_REPLAY_WORDS - 1; i > 0; --i)
+            bm[i] = (bm[i] << bit_shift) | (bm[i - 1] >> (64U - bit_shift));
+        bm[0] <<= bit_shift;
+    }
+}
+
 static int obfs_replay_check_and_accept(struct obfs_ctx *ctx, const uint8_t boot[4], uint64_t seq) {
-    if (seq == 0) return -1;
+    if (seq == 0) return OBFS_ERR_AUTH;
     if (!ctx->rx_replay_init || memcmp(ctx->rx_boot, boot, OBFS_BOOT_LEN) != 0) {
         /* Authenticated packet from a fresh peer boot_id: reset window. */
         memcpy(ctx->rx_boot, boot, OBFS_BOOT_LEN);
         ctx->rx_max_seq = seq;
-        ctx->rx_bitmap = 1ULL;
+        memset(ctx->rx_bitmap, 0, sizeof(ctx->rx_bitmap));
+        ctx->rx_bitmap[0] = 1ULL;
         ctx->rx_replay_init = 1;
         return 0;
     }
     if (seq > ctx->rx_max_seq) {
         uint64_t shift = seq - ctx->rx_max_seq;
-        ctx->rx_bitmap = (shift >= 64) ? 1ULL : ((ctx->rx_bitmap << shift) | 1ULL);
+        obfs_bitmap_shift_left(ctx->rx_bitmap, shift);
+        ctx->rx_bitmap[0] |= 1ULL;
         ctx->rx_max_seq = seq;
         return 0;
     }
     uint64_t diff = ctx->rx_max_seq - seq;
-    if (diff >= 64) return -1;
-    if (ctx->rx_bitmap & (1ULL << diff)) return -1;
-    ctx->rx_bitmap |= (1ULL << diff);
+    if (diff >= OBFS_REPLAY_BITS) return OBFS_ERR_REPLAY_LATE;
+    unsigned w = (unsigned)(diff >> 6);
+    uint64_t mask = UINT64_C(1) << (unsigned)(diff & 63U);
+    if (ctx->rx_bitmap[w] & mask) return OBFS_ERR_REPLAY_DUP;
+    ctx->rx_bitmap[w] |= mask;
     return 0;
 }
 
 /*
  * Verify & decrypt one wire datagram into `pt_out` (caller provides >= wire_len).
- * Returns decrypted SSCP packet length > 0 on success, or -1 (silent drop) on failure.
+ * Returns decrypted payload length > 0 on success, or OBFS_ERR_* (< 0) on failure.
+ * Stateless probe frames (obfs_is_probe_payload) are authenticated & decrypted
+ * without perturbing the active session's sliding replay window.
  */
 static int obfs_unwrap(struct obfs_ctx *ctx, const uint8_t *wire, size_t wire_len,
                        uint8_t *pt_out, size_t pt_cap) {
-    if (!ctx || ctx->mode == OBFS_NONE) return -1;
+    if (!ctx || ctx->mode == OBFS_NONE) return OBFS_ERR_AUTH;
     size_t hdr_len, wire_nonce_len;
     const uint8_t *boot;
     uint64_t seq;
@@ -586,27 +627,27 @@ static int obfs_unwrap(struct obfs_ctx *ctx, const uint8_t *wire, size_t wire_le
     if (ctx->mode == OBFS_DTLS) {
         hdr_len = OBFS_DTLS_HDR_LEN;
         wire_nonce_len = OBFS_BOOT_LEN;
-        if (wire_len < hdr_len + wire_nonce_len + 1 + OBFS_TAG_LEN) return -1;
+        if (wire_len < hdr_len + wire_nonce_len + 1 + OBFS_TAG_LEN) return OBFS_ERR_AUTH;
         if (wire[0] != 0x17 || wire[1] != 0xFE || wire[2] != 0xFD ||
-            wire[3] != 0x00 || wire[4] != 0x01) return -1;
+            wire[3] != 0x00 || wire[4] != 0x01) return OBFS_ERR_AUTH;
         seq = obfs_load48_be(wire + 5);
         rec_len = (uint16_t)(((uint16_t)wire[11] << 8) | wire[12]);
         boot = wire + 13;
     } else {
         hdr_len = OBFS_TLS_HDR_LEN;
         wire_nonce_len = OBFS_BOOT_LEN + OBFS_SEQ_LEN;
-        if (wire_len < hdr_len + wire_nonce_len + 1 + OBFS_TAG_LEN) return -1;
-        if (wire[0] != 0x17 || wire[1] != 0x03 || wire[2] != 0x03) return -1;
+        if (wire_len < hdr_len + wire_nonce_len + 1 + OBFS_TAG_LEN) return OBFS_ERR_AUTH;
+        if (wire[0] != 0x17 || wire[1] != 0x03 || wire[2] != 0x03) return OBFS_ERR_AUTH;
         rec_len = (uint16_t)(((uint16_t)wire[3] << 8) | wire[4]);
         boot = wire + 5;
         seq = obfs_load48_be(wire + 5 + OBFS_BOOT_LEN);
     }
 
-    if ((size_t)rec_len + hdr_len != wire_len) return -1;
+    if ((size_t)rec_len + hdr_len != wire_len) return OBFS_ERR_AUTH;
     size_t aad_len = hdr_len + wire_nonce_len;
-    if (wire_len < aad_len + 1 + OBFS_TAG_LEN) return -1;
+    if (wire_len < aad_len + 1 + OBFS_TAG_LEN) return OBFS_ERR_AUTH;
     size_t inner_len = wire_len - aad_len - OBFS_TAG_LEN;
-    if (inner_len > pt_cap) return -1;
+    if (inner_len > pt_cap) return OBFS_ERR_AUTH;
 
     /* Authenticate & decrypt BEFORE mutating replay window! */
     uint8_t nonce[12];
@@ -614,14 +655,20 @@ static int obfs_unwrap(struct obfs_ctx *ctx, const uint8_t *wire, size_t wire_le
     const uint8_t *ct = wire + aad_len;
     const uint8_t *tag = ct + inner_len;
     if (obfs_aead_open(ctx->rx_key, nonce, wire, aad_len, ct, inner_len, tag, pt_out) != 0)
-        return -1;
-
-    if (obfs_replay_check_and_accept(ctx, boot, seq) != 0)
-        return -1;
+        return OBFS_ERR_AUTH;
 
     uint8_t pad = pt_out[inner_len - 1];
-    if ((size_t)pad + 1U >= inner_len) return -1;
-    return (int)(inner_len - 1U - (size_t)pad);
+    if ((size_t)pad + 1U >= inner_len) return OBFS_ERR_AUTH;
+    size_t pt_len = inner_len - 1U - (size_t)pad;
+
+    /* Authenticated Port-Lottery probe frames bypass session replay window mutation. */
+    if (obfs_is_probe_payload(pt_out, pt_len))
+        return (int)pt_len;
+
+    int rc = obfs_replay_check_and_accept(ctx, boot, seq);
+    if (rc != 0) return rc;
+
+    return (int)pt_len;
 }
 
 #endif /* SSCP_RELAY_OBFS_H */
