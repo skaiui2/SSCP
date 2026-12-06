@@ -136,6 +136,7 @@ struct flow {
     uint32_t block_acks, block_queued_acks;
     uint32_t block_unloaded_gaps, block_queued_gaps;
     uint32_t low_loss_since_ms;
+    uint32_t queue_kick_until_ms;
 };
 static struct flow flows[MAX_FLOWS];
 static struct sscp_stream ct_calibration;
@@ -144,7 +145,7 @@ static socket_t udp, listener = BAD_SOCKET;
 static int server;
 static uint32_t next_id;
 static enum relay_cc_mode cc_mode = RELAY_CC_AIMD;
-static uint32_t prob_span_ms = 100U;
+static uint32_t prob_span_ms = 24U;
 static uint32_t prob_loss_q16 = 8000U;
 static int psk_enabled;
 static unsigned char psk_tag[PSK_TAG_LEN];
@@ -168,6 +169,12 @@ static uint16_t active_local_port;
 static uint16_t active_pub_port;
 static double lottery_best_rtt_ms;
 static double lottery_best_loss_pct;
+static uint32_t watchdog_sec = 8U;
+static uint32_t watchdog_cooldown_sec = 15U;
+static uint32_t watchdog_tx_start_ms;
+static uint64_t watchdog_tx_at_last_rx;
+static uint32_t watchdog_cooldown_until_ms;
+static uint32_t watchdog_rebinds;
 struct dup_slot {
     int active;
     uint32_t due_ms;
@@ -276,14 +283,14 @@ static void stats(int periodic) {
              ",\"rtx_packets\":%" PRIu64 ",\"rtt_min_ms\":%.1f,\"rtt_srtt_ms\":%.1f"
              ",\"cwnd_kb\":%" PRIu64 ",\"tcp_read_mbps\":%.2f,\"tcp_written_mbps\":%.2f"
              ",\"tcp_read_peak_mbps\":%.2f,\"tcp_written_peak_mbps\":%.2f"
-             ",\"local_port\":%u,\"pub_port\":%u,\"lottery_runs\":%d}",
+             ",\"local_port\":%u,\"pub_port\":%u,\"lottery_runs\":%d,\"watchdog_rebinds\":%u}",
              tx_bytes, rx_bytes, tx_packets, rx_packets,
              rx_dropped_auth, rx_dropped_replay, rx_dropped_late,
              dup_tx_packets, dup_queue_drops, app_read, app_written,
              active_flows, flows_closed_total, prob_active_flows, mode_switches_total,
              rtx_total, rtt_min_ms, rtt_srtt_ms,
              cwnd_sum / UINT64_C(1024), read_mbps, written_mbps, peak_read_mbps, peak_written_mbps,
-             (unsigned)active_local_port, (unsigned)active_pub_port, lottery_runs);
+             (unsigned)active_local_port, (unsigned)active_pub_port, lottery_runs, watchdog_rebinds);
     emit_json_line(buf);
 }
 
@@ -424,10 +431,10 @@ static void assess_evidence(struct flow *f, struct sscp_stream *stream, uint32_t
         f->live_ppm = (double)f->admission_ppm;
         uint32_t adm_q16 = (uint32_t)(((uint64_t)f->admission_ppm * 65536ULL) / 1000000ULL);
         if (adm_q16 > 65535U) adm_q16 = 65535U;
-        sscp_prob_configure(stream, 100, adm_q16);
+        sscp_prob_configure(stream, prob_span_ms, adm_q16);
         stream->cc_phase = SSCP_CC_PHASE_INC;
         stream->cong_q_ema = 0;
-        stream->ssthresh = CWND_WIN_MAX;
+        stream->ssthresh = 0;
     }
     if (trace_file) {
         trace_row("switch", f);
@@ -559,8 +566,11 @@ static void assess_evidence_cubic(struct flow *f, struct sscp_stream *stream, ui
     }
 
     uint32_t block_tx_now = f->block_segments + f->block_gaps;
-    int block_ready = ((now - f->block_tick >= 1500U * SSCP_TICK_SCALE && block_tx_now >= 16) ||
-                       block_tx_now >= 64);
+    int block_ready = f->prob_active
+        ? ((now - f->block_tick >= 1500U * SSCP_TICK_SCALE && block_tx_now >= 16) ||
+           block_tx_now >= 64)
+        : ((now - f->block_tick >= 600U * SSCP_TICK_SCALE && block_tx_now >= 8) ||
+           block_tx_now >= 32);
     double queued_frac = f->block_acks ? ((double)f->block_queued_acks / (double)f->block_acks) : 0.0;
     uint32_t unloaded_ppm = 0U;
 
@@ -571,13 +581,14 @@ static void assess_evidence_cubic(struct flow *f, struct sscp_stream *stream, ui
             ? (uint32_t)((uint64_t)f->block_gaps * 1000000U / block_tx) : 0U;
         unloaded_ppm = block_tx
             ? (uint32_t)((uint64_t)f->block_unloaded_gaps * 1000000U / block_tx) : 0U;
-        int enough = block_tx >= 16;
+        int enough = block_tx >= (f->prob_active ? 16U : 8U);
         int sustained_queue = (f->backlog_ewma >= 3.5) || (queued_frac >= 0.40) || !queue_allows_prob(stream);
-        int severe_queue = !queue_allows_prob(stream);
+        int severe_queue = !queue_allows_prob(stream) &&
+            ((f->prob_active ? f->live_ppm : (double)f->recent_ppm) <= (double)GATED_ENTER_PPM);
         int loss_is_congestive = (f->block_queued_gaps > f->block_unloaded_gaps);
 
         if (enough && !sustained_queue && !loss_is_congestive && unloaded_ppm >= GATED_FAST_ENTER_PPM) {
-            /* Fast-path: overwhelming non-congestive loss (>= 3.0%), promote in 1 block. */
+            /* Fast-path: overwhelming non-congestive loss (>= 3.0%), promote in 1 block (~0.6s). */
             f->qualifying_blocks = 2;
             f->low_loss_blocks = 0;
             f->low_loss_since_ms = 0;
@@ -596,12 +607,12 @@ static void assess_evidence_cubic(struct flow *f, struct sscp_stream *stream, ui
                 f->low_loss_blocks = 0;
                 f->low_loss_since_ms = 0;
             }
-            /* Time-scaled demotion guard: require >= max(2000ms, 4*RTT) of low loss to avoid
-             * false demotion inside a quiet refractory phase of a 288ms periodic loss cycle. */
-            uint32_t demote_ms = 2000U * SSCP_TICK_SCALE;
-            if (stream->rtt_base && (stream->rtt_base << 2) > demote_ms)
-                demote_ms = stream->rtt_base << 2;
-            int sustained_low_loss = (f->low_loss_blocks >= 2 && f->low_loss_since_ms &&
+            /* Hysteresis demotion guard: require >= max(4000ms, 8*RTT) of sustained low loss
+             * so evening-peak quiet intervals never flap back to CUBIC prematurely. */
+            uint32_t demote_ms = 4000U * SSCP_TICK_SCALE;
+            if (stream->rtt_base && (stream->rtt_base << 3) > demote_ms)
+                demote_ms = stream->rtt_base << 3;
+            int sustained_low_loss = (f->low_loss_blocks >= 3 && f->low_loss_since_ms &&
                                       (now - f->low_loss_since_ms) >= demote_ms);
             if (!enough || sustained_low_loss || severe_queue ||
                 (!f->prob_active && (sustained_queue || loss_is_congestive)))
@@ -618,12 +629,20 @@ static void assess_evidence_cubic(struct flow *f, struct sscp_stream *stream, ui
         f->max_backlog_packets = 0;
     }
 
-    if (stream->fr_active && !f->prob_active) return;
-    if (!queue_allows_prob(stream)) {
+    int clean_queue_kick = !queue_allows_prob(stream) &&
+        ((f->prob_active ? f->live_ppm : (double)f->recent_ppm) <= (double)GATED_ENTER_PPM);
+    if (clean_queue_kick) {
+        if (f->prob_active)
+            f->queue_kick_until_ms = now + 5000U * SSCP_TICK_SCALE;
         f->high_evidence = 0;
         f->qualifying_blocks = 0;
     }
-    int next_mode = f->high_evidence && queue_allows_prob(stream);
+    int in_cooldown = f->queue_kick_until_ms && SEQ_LT(now, f->queue_kick_until_ms);
+    if (in_cooldown) {
+        f->high_evidence = 0;
+        f->qualifying_blocks = 0;
+    }
+    int next_mode = f->high_evidence && !clean_queue_kick && !in_cooldown;
     if (next_mode == f->prob_active) return;
 
     f->prob_active = next_mode;
@@ -640,7 +659,8 @@ static void assess_evidence_cubic(struct flow *f, struct sscp_stream *stream, ui
         sscp_prob_configure(stream, prob_span_ms, adm_q16);
         stream->cc_phase = SSCP_CC_PHASE_INC;
         stream->cong_q_ema = 0;
-        stream->ssthresh = CWND_WIN_MAX;
+        stream->fr_active = 0;
+        stream->ssthresh = 0;
     } else {
         /* Smooth handoff back to RFC 9438 CUBIC from current cwnd (zero stale-epoch jump). */
         stream->cubic_epoch_start = 0;
@@ -675,7 +695,7 @@ static void gated_cubic_on_sender_ack(struct sscp_stream *stream, uint32_t acked
     int active_before = f->prob_active;
     assess_evidence_cubic(f, stream, acked);
     if (f->prob_active)
-        gated_prob_ack(f, stream, acked);
+        sscp_prob_on_ack(stream, acked);
     else
         f->native_ack(stream, acked);
     if (active_before && f->prob_active && phase_before != stream->cc_phase)
@@ -841,6 +861,7 @@ static struct flow *new_flow(int id, struct sockaddr_in peer) {
                 sscp_prob_configure(&ct_calibration, prob_span_ms, prob_loss_q16);
             f->native_ack = f->stream->cc_on_ack;
             f->stream->cc_on_ack      = gated_on_sender_ack;
+            f->stream->cc_on_rtt      = sscp_prob_on_rtt;
             f->stream->cc_on_loss     = gated_on_loss;
             f->stream->cc_on_timeout  = gated_on_timeout;
             f->stream->cc_pacing_work = gated_pacing_work;
@@ -849,6 +870,7 @@ static struct flow *new_flow(int id, struct sockaddr_in peer) {
                 sscp_prob_configure(&ct_calibration, prob_span_ms, prob_loss_q16);
             f->native_ack = f->stream->cc_on_ack;
             f->stream->cc_on_ack      = gated_cubic_on_sender_ack;
+            f->stream->cc_on_rtt      = sscp_prob_on_rtt;
             f->stream->cc_on_loss     = gated_cubic_on_loss;
             f->stream->cc_on_timeout  = gated_cubic_on_timeout;
             f->stream->cc_pacing_work = gated_cubic_pacing_work;
@@ -1099,6 +1121,53 @@ static int run_port_lottery(int n_cand, int n_probes, socket_t *out_sock,
     return 0;
 }
 
+static int rebind_client_udp_socket(const char *reason, uint64_t tx_unanswered, uint32_t silent_ms) {
+    socket_t nsock = BAD_SOCKET;
+    uint16_t old_lp = active_local_port, nlp = 0, npp = 0;
+    double nloss = 100.0, nrtt = 0.0;
+    int nall_slow = 0;
+    if (lottery_cand_count > 0) {
+        if (run_port_lottery(lottery_cand_count, lottery_probes_per_cand, &nsock,
+                             &nlp, &npp, &nloss, &nrtt, &nall_slow) != 0)
+            return -1;
+        lottery_best_loss_pct = nloss;
+        lottery_best_rtt_ms = nrtt;
+    } else {
+        nsock = open_socket(SOCK_DGRAM);
+        if (nsock == BAD_SOCKET) return -1;
+        int buf_sz = UDP_BUF_BYTES;
+        setsockopt(nsock, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_sz, sizeof(buf_sz));
+        setsockopt(nsock, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_sz, sizeof(buf_sz));
+        struct sockaddr_in ephemeral = {0};
+        ephemeral.sin_family = AF_INET;
+        ephemeral.sin_addr.s_addr = bind_ip_set ? bind_ip_addr.s_addr : htonl(INADDR_ANY);
+        if (bind(nsock, (struct sockaddr *)&ephemeral, sizeof(ephemeral)) != 0) {
+            close_socket(nsock);
+            return -1;
+        }
+        nlp = socket_local_port(nsock);
+    }
+    if (udp != BAD_SOCKET) close_socket(udp);
+    udp = nsock;
+    active_local_port = nlp;
+    active_pub_port = npp;
+    memset(dup_queue, 0, sizeof(dup_queue));
+    uint32_t now = sscp_now_time();
+    watchdog_tx_start_ms = 0U;
+    watchdog_tx_at_last_rx = tx_packets;
+    watchdog_cooldown_until_ms = now + watchdog_cooldown_sec * 1000U;
+    ++watchdog_rebinds;
+    char ebuf[320];
+    snprintf(ebuf, sizeof(ebuf),
+             "{\"event\":\"udp_rebind\",\"reason\":\"%s\",\"rebind\":%u"
+             ",\"old_local_port\":%u,\"new_local_port\":%u,\"pub_port\":%u"
+             ",\"tx_unanswered\":%" PRIu64 ",\"silent_ms\":%u}",
+             reason, watchdog_rebinds, (unsigned)old_lp, (unsigned)nlp,
+             (unsigned)npp, tx_unanswered, silent_ms);
+    emit_json_line(ebuf);
+    return 0;
+}
+
 static void receive_datagrams(void) {
     unsigned char packet[MTU + OBFS_MAX_OVERHEAD + 1];
     unsigned char plain[MTU + OBFS_MAX_OVERHEAD + 1];
@@ -1155,12 +1224,22 @@ static void receive_datagrams(void) {
         struct sscp_hdr hdr;
         memcpy(&hdr, payload, sizeof(hdr));
         if (!hdr.fd || hdr.fd > INT_MAX) continue;
+        if (!server) {
+            watchdog_tx_start_ms = 0U;
+            watchdog_tx_at_last_rx = tx_packets;
+        }
         struct flow *f = flow_for_fd(hdr.fd);
         if (!f && server && hdr.flags == SSCP_FLAG_CONNECT && plen == (int)sizeof(hdr)
             && !hdr.len && !sscp_checksum(payload, (size_t)plen))
             f = new_flow((int)hdr.fd, peer);
-        if (!f || f->peer.sin_addr.s_addr != peer.sin_addr.s_addr || f->peer.sin_port != peer.sin_port)
-            continue;
+        if (!f) continue;
+        if (f->peer.sin_addr.s_addr != peer.sin_addr.s_addr || f->peer.sin_port != peer.sin_port) {
+            if (server && obfs_mode != OBFS_NONE && !sscp_checksum(payload, (size_t)plen)) {
+                f->peer = peer;
+            } else {
+                continue;
+            }
+        }
         sscp_input(NULL, payload, (size_t)plen);
         if ((cc_mode == RELAY_CC_PROB_GATED || cc_mode == RELAY_CC_PROB_GATED_CUBIC) &&
             (hdr.flags & SSCP_FLAG_ACK)) {
@@ -1315,6 +1394,17 @@ static int run(void) {
                 start_close(f);
         }
         uint32_t now = sscp_now_time();
+        if (!server && watchdog_sec > 0U) {
+            uint64_t tx_unanswered = tx_packets - watchdog_tx_at_last_rx;
+            if (tx_unanswered > 0ULL) {
+                if (watchdog_tx_start_ms == 0U) watchdog_tx_start_ms = now ? now : 1U;
+                uint32_t silent_ms = (uint32_t)(now - watchdog_tx_start_ms);
+                if (tx_unanswered >= 20ULL && silent_ms >= watchdog_sec * 1000U &&
+                    !SEQ_GT(watchdog_cooldown_until_ms, now)) {
+                    rebind_client_udp_socket("rx_blackout", tx_unanswered, silent_ms);
+                }
+            }
+        }
         if (!server && lottery_retry_pending && !SEQ_GT(lottery_retry_due_ms, now)) {
             int any_active = 0;
             for (int i = 0; i < MAX_FLOWS; ++i) {
@@ -1370,7 +1460,7 @@ static void usage(void) {
             "usage: sscp-relay client|server listen-ip port destination-ip port "
             "[aimd|prob|prob-gated|prob-gated-cubic|cubic|cubic-loss10] [--psk KEY] [--obfs dtls|tls] "
             "[--pad 0..64] [--dup 1..3] [--dup-step 1..500] "
-            "[--port-lottery 0..32] [--lottery-probes 5..50] [--lottery-backoff SEC] [--bind-ip IP] "
+            "[--port-lottery 0..32] [--lottery-probes 5..50] [--lottery-backoff SEC] [--watchdog 0..600] [--bind-ip IP] "
             "[--stats-interval SEC] [--stats-skip-idle] [--diag-log FILE] [--diag-max-kb N] "
             "[--prob-span MS] [--prob-loss Q16] [--trace FILE]\n");
 }
@@ -1432,6 +1522,13 @@ int main(int argc, char **argv) {
             long v = strtol(argv[++i], &end, 10);
             if (!*argv[i] || *end || v < 5 || v > 600) { usage(); return 2; }
             lottery_backoff_sec = (uint32_t)v;
+        } else if (!strcmp(argv[i], "--watchdog")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v < 0 || v > 600) { usage(); return 2; }
+            watchdog_sec = (uint32_t)v;
+            watchdog_cooldown_sec = (watchdog_sec >= 5U) ? 15U : (watchdog_sec > 0U ? watchdog_sec * 2U : 15U);
         } else if (!strcmp(argv[i], "--bind-ip")) {
             if (i + 1 >= argc || inet_pton(AF_INET, argv[i + 1], &bind_ip_addr) != 1) {
                 usage(); return 2;
