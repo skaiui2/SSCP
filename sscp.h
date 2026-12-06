@@ -266,9 +266,14 @@ struct sscp_stream {
     int32_t  z;
     uint16_t cong_q;
     uint16_t cong_q_ema;
+    uint16_t cong_q_delay;
 
     uint8_t cc_phase;
     uint8_t cc_id;
+    uint32_t prob_dec_until;
+    uint32_t rtt_env_win_ts;
+    uint32_t rtt_env_prev;
+    uint32_t rtt_env_curr;
 
     uint32_t ssthresh;
     uint32_t recover_seq;
