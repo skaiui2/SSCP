@@ -175,6 +175,11 @@ static uint32_t watchdog_tx_start_ms;
 static uint64_t watchdog_tx_at_last_rx;
 static uint32_t watchdog_cooldown_until_ms;
 static uint32_t watchdog_rebinds;
+static uint32_t lane_check_ms;
+static uint64_t lane_prev_tx;
+static uint64_t lane_prev_rtx;
+static int lane_bad_streak;
+static uint32_t lane_escape_cooldown_until_ms;
 struct dup_slot {
     int active;
     uint32_t due_ms;
@@ -1083,7 +1088,7 @@ static int run_port_lottery(int n_cand, int n_probes, socket_t *out_sock,
 
     double best_loss = 100.0 * (double)(n_probes - rx_cnt[best]) / (double)n_probes;
     double best_rtt = rx_cnt[best] > 0 ? min_rtt[best] : 0.0;
-    int all_slow = (rx_cnt[best] == 0 || best_loss >= 30.0) ? 1 : 0;
+    int all_slow = (rx_cnt[best] == 0 || best_loss >= 15.0) ? 1 : 0;
     uint64_t elapsed_ms = (relay_now_us() - t_start) / 1000ULL;
     ++lottery_runs;
 
@@ -1121,17 +1126,60 @@ static int run_port_lottery(int n_cand, int n_probes, socket_t *out_sock,
     return 0;
 }
 
-static int rebind_client_udp_socket(const char *reason, uint64_t tx_unanswered, uint32_t silent_ms) {
+static void collect_lane_health(uint64_t *rtx_out, double *min_ms_out, double *srtt_ms_out) {
+    uint64_t rtx_total = rtx_closed_total;
+    uint32_t min_base = 0, srtt_sum = 0, srtt_cnt = 0;
+    for (int i = 0; i < MAX_FLOWS; ++i) {
+        if (!flows[i].id) continue;
+        const struct sscp_stream *s =
+            hashmap_get(&sscp_stream_map, (void *)(uintptr_t)flows[i].id);
+        if (!s) {
+            rtx_total += (uint64_t)flows[i].last_rtx_cnt;
+            continue;
+        }
+        flows[i].last_rtx_cnt = s->rtx_cnt;
+        rtx_total += (uint64_t)s->rtx_cnt;
+        if (s->rtt_base && (!min_base || s->rtt_base < min_base)) min_base = s->rtt_base;
+        if (s->srtt) { srtt_sum += s->srtt; ++srtt_cnt; }
+    }
+    *rtx_out = rtx_total;
+    *min_ms_out = min_base ? ((double)min_base / (double)SSCP_TICK_SCALE) : 0.0;
+    *srtt_ms_out = srtt_cnt ? (((double)srtt_sum / (double)srtt_cnt) / (double)SSCP_TICK_SCALE) : 0.0;
+}
+
+static int rebind_client_udp_socket(const char *reason, uint64_t tx_unanswered,
+                                    uint32_t silent_ms, int require_better) {
     socket_t nsock = BAD_SOCKET;
     uint16_t old_lp = active_local_port, nlp = 0, npp = 0;
     double nloss = 100.0, nrtt = 0.0;
     int nall_slow = 0;
+    uint32_t now = sscp_now_time();
     if (lottery_cand_count > 0) {
         if (run_port_lottery(lottery_cand_count, lottery_probes_per_cand, &nsock,
                              &nlp, &npp, &nloss, &nrtt, &nall_slow) != 0)
             return -1;
+        now = sscp_now_time();
+        if (require_better) {
+            int better = (!nall_slow) ||
+                         (nloss + 5.0 < lottery_best_loss_pct) ||
+                         (nloss <= lottery_best_loss_pct + 2.0 && nrtt > 0.0 &&
+                          (lottery_best_rtt_ms <= 0.0 || nrtt + 15.0 < lottery_best_rtt_ms));
+            if (!better) {
+                close_socket(nsock);
+                lane_bad_streak = 0;
+                lane_escape_cooldown_until_ms = now + 30000U;
+                return 1;
+            }
+        }
         lottery_best_loss_pct = nloss;
         lottery_best_rtt_ms = nrtt;
+        if (nall_slow) {
+            lottery_retry_pending = 1;
+            lottery_retry_due_ms = now + lottery_backoff_sec * 1000U;
+        } else {
+            lottery_retry_pending = 0;
+            lottery_backoff_retries = 0;
+        }
     } else {
         nsock = open_socket(SOCK_DGRAM);
         if (nsock == BAD_SOCKET) return -1;
@@ -1152,18 +1200,24 @@ static int rebind_client_udp_socket(const char *reason, uint64_t tx_unanswered, 
     active_local_port = nlp;
     active_pub_port = npp;
     memset(dup_queue, 0, sizeof(dup_queue));
-    uint32_t now = sscp_now_time();
     watchdog_tx_start_ms = 0U;
     watchdog_tx_at_last_rx = tx_packets;
     watchdog_cooldown_until_ms = now + watchdog_cooldown_sec * 1000U;
+    uint64_t rtx_now = 0; double m_rtt = 0.0, s_rtt = 0.0;
+    collect_lane_health(&rtx_now, &m_rtt, &s_rtt);
+    lane_check_ms = now;
+    lane_prev_tx = tx_packets;
+    lane_prev_rtx = rtx_now;
+    lane_bad_streak = 0;
+    lane_escape_cooldown_until_ms = now + 30000U;
     ++watchdog_rebinds;
     char ebuf[320];
     snprintf(ebuf, sizeof(ebuf),
              "{\"event\":\"udp_rebind\",\"reason\":\"%s\",\"rebind\":%u"
              ",\"old_local_port\":%u,\"new_local_port\":%u,\"pub_port\":%u"
-             ",\"tx_unanswered\":%" PRIu64 ",\"silent_ms\":%u}",
+             ",\"tx_unanswered\":%" PRIu64 ",\"silent_ms\":%u,\"loss_pct\":%.1f,\"rtt_ms\":%.1f}",
              reason, watchdog_rebinds, (unsigned)old_lp, (unsigned)nlp,
-             (unsigned)npp, tx_unanswered, silent_ms);
+             (unsigned)npp, tx_unanswered, silent_ms, nloss, nrtt);
     emit_json_line(ebuf);
     return 0;
 }
@@ -1401,42 +1455,40 @@ static int run(void) {
                 uint32_t silent_ms = (uint32_t)(now - watchdog_tx_start_ms);
                 if (tx_unanswered >= 20ULL && silent_ms >= watchdog_sec * 1000U &&
                     !SEQ_GT(watchdog_cooldown_until_ms, now)) {
-                    rebind_client_udp_socket("rx_blackout", tx_unanswered, silent_ms);
+                    rebind_client_udp_socket("rx_blackout", tx_unanswered, silent_ms, 0);
                 }
             }
         }
-        if (!server && lottery_retry_pending && !SEQ_GT(lottery_retry_due_ms, now)) {
-            int any_active = 0;
-            for (int i = 0; i < MAX_FLOWS; ++i) {
-                if (flows[i].id) { any_active = 1; break; }
+        if (!server && lottery_cand_count > 0 && lottery_retry_pending &&
+            !SEQ_GT(lottery_retry_due_ms, now)) {
+            int rc = rebind_client_udp_socket("lottery_upgrade", 0ULL, 0U, 1);
+            if (rc != 0 || lottery_retry_pending) {
+                ++lottery_backoff_retries;
+                uint32_t wait_s = lottery_backoff_sec;
+                if (lottery_backoff_retries >= 3 && wait_s < 30U) wait_s = 30U;
+                lottery_retry_pending = 1;
+                lottery_retry_due_ms = sscp_now_time() + wait_s * 1000U;
             }
-            if (!any_active) {
-                socket_t nsock = BAD_SOCKET;
-                uint16_t nlp = 0, npp = 0;
-                double nloss = 100.0, nrtt = 0.0;
-                int nall_slow = 1;
-                if (run_port_lottery(lottery_cand_count, lottery_probes_per_cand,
-                                     &nsock, &nlp, &npp, &nloss, &nrtt, &nall_slow) == 0) {
-                    if (nloss < lottery_best_loss_pct ||
-                        (nloss <= lottery_best_loss_pct + 2.0 && nrtt > 0.0 &&
-                         (lottery_best_rtt_ms <= 0.0 || nrtt < lottery_best_rtt_ms))) {
-                        close_socket(udp);
-                        udp = nsock;
-                        active_local_port = nlp;
-                        active_pub_port = npp;
-                        lottery_best_loss_pct = nloss;
-                        lottery_best_rtt_ms = nrtt;
-                    } else {
-                        close_socket(nsock);
-                    }
-                    ++lottery_backoff_retries;
-                    if (nall_slow && lottery_backoff_retries < LOTTERY_MAX_BACKOFF_RETRIES) {
-                        lottery_retry_due_ms = sscp_now_time() + lottery_backoff_sec * 1000U;
-                    } else {
-                        lottery_retry_pending = 0;
+        }
+        if (!server && lottery_cand_count > 0 && (now - lane_check_ms) >= 5000U) {
+            uint64_t rtx_now = 0;
+            double min_ms = 0.0, srtt_ms = 0.0;
+            collect_lane_health(&rtx_now, &min_ms, &srtt_ms);
+            uint64_t dtx = (tx_packets >= lane_prev_tx) ? (tx_packets - lane_prev_tx) : 0ULL;
+            uint64_t drtx = (rtx_now >= lane_prev_rtx) ? (rtx_now - lane_prev_rtx) : 0ULL;
+            lane_check_ms = now;
+            lane_prev_tx = tx_packets;
+            lane_prev_rtx = rtx_now;
+            if (!SEQ_GT(lane_escape_cooldown_until_ms, now)) {
+                int high_loss = (dtx >= 40ULL && drtx >= 10ULL && drtx * 100ULL >= dtx * 18ULL);
+                int slow_bucket = (dtx >= 20ULL && min_ms > 0.0 && (srtt_ms - min_ms) >= 100.0 &&
+                                   drtx >= 4ULL && drtx * 100ULL >= dtx * 8ULL);
+                if (high_loss || slow_bucket) {
+                    if (++lane_bad_streak >= 2) {
+                        rebind_client_udp_socket("lane_degraded", drtx, 10000U, 1);
                     }
                 } else {
-                    lottery_retry_pending = 0;
+                    lane_bad_streak = 0;
                 }
             }
         }
