@@ -2491,11 +2491,13 @@ static inline void sscp_md_prob(struct sscp_stream *ss)
     float d_q_ms = 0.0f;
     float jitter_ms = 0.0f;
     uint32_t rtt_filt;
+    uint32_t p_eff;
     float gamma;
     float beta_d;
     float p;
     float l_loss;
     float z_delay;
+    float z_loss;
     float z_total;
     float d_eff_ms;
 
@@ -2522,21 +2524,30 @@ static inline void sscp_md_prob(struct sscp_stream *ss)
     gamma = (float)ss->prob_gamma_q16 / 65536.0f;
     beta_d = (float)ss->prob_beta_q16 / 65536.0f;
 
-    /* Scale-invariant extreme-loss backstop: L_p = beta_p * p^2 / (1 - p) */
-    p = (float)ss->p / 65536.0f;
+    /*
+     * Decoupled asymmetric extreme-loss backstop:
+     *   p_eff = min(p_fast, p_ema)  (slow trigger resists wireless bursts;
+     *                                fast release exits DEC in 1 RTT)
+     *   z     = max(gamma + beta_d * d_q, gamma + beta_p * p_eff^2 / (1 - p_eff))
+     */
+    p_eff = (ss->p < ss->p_ema) ? ss->p : ss->p_ema;
+    p = (float)p_eff / 65536.0f;
     if (p > 0.98f)
         p = 0.98f;
     l_loss = SSCP_PROB_BETA_P * ((p * p) / (1.0f - p));
 
     z_delay = gamma + beta_d * d_q_ms;
-    z_total = z_delay + l_loss;
+    z_loss = gamma + l_loss;
+    z_total = (z_delay >= z_loss) ? z_delay : z_loss;
 
     if (z_delay > 20.0f) z_delay = 20.0f;
     if (z_delay < -20.0f) z_delay = -20.0f;
     if (z_total > 20.0f) z_total = 20.0f;
     if (z_total < -20.0f) z_total = -20.0f;
 
-    d_eff_ms = d_q_ms + ((beta_d > 0.0f) ? (l_loss / beta_d) : 0.0f);
+    d_eff_ms = (beta_d > 0.0f) ? ((z_total - gamma) / beta_d) : d_q_ms;
+    if (d_eff_ms < 0.0f)
+        d_eff_ms = 0.0f;
     if (d_eff_ms > 30000.0f)
         d_eff_ms = 30000.0f;
 
