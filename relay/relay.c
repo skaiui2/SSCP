@@ -1384,6 +1384,7 @@ static void watch(socket_t s, fd_set *set, socket_t *largest) {
 static int run(void) {
     uint32_t last = sscp_now_time();
     uint32_t last_trace = last;
+    uint32_t prev_loop_ms = last;
     for (;;) {
         fd_set reads, writes, errors;
         FD_ZERO(&reads); FD_ZERO(&writes); FD_ZERO(&errors);
@@ -1404,6 +1405,53 @@ static int run(void) {
         if (select((int)largest + 1, &reads, &writes, &errors, &timeout) < 0) {
             if (transient()) continue;
             return 1;
+        }
+        {
+            uint32_t loop_now = sscp_now_time();
+            uint32_t loop_gap = loop_now - prev_loop_ms;
+            prev_loop_ms = loop_now;
+            if (!server && loop_gap >= 10000U) {
+                /*
+                 * OS sleep/suspend jump detected (>= 10 s on a 1 ms select loop).
+                 * Pre-sleep flows have already expired on the server and would
+                 * otherwise flood retransmits, poison SRTT, and trigger a
+                 * lane_degraded/rx_blackout rebind storm. Reclaim them cleanly
+                 * and rebind once.
+                 */
+                int purged = 0;
+                for (int i = 0; i < MAX_FLOWS; ++i) {
+                    struct flow *f = &flows[i];
+                    if (!f->id) continue;
+                    struct sscp_stream *cs =
+                        hashmap_get(&sscp_stream_map, (void *)(uintptr_t)f->id);
+                    rtx_closed_total += (uint64_t)(cs ? cs->rtx_cnt : f->last_rtx_cnt);
+                    mode_switches_closed_total += (uint64_t)f->mode_switches;
+                    if (cs) sscp_stream_free(cs);
+                    if (f->tcp != BAD_SOCKET) { close_socket(f->tcp); f->tcp = BAD_SOCKET; }
+                    ++flows_closed_total;
+                    f->id = 0;
+                    f->stream = NULL;
+                    ++purged;
+                }
+                memset(dup_queue, 0, sizeof(dup_queue));
+                {
+                    char wbuf[192];
+                    snprintf(wbuf, sizeof(wbuf),
+                             "{\"event\":\"sleep_wake\",\"gap_ms\":%u,\"purged_flows\":%d}",
+                             loop_gap, purged);
+                    emit_json_line(wbuf);
+                }
+                if (rebind_client_udp_socket("sleep_wake", 0ULL, loop_gap, 0) != 0 &&
+                    lottery_cand_count > 0) {
+                    /* Wi-Fi may still be re-associating right after wake; retry in 3 s */
+                    lottery_retry_pending = 1;
+                    lottery_retry_due_ms = sscp_now_time() + 3000U;
+                }
+                last = sscp_now_time();
+                last_trace = last;
+                prev_loop_ms = last;
+                continue;
+            }
         }
         if (!server && FD_ISSET(listener, &reads)) accept_client();
         if (FD_ISSET(udp, &reads)) receive_datagrams();
@@ -1505,6 +1553,7 @@ static int run(void) {
             if (trace_file) fflush(trace_file);
             last = now;
         }
+        prev_loop_ms = sscp_now_time();
     }
 }
 static void usage(void) {

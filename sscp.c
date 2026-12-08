@@ -1070,11 +1070,13 @@ void sscp_snd_buf_free(struct sscp_stream *ss, uint32_t ack)
 
 static inline void sscp_update_loss(struct sscp_stream *ss)
 {
-    uint32_t max_wnd = (P_WND >> 1) > 0 ? (P_WND >> 1) : 1U;
     uint32_t cwnd_segs = ss->cwnd / (uint32_t)MSS;
-    uint32_t wnd = cwnd_segs < max_wnd ? cwnd_segs : max_wnd;
-    if (wnd < 4U)
-        wnd = 4U;
+    /* Scale-invariant ~1/4 RTT loss sampling window (4 updates per RTT) */
+    uint32_t wnd = cwnd_segs >> 2;
+    if (wnd < 8U)
+        wnd = 8U;
+    if (wnd > 512U)
+        wnd = 512U;
     if (ss->sent_cnt < wnd)
         return;
 
@@ -1083,15 +1085,17 @@ static inline void sscp_update_loss(struct sscp_stream *ss)
     if (p_sample > 65535U)
         p_sample = 65535U;
 
+    /* Fast ~1 RTT EMA (3/4 + 1/4) for prompt DEC release */
     if (ss->p == 0)
         ss->p = p_sample;
     else
         ss->p = (ss->p * 3U + p_sample) >> 2;
 
+    /* Slow ~4 RTT EMA (15/16 + 1/16) to resist wireless micro-blackouts */
     if (ss->p_ema == 0)
         ss->p_ema = p_sample;
     else
-        ss->p_ema = (ss->p_ema * 31U + p_sample) >> 5;
+        ss->p_ema = (ss->p_ema * 15U + p_sample) >> 4;
 
     ss->sent_cnt = 0;
     ss->loss_cnt = 0;
@@ -2092,9 +2096,12 @@ static void sscp_est_process(struct sscp_stream *ss,
                 uint32_t now = sscp_now_time();
                 uint32_t sample = SEQ_GT(now, time_val) ? (now - time_val) : 1U;
 
-                ss->rtt_sample = sample;
-                sscp_update_rtt_base(ss);
-                sscp_update_rtt(ss);
+                /* Discard absurd samples (e.g., OS sleep/suspend clock jumps > 30 s) */
+                if (sample <= (30000U * SSCP_TICK_SCALE)) {
+                    ss->rtt_sample = sample;
+                    sscp_update_rtt_base(ss);
+                    sscp_update_rtt(ss);
+                }
             }
         }
 
@@ -2526,8 +2533,8 @@ static inline void sscp_md_prob(struct sscp_stream *ss)
 
     /*
      * Decoupled asymmetric extreme-loss backstop:
-     *   p_eff = min(p_fast, p_ema)  (slow trigger resists wireless bursts;
-     *                                fast release exits DEC in 1 RTT)
+     *   p_eff = min(p_fast, p_ema)  (slow ~4-RTT trigger resists wireless bursts;
+     *                                fast ~1-RTT release exits DEC promptly)
      *   z     = max(gamma + beta_d * d_q, gamma + beta_p * p_eff^2 / (1 - p_eff))
      */
     p_eff = (ss->p < ss->p_ema) ? ss->p : ss->p_ema;
