@@ -1,0 +1,69 @@
+name: Real-WAN Dataset Baseline
+on:
+  push:
+    branches: ['main']
+  pull_request:
+    branches: ['main']
+  workflow_dispatch:
+    inputs:
+      cc:
+        description: Comma-separated CC modes to evaluate
+        type: string
+        default: prob,cubic,aimd
+      span_ms:
+        description: PROB span_ms parameter
+        type: string
+        default: '48'
+      strict_gate:
+        description: Fail job if primary CC regresses >15% vs baseline
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  wan-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run 15-case Real-WAN dataset baseline suite
+        env:
+          CC_MODES: ${{ inputs.cc || 'prob,cubic,aimd' }}
+          SPAN_MS: ${{ inputs.span_ms || '48' }}
+          STRICT_GATE: ${{ inputs.strict_gate || 'false' }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "$STRICT_GATE" = "true" ]; then
+            EXTRA_ARGS="--strict-gate"
+          fi
+          python3 test/wan_baseline/run_wan_baseline.py \
+            --cc "$CC_MODES" \
+            --span-ms "$SPAN_MS" \
+            --jobs 4 \
+            --out build-wan-baseline \
+            --baseline test/wan_baseline/baseline.json \
+            --baseline-label "committed main baseline.json" \
+            $EXTRA_ARGS
+
+      - name: Publish Real-WAN baseline summary
+        if: always()
+        run: |
+          if [ -f build-wan-baseline/report.md ]; then
+            cat build-wan-baseline/report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "FAIL: build-wan-baseline/report.md was not generated." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wan-baseline-report
+          path: |
+            build-wan-baseline/report.md
+            build-wan-baseline/results.csv
+            build-wan-baseline/results.json
+          retention-days: 30
