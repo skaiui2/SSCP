@@ -1,6 +1,6 @@
 # SSCP User Guide
 
-[使用手册 (中文)](../中文/使用手册.md) · [README](../../README.md) · [Testing Guide](../../test/README.md)
+[使用手册 (中文)](../中文/使用手册.md) · [README](../../README.md) · [Transport Tuning](TransportTuning.md) · [Testing Guide](../../test/README.md)
 
 SSCP is a lightweight, stream-oriented reliable transport protocol implemented over UDP. It provides in-order byte stream delivery, flow control, acknowledgments, retransmissions, and congestion control.
 
@@ -15,8 +15,7 @@ extern uint32_t sscp_now_time(void);
 ```
 
 Physical timeout constants scale with the clock:
-- Initial retransmission timeout (RTO) is 1000 ms.
-- Dynamic bounds clamp RTO between 200 ms and 2000 ms once RTT samples are observed.
+- Default initial RTO is 500 ms, dynamically clamped within `[200 ms, 2000 ms]` once RTT samples arrive (all tunable in `sscp.h`).
 - Before an SRTT sample exists, pacing falls back to a 1 ms interval.
 
 ## Pacing Policy
@@ -54,7 +53,7 @@ Allocates an SSCP stream and binds it to packet I/O callbacks (`send`, `recv`, `
 int sscp_set_cc(int fd, enum sscp_cc_id cc_id);
 int sscp_prob_configure(struct sscp_stream *ss, uint32_t rtt_span_ms, uint32_t loss_q16);
 ```
-Selects `SSCP_CC_AIMD` or `SSCP_CC_PROB` while the stream is in `SSCP_CLOSED`.
+Selects `SSCP_CC_PROB` (default), `SSCP_CC_AIMD`, or `SSCP_CC_CUBIC` while the stream is in `SSCP_CLOSED`.
 
 ### 4. Connection Establishment
 

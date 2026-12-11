@@ -27,7 +27,7 @@ SSCP is strictly decoupled from underlying packet transports and has been battle
 - Receiver-advertised flow-control window
 - Smoothed RTT, RTT variance, and dynamic RTO estimation
 - Full CONNECT and FIN connection lifecycle
-- Pluggable congestion control: SSCP-PROB and AIMD baseline
+- Pluggable congestion control: `SSCP-PROB`, `CUBIC` (RFC 9438 + HyStart), and `AIMD` baseline
 - Sender-side pacing based on `cwnd / RTT`
 - Intrusive red-black trees for timers and out-of-order buffers
 - Clean C implementation with no external runtime dependencies
@@ -53,6 +53,7 @@ stateDiagram-v2
 ## Congestion Control and Pacing
 
 - **SSCP-PROB**: Combines smoothed loss rate with RTT inflation to produce a continuous congestion signal, driving nonlinear window adjustments.
+- **CUBIC**: RFC 9438 cubic window growth with jitter-tolerant HyStart delay-based slow-start exit for high-BDP paths.
 - **AIMD**: Standard additive-increase, multiplicative-decrease controller used as a baseline.
 - **Pacing**: Dispatches packets admitted by `cwnd` using per-packet intervals derived from RTT and `cwnd`. Batches start at `max(next_slot, now)` and preserve pacing intervals across empty queue states.
 
@@ -112,8 +113,10 @@ python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
 
 - User Guide (English): [docs/English/UserGuide.md](docs/English/UserGuide.md)
 - 使用手册 (中文): [docs/中文/使用手册.md](docs/中文/使用手册.md)
-- Testing Guide (English): [test/README.md](test/README.md)
-- 测试说明 (中文): [docs/中文/测试说明.md](docs/中文/测试说明.md)
+- Transport Tuning (English): [docs/English/TransportTuning.md](docs/English/TransportTuning.md)
+- 参数调优与传输机制 (中文): [docs/中文/参数调优与传输机制.md](docs/中文/参数调优与传输机制.md)
+- Testing & CI/CD Guide (English): [test/README.md](test/README.md)
+- 测试与 CI/CD 说明 (中文): [docs/中文/测试说明.md](docs/中文/测试说明.md)
 - README (中文): [docs/中文/README中文.md](docs/中文/README中文.md)
 
 ## Contributing

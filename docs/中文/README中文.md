@@ -27,7 +27,7 @@ SSCP 与底层链路严格解耦，已经在资源受限嵌入式设备、跨洋
 - 接收窗口流量控制
 - 平滑 RTT、RTT 方差统计与动态 RTO 估算
 - 完整的 CONNECT 三次握手与 FIN 连接生命周期管理
-- 可插拔拥塞控制机制：SSCP-PROB（非线性概率估计）与 AIMD 基准
+- 可插拔拥塞控制机制：`SSCP-PROB`、`CUBIC`（RFC 9438 + HyStart）与 `AIMD` 基准
 - 基于 `cwnd / RTT` 的发送端 Pacing 速率平滑
 - 基于侵入式红黑树的高效定时器与乱序队列管理
 - 纯 C 语言实现，无第三方运行时依赖
@@ -53,6 +53,7 @@ stateDiagram-v2
 ## 拥塞控制与 Pacing
 
 - **SSCP-PROB**：综合平滑丢包率与 RTT 膨胀程度生成连续的拥塞似然信号，驱动平滑的非线性窗口增减。
+- **CUBIC**：RFC 9438 三次方增长曲线，内置抗无线抖动 HyStart 延迟慢启动退出机制。
 - **AIMD**：标准加性增大、乘性减小拥塞控制器，作为基准对比。
 - **Pacing**：在拥塞窗口允许发送的情况下，根据 RTT 与 cwnd 为每个数据包计算离散间隔并由定时器调度，发送队列空闲时持久保留尾槽，避免突发注入。
 
@@ -100,12 +101,22 @@ python3 test/sscptrace.py test/results/udp-test -o test/results/udp-test/trace.x
 java -jar jPlot.jar test/results/udp-test/trace.xpl
 ```
 
+### 5. 真实跨洋数据集基线（CI）
+
+```sh
+python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
+```
+
+> **说明**：[`test/wan_baseline/`](../../test/wan_baseline/README.md) 中的跨太平洋真实数据集采集自跨洲开发分支（`feat/sscp-relay-wan-v2`）。`main` 当前默认 `prob` 算法并非为跨洲高损无线场景设计，其结果仅作为 CI 中性参照基线。
+
 ## 相关文档
 
 - User Guide (English): [docs/English/UserGuide.md](../English/UserGuide.md)
 - 使用手册 (中文): [docs/中文/使用手册.md](使用手册.md)
-- Testing Guide (English): [test/README.md](../../test/README.md)
-- 测试说明 (中文): [docs/中文/测试说明.md](测试说明.md)
+- Transport Tuning (English): [docs/English/TransportTuning.md](../English/TransportTuning.md)
+- 参数调优与传输机制 (中文): [docs/中文/参数调优与传输机制.md](参数调优与传输机制.md)
+- Testing & CI/CD Guide (English): [test/README.md](../../test/README.md)
+- 测试与 CI/CD 说明 (中文): [docs/中文/测试说明.md](测试说明.md)
 - README (English): [README.md](../../README.md)
 
 ## 参与贡献
