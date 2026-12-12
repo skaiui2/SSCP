@@ -333,8 +333,13 @@ static void sscp_rto_reset_snd_q(struct sscp_stream *ss, int clear_sack)
         sb = container_of(n, struct sscp_buf, list);
         if (clear_sack)
             sb->sacked = 0;
-        if (!sb->sacked)
+        if (!sb->sacked) {
+            if (sb->retransmitted) {
+                sb->tx_ambiguous = 1;
+                sb->tx_inflight = 0;
+            }
             sb->retransmitted = 0;
+        }
     }
     if (clear_sack)
         ss->sacked_bytes = 0;
@@ -409,6 +414,7 @@ static void sscp_timer_ack_cb(void *arg)
             hold = SSCP_ACK_DELAY_MS;
         memset(&delayed_sh, 0, sizeof(delayed_sh));
         delayed_sh.time_val = htonl(ntohl(ss->ack_echo_time) + hold);
+        delayed_sh.pkt_id = ss->ack_echo_pkt_id;
         sscp_output_ack(ss, &delayed_sh);
         return;
     }
@@ -438,6 +444,7 @@ static void sscp_schedule_ack(struct sscp_stream *ss,
 {
     if (data_sh && data_sh->time_val) {
         ss->ack_echo_time = data_sh->time_val;
+        ss->ack_echo_pkt_id = data_sh->pkt_id;
         ss->ack_recv_time = sscp_now_time();
     }
     if (ss->ack_pending < UINT16_MAX)
@@ -1037,9 +1044,15 @@ static void sscp_process_data(struct sscp_stream *s, struct sscp_buf *sb)
 /*
 *When get ack, remote has acked, must free buf.
 */
+#if SSCP_PROB_ADAPT_SPAN
+static void sscp_prob_adapt_sample(struct sscp_stream *ss, uint32_t tx_inflight);
+#endif
+
 void sscp_snd_buf_free(struct sscp_stream *ss, uint32_t ack)
 {
     struct list_node *cur = ss->snd_q.next;
+    uint32_t matched_flight = 0;
+    uint32_t last_clean_flight = 0;
 
     while (cur != &ss->snd_q) {
         struct sscp_buf *sb = container_of(cur, struct sscp_buf, list);
@@ -1049,6 +1062,17 @@ void sscp_snd_buf_free(struct sscp_stream *ss, uint32_t ack)
         uint32_t end_seq     = sb->seq + payload_len;
 
         if (SEQ_LEQ(end_seq, ack)) {
+#if SSCP_PROB_ADAPT_SPAN
+            if (ss->rtt_echo_pkt_id != 0U && sb->pkt_id == ss->rtt_echo_pkt_id) {
+                if (!sb->retransmitted && !sb->tx_ambiguous && sb->tx_inflight > 0)
+                    matched_flight = sb->tx_inflight;
+                ss->rtt_echo_pkt_id = 0;
+            }
+#endif
+            if (!sb->sacked && !sb->retransmitted && !sb->tx_ambiguous && sb->tx_inflight > 0)
+                last_clean_flight = sb->tx_inflight;
+            else
+                last_clean_flight = 0;
             if (sb->sacked) {
                 if (ss->sacked_bytes >= payload_len)
                     ss->sacked_bytes -= payload_len;
@@ -1066,6 +1090,14 @@ void sscp_snd_buf_free(struct sscp_stream *ss, uint32_t ack)
 
         break;
     }
+#if SSCP_PROB_ADAPT_SPAN
+    if (ss->cc_id == SSCP_CC_PROB) {
+        if (matched_flight > 0U)
+            sscp_prob_adapt_sample(ss, matched_flight);
+        else if (ss->rtt_updated == 2 && last_clean_flight > 0U)
+            sscp_prob_adapt_sample(ss, last_clean_flight);
+    }
+#endif
 }
 
 static inline void sscp_update_loss(struct sscp_stream *ss)
@@ -1380,6 +1412,15 @@ static int sscp_sack_mark_and_retransmit(struct sscp_stream *ss,
         if (SEQ_GT(sb->pkt_id, highest_id))
             break;
 
+#if SSCP_PROB_ADAPT_SPAN
+        if (ss->rtt_echo_pkt_id != 0U && sb->pkt_id == ss->rtt_echo_pkt_id) {
+            if (ss->cc_id == SSCP_CC_PROB &&
+                !sb->retransmitted && !sb->tx_ambiguous && sb->tx_inflight > 0)
+                sscp_prob_adapt_sample(ss, sb->tx_inflight);
+            ss->rtt_echo_pkt_id = 0;
+        }
+#endif
+
         payload_len = (uint32_t)(sb->len - sizeof(struct sscp_hdr));
         if (sscp_sack_bit(base_id, map_words, map, sb->pkt_id)) {
             if (!sb->sacked) {
@@ -1624,10 +1665,13 @@ void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh)
     sh->wnd = htonl(ss->rcv_wnd);
     sh->flags = SSCP_FLAG_ACK;
     sh->fd = ss->dst_fd;
-    if (data_sh && data_sh->time_val)
+    if (data_sh && data_sh->time_val) {
         sh->time_val = data_sh->time_val;
+        sh->pkt_id = data_sh->pkt_id;
+    }
     ss->ack_pending = 0;
     ss->ack_echo_time = 0;
+    ss->ack_echo_pkt_id = 0;
     ss->ack_recv_time = 0;
     sscp_timer_delete(&ss->t_ack);
 
@@ -1667,6 +1711,13 @@ void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
     hdr->fd     = ss->dst_fd;
     hdr->time_val = htonl(now);
     sb->last_tx_time = now;
+    if (sb->retransmitted || sb->tx_inflight > 0) {
+        sb->tx_ambiguous = 1;
+        sb->tx_inflight = 0;
+    } else if (!sb->tx_ambiguous) {
+        uint32_t fl = SEQ_GT(ss->snd_nxt, ss->snd_una) ? (ss->snd_nxt - ss->snd_una) : 0U;
+        sb->tx_inflight = fl + (uint32_t)(sb->len - sizeof(struct sscp_hdr));
+    }
 
     hdr->cksum = 0;
     hdr->cksum = sscp_checksum(sb->data, sb->len);
@@ -1936,6 +1987,8 @@ int sscp_send(int fd, void *buf, size_t len)
         sb->pacing_work_q32 = 0;
         sb->dir = SSCP_DIR_SEND;
         sb->retransmitted = 0;
+        sb->tx_ambiguous = 0;
+        sb->tx_inflight = 0;
 
         uint8_t *pure = sb->data + sizeof(struct sscp_hdr);
         memcpy(pure, (uint8_t *)buf + off, frag);
@@ -2089,6 +2142,8 @@ static void sscp_est_process(struct sscp_stream *ss,
          * uninitialized value as a send timestamp and could make the
          * unsigned subtraction wrap to a value near UINT32_MAX.
          */
+        ss->rtt_updated = 0;
+        ss->rtt_echo_pkt_id = 0;
         if ((sh->flags & ~SSCP_FLAG_SACK) == SSCP_FLAG_ACK) {
             uint32_t time_val = ntohl(sh->time_val);
 
@@ -2101,6 +2156,17 @@ static void sscp_est_process(struct sscp_stream *ss,
                     ss->rtt_sample = sample;
                     sscp_update_rtt_base(ss);
                     sscp_update_rtt(ss);
+#if SSCP_PROB_ADAPT_SPAN
+                    if (ss->cc_id == SSCP_CC_PROB) {
+                        uint32_t echo_id = ntohl(sh->pkt_id);
+                        if (echo_id != 0U) {
+                            ss->rtt_updated = 1;
+                            ss->rtt_echo_pkt_id = echo_id;
+                        } else {
+                            ss->rtt_updated = 2;
+                        }
+                    }
+#endif
                 }
             }
         }
@@ -2482,6 +2548,11 @@ int sscp_prob_configure(struct sscp_stream *ss,
 
     ss->prob_beta_q16 = (int32_t)beta_q16;
     ss->prob_gamma_q16 = (int32_t)gamma_q16;
+    ss->prob_span_ms = (float)rtt_span_ms;
+    ss->prob_adapt_next_ts = 0;
+    ss->prob_a_n = 0;
+    ss->prob_a_mf = ss->prob_a_mr = ss->prob_a_m2f = ss->prob_a_m2r = 0.0;
+    ss->prob_a_cfr = ss->prob_a_mr0 = 0.0;
 
     ss->cong_q = logistic(ss->prob_gamma_q16);
     ss->cong_q_ema = ss->cong_q;
@@ -2492,6 +2563,86 @@ int sscp_prob_configure(struct sscp_stream *ss,
 
     return 0;
 }
+
+#if SSCP_PROB_ADAPT_SPAN
+#define SSCP_PROB_ALPHA0        (0.125)
+#define SSCP_PROB_UPD_RTTS      (25U)
+#define SSCP_PROB_MIN_SAMPLES   (10U)
+
+static void sscp_prob_adapt_sample(struct sscp_stream *ss, uint32_t tx_inflight)
+{
+    uint32_t now;
+    double scale = (double)SSCP_TICK_SCALE;
+    double f_mss, r_ms, r0_ms, inv_n, df, dr;
+
+    if (ss->rtt_sample == 0 || ss->rtt_base == 0 || ss->state != SSCP_ESTABLISHED)
+        return;
+
+    now = sscp_now_time();
+    if (ss->prob_adapt_next_ts == 0) {
+        uint32_t r0_ticks = ss->rtt_base;
+        uint32_t win_ticks = r0_ticks * SSCP_PROB_UPD_RTTS;
+        uint32_t off_ticks = r0_ticks * 15U + (win_ticks > 0 ? (random32() % win_ticks) : 0U);
+        ss->prob_adapt_next_ts = now + off_ticks;
+    }
+
+    f_mss = (double)tx_inflight / (double)MSS;
+    r_ms  = (double)ss->rtt_sample / scale;
+    r0_ms = (double)ss->rtt_base / scale;
+
+    ss->prob_a_n++;
+    inv_n = 1.0 / (double)ss->prob_a_n;
+    df = f_mss - ss->prob_a_mf;
+    dr = r_ms  - ss->prob_a_mr;
+    ss->prob_a_mf  += df * inv_n;
+    ss->prob_a_mr  += dr * inv_n;
+    ss->prob_a_m2f += df * (f_mss - ss->prob_a_mf);
+    ss->prob_a_m2r += dr * (r_ms  - ss->prob_a_mr);
+    ss->prob_a_cfr += df * (r_ms  - ss->prob_a_mr);
+    ss->prob_a_mr0 += (r0_ms - ss->prob_a_mr0) * inv_n;
+
+    if (SEQ_GEQ(now, ss->prob_adapt_next_ts)) {
+        uint32_t win_ticks = ss->rtt_base * SSCP_PROB_UPD_RTTS;
+        if (win_ticks < SSCP_TICK_SCALE)
+            win_ticks = SSCP_TICK_SCALE;
+        ss->prob_adapt_next_ts = now + win_ticks;
+
+        if (ss->prob_a_n >= SSCP_PROB_MIN_SAMPLES && ss->prob_a_mr0 > 0.0) {
+            double p_k = 0.0;
+            double excess, s_star, s_max, s_new;
+            int32_t beta_q16;
+
+            if (ss->prob_a_m2f > 1e-12 && ss->prob_a_m2r > 1e-12 && ss->prob_a_cfr > 0.0) {
+                p_k = (ss->prob_a_cfr * ss->prob_a_cfr) / (ss->prob_a_m2f * ss->prob_a_m2r);
+                if (p_k > 1.0)
+                    p_k = 1.0;
+            }
+
+            excess = (ss->prob_a_mr > ss->prob_a_mr0) ? (ss->prob_a_mr - ss->prob_a_mr0) : 0.0;
+            s_star = SSCP_PROB_ALPHA0 * ss->prob_a_mr0 + 0.8 * (1.0 - p_k) * excess;
+            s_max = 2.0 * ss->prob_a_mr0;
+            if (s_star < 0.1)
+                s_star = 0.1;
+            if (s_star > s_max)
+                s_star = s_max;
+
+            if (ss->prob_span_ms <= 0.0f)
+                ss->prob_span_ms = (float)(SSCP_PROB_ALPHA0 * ss->prob_a_mr0);
+            s_new = 0.5 * ((double)ss->prob_span_ms + s_star);
+            ss->prob_span_ms = (float)s_new;
+
+            beta_q16 = (int32_t)((double)SSCP_LOGIT_46_SPAN_Q16 / s_new + 0.5);
+            if (beta_q16 < 1)
+                beta_q16 = 1;
+            ss->prob_beta_q16 = beta_q16;
+            ss->prob_gamma_q16 = SSCP_PROB_GAMMA_DEFAULT_Q16;
+        }
+        ss->prob_a_n = 0;
+        ss->prob_a_mf = ss->prob_a_mr = ss->prob_a_m2f = ss->prob_a_m2r = 0.0;
+        ss->prob_a_cfr = ss->prob_a_mr0 = 0.0;
+    }
+}
+#endif
 
 static inline void sscp_md_prob(struct sscp_stream *ss)
 {
@@ -2676,6 +2827,11 @@ static void sscp_prob_init(struct sscp_stream *ss)
 
     ss->prob_beta_q16 = SSCP_PROB_BETA_DEFAULT_Q16;
     ss->prob_gamma_q16 = SSCP_PROB_GAMMA_DEFAULT_Q16;
+    ss->prob_span_ms = 24.0f;
+    ss->prob_adapt_next_ts = 0;
+    ss->prob_a_n = 0;
+    ss->prob_a_mf = ss->prob_a_mr = ss->prob_a_m2f = ss->prob_a_m2r = 0.0;
+    ss->prob_a_cfr = ss->prob_a_mr0 = 0.0;
 
     ss->d = 0;
     ss->z = ss->prob_gamma_q16;

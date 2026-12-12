@@ -67,6 +67,9 @@ struct sscp_timer {
 #ifndef SSCP_RTO_LOSS_RECOVER_ENABLE
 #define SSCP_RTO_LOSS_RECOVER_ENABLE 0
 #endif
+#ifndef SSCP_PROB_ADAPT_SPAN
+#define SSCP_PROB_ADAPT_SPAN 1
+#endif
 #define SSCP_SACK_MAX_WORDS 64U
 #ifndef SSCP_IW_SEGS
 #define SSCP_IW_SEGS     10U
@@ -118,11 +121,13 @@ struct sscp_buf {
     uint32_t seq; // save it from hdr.
     uint32_t pkt_id;
     uint32_t last_tx_time;
+    uint32_t tx_inflight; // inflight bytes at first transmission (sender-local)
     uint64_t sent_time; // planned pacing send time, Q32.32 ticks
     uint64_t pacing_work_q32; // predicted next-RTT pacing work, Q32.32
     uint8_t dir:1;
     uint8_t retransmitted:1;
     uint8_t sacked:1;
+    uint8_t tx_ambiguous:1;
     uint8_t *data;
     uint32_t payload_off;
 };
@@ -193,6 +198,7 @@ struct sscp_stream {
     struct sscp_timer t_ack;             // delayed/batched ACK timer
     uint16_t ack_pending;
     uint32_t ack_echo_time;
+    uint32_t ack_echo_pkt_id;
     uint32_t ack_recv_time;
 
     uint32_t dst_fd;                    // remote endpoint id
@@ -215,6 +221,7 @@ struct sscp_stream {
     uint32_t packet_count;
 
     uint8_t  rtt_updated;
+    uint32_t rtt_echo_pkt_id;
     uint32_t rtt_sample;
     uint32_t srtt;                      // smoothed RTT
     uint32_t rtt_base;
@@ -288,6 +295,15 @@ struct sscp_stream {
 
     int32_t prob_gamma_q16;
     int32_t prob_beta_q16;
+    float   prob_span_ms;
+    uint32_t prob_adapt_next_ts;
+    uint32_t prob_a_n;
+    double  prob_a_mf;
+    double  prob_a_mr;
+    double  prob_a_m2f;
+    double  prob_a_m2r;
+    double  prob_a_cfr;
+    double  prob_a_mr0;
 
     uint64_t pacing_work_sum_q32; // sum of in-flight next-RTT pacing work, Q32.32
     uint32_t pacing_gain_q16; // fixed pacing gain for current RTT round, Q16
