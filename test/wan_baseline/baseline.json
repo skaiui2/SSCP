@@ -1,0 +1,443 @@
+{
+  "commit": "4872bf9",
+  "span_ms": 48,
+  "ccs": [
+    "prob",
+    "cubic",
+    "aimd"
+  ],
+  "results": {
+    "R01_clean_5g": {
+      "prob": {
+        "goodput_mbps": 83.97,
+        "q50_ms": 0.95,
+        "q95_ms": 1.02,
+        "wire_amp": 1.071,
+        "jain": 1.0,
+        "min_flow_mbps": 83.97,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 83.99,
+        "q50_ms": 0.95,
+        "q95_ms": 1.02,
+        "wire_amp": 1.071,
+        "jain": 1.0,
+        "min_flow_mbps": 83.99,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 83.99,
+        "q50_ms": 0.95,
+        "q95_ms": 1.02,
+        "wire_amp": 1.071,
+        "jain": 1.0,
+        "min_flow_mbps": 83.99,
+        "qdrops": 0
+      }
+    },
+    "R19_phone_morning": {
+      "prob": {
+        "goodput_mbps": 81.76,
+        "q50_ms": 0.91,
+        "q95_ms": 0.97,
+        "wire_amp": 1.072,
+        "jain": 1.0,
+        "min_flow_mbps": 81.76,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 81.44,
+        "q50_ms": 0.91,
+        "q95_ms": 0.97,
+        "wire_amp": 1.072,
+        "jain": 1.0,
+        "min_flow_mbps": 81.44,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 56.57,
+        "q50_ms": 0.6,
+        "q95_ms": 0.95,
+        "wire_amp": 1.072,
+        "jain": 1.0,
+        "min_flow_mbps": 56.57,
+        "qdrops": 0
+      }
+    },
+    "R14_home_wifi_ripple": {
+      "prob": {
+        "goodput_mbps": 0.04,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.137,
+        "jain": 1.0,
+        "min_flow_mbps": 0.04,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 3.06,
+        "q50_ms": 0.0,
+        "q95_ms": 0.14,
+        "wire_amp": 1.094,
+        "jain": 1.0,
+        "min_flow_mbps": 3.06,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 0.77,
+        "q50_ms": 0.0,
+        "q95_ms": 0.11,
+        "wire_amp": 1.1,
+        "jain": 1.0,
+        "min_flow_mbps": 0.77,
+        "qdrops": 0
+      }
+    },
+    "R24_subpoisson_7pct": {
+      "prob": {
+        "goodput_mbps": 0.03,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.242,
+        "jain": 1.0,
+        "min_flow_mbps": 0.03,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 0.18,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.178,
+        "jain": 1.0,
+        "min_flow_mbps": 0.18,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 0.18,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.167,
+        "jain": 1.0,
+        "min_flow_mbps": 0.18,
+        "qdrops": 0
+      }
+    },
+    "R26_peak_9pct": {
+      "prob": {
+        "goodput_mbps": 0.03,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.29,
+        "jain": 1.0,
+        "min_flow_mbps": 0.03,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 0.19,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.18,
+        "jain": 1.0,
+        "min_flow_mbps": 0.19,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 0.15,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.187,
+        "jain": 1.0,
+        "min_flow_mbps": 0.15,
+        "qdrops": 0
+      }
+    },
+    "R08_office_wifi_peak": {
+      "prob": {
+        "goodput_mbps": 0.03,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.272,
+        "jain": 1.0,
+        "min_flow_mbps": 0.03,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 0.13,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.207,
+        "jain": 1.0,
+        "min_flow_mbps": 0.13,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 0.13,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.207,
+        "jain": 1.0,
+        "min_flow_mbps": 0.13,
+        "qdrops": 0
+      }
+    },
+    "R07_usb_peak": {
+      "prob": {
+        "goodput_mbps": 0.04,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.219,
+        "jain": 1.0,
+        "min_flow_mbps": 0.04,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 0.18,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.167,
+        "jain": 1.0,
+        "min_flow_mbps": 0.18,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 0.16,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.168,
+        "jain": 1.0,
+        "min_flow_mbps": 0.16,
+        "qdrops": 0
+      }
+    },
+    "R17_2000_step_onset": {
+      "prob": {
+        "goodput_mbps": 0.57,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.654,
+        "jain": 1.0,
+        "min_flow_mbps": 0.57,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 0.05,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.539,
+        "jain": 1.0,
+        "min_flow_mbps": 0.05,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 0.16,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.452,
+        "jain": 1.0,
+        "min_flow_mbps": 0.16,
+        "qdrops": 0
+      }
+    },
+    "R21_2300_step_off": {
+      "prob": {
+        "goodput_mbps": 0.01,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.973,
+        "jain": 1.0,
+        "min_flow_mbps": 0.01,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 0.43,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.131,
+        "jain": 1.0,
+        "min_flow_mbps": 0.43,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 0.08,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.278,
+        "jain": 1.0,
+        "min_flow_mbps": 0.08,
+        "qdrops": 0
+      }
+    },
+    "R25_usb_1s_bloat": {
+      "prob": {
+        "goodput_mbps": 0.01,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.7,
+        "jain": 1.0,
+        "min_flow_mbps": 0.01,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 0.5,
+        "q50_ms": 0.0,
+        "q95_ms": 0.03,
+        "wire_amp": 1.075,
+        "jain": 1.0,
+        "min_flow_mbps": 0.5,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 0.22,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.077,
+        "jain": 1.0,
+        "min_flow_mbps": 0.22,
+        "qdrops": 0
+      }
+    },
+    "P1_policer_1F_30M": {
+      "prob": {
+        "goodput_mbps": 1.2,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.704,
+        "jain": 1.0,
+        "min_flow_mbps": 1.2,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 24.02,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.078,
+        "jain": 1.0,
+        "min_flow_mbps": 24.02,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 13.09,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.077,
+        "jain": 1.0,
+        "min_flow_mbps": 13.09,
+        "qdrops": 0
+      }
+    },
+    "P2_policer_2F_30M": {
+      "prob": {
+        "goodput_mbps": 0.82,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.464,
+        "jain": 0.9786,
+        "min_flow_mbps": 0.35,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 25.22,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.081,
+        "jain": 0.7012,
+        "min_flow_mbps": 4.38,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 20.18,
+        "q50_ms": 0.0,
+        "q95_ms": 0.0,
+        "wire_amp": 1.076,
+        "jain": 0.9976,
+        "min_flow_mbps": 9.6,
+        "qdrops": 0
+      }
+    },
+    "S1_shallow_8ms_2F": {
+      "prob": {
+        "goodput_mbps": 14.56,
+        "q50_ms": 0.07,
+        "q95_ms": 7.95,
+        "wire_amp": 1.507,
+        "jain": 0.5034,
+        "min_flow_mbps": 0.05,
+        "qdrops": 55482
+      },
+      "cubic": {
+        "goodput_mbps": 42.23,
+        "q50_ms": 0.98,
+        "q95_ms": 6.99,
+        "wire_amp": 1.076,
+        "jain": 0.9487,
+        "min_flow_mbps": 16.21,
+        "qdrops": 1700
+      },
+      "aimd": {
+        "goodput_mbps": 37.78,
+        "q50_ms": 0.91,
+        "q95_ms": 4.91,
+        "wire_amp": 1.074,
+        "jain": 0.956,
+        "min_flow_mbps": 14.84,
+        "qdrops": 818
+      }
+    },
+    "M1_mixed_fct_R14": {
+      "prob": {
+        "long_mbps": 0.27,
+        "long_jain": 0.9999,
+        "short_comp": "50/50",
+        "fct_p50_ms": 2014,
+        "fct_p95_ms": 5277,
+        "q95_ms": 0.11
+      },
+      "cubic": {
+        "long_mbps": 23.86,
+        "long_jain": 0.9991,
+        "short_comp": "50/50",
+        "fct_p50_ms": 1789,
+        "fct_p95_ms": 6016,
+        "q95_ms": 22.48
+      },
+      "aimd": {
+        "long_mbps": 6.0,
+        "long_jain": 0.9995,
+        "short_comp": "50/50",
+        "fct_p50_ms": 1432,
+        "fct_p95_ms": 6163,
+        "q95_ms": 0.28
+      }
+    },
+    "M2_16f_conv_R14": {
+      "prob": {
+        "goodput_mbps": 3.98,
+        "q50_ms": 0.0,
+        "q95_ms": 0.16,
+        "wire_amp": 1.125,
+        "jain": 0.1054,
+        "min_flow_mbps": 0.03,
+        "qdrops": 0
+      },
+      "cubic": {
+        "goodput_mbps": 59.96,
+        "q50_ms": 0.21,
+        "q95_ms": 90.8,
+        "wire_amp": 1.098,
+        "jain": 0.9954,
+        "min_flow_mbps": 3.63,
+        "qdrops": 0
+      },
+      "aimd": {
+        "goodput_mbps": 15.47,
+        "q50_ms": 0.07,
+        "q95_ms": 0.33,
+        "wire_amp": 1.127,
+        "jain": 0.9692,
+        "min_flow_mbps": 0.83,
+        "qdrops": 1084
+      }
+    }
+  }
+}

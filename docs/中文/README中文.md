@@ -12,11 +12,12 @@ SSCP 是一个使用纯 C 语言编写、构建在 UDP 之上的紧凑型流式�
 
 ## 真实场景实测与实验背景 (Real-World & Experimental Validation)
 
-SSCP 与底层链路严格解耦，我在很多场景进行了大量测试和实验：
+SSCP 与底层链路严格解耦，已经在资源受限嵌入式设备、跨洋广域网日常承载以及大规模自动化压力测试中经历了长期高强度检验：
 
 - **单片机**：在早期版本中，我曾把协议移植到仅有 20 KB SRAM 的 STM32F103C8T6 单片机上。坦白说，在单片机上跑这种带完整窗口控制与重传状态机的流协议完全是大炮打蚊子，但当时我就是想试试它究竟能不能跑起来。结果效果意外不错，不仅可以跑，还可以跑我写的操作系统和编程语言，后来甚至在我的另一个单片机分布式项目中直接用来传输数据，表现非常丝滑。
-- **真实跨洋广域网实测**：在中国本地机器与美国的一台公网 VPS 之间互传 100 MB 大文件，我进行了多次实验，测试数据传输完整性和性能。
-- **Linux Netem 高强度压力测试**：在 Linux 网络命名空间中利用 `netem` qdiscs 搭建了包含带宽瓶颈、往返延迟（RTT）与随机丢包的严格拓扑，进行了数百 MB 乃至 1 GiB 级别的大规模高强度数据传输测试。
+- **跨洋广域网日常生产承载（跨洲分支 `feat/sscp-relay-wan-v2`）**：SSCP 已不仅停留在一次性 100 MB 文件传输实验，而是直接部署在中国本地多接入网络（5G USB、家庭 Wi-Fi、办公 Wi-Fi、手机无线热点）与美国公网节点之间的长期加密隧道上，**作为作者本人日常开发、代码同步、终端交互与远程办公的底层流传输协议持续运行**。累计承载数千条真实并发流与数百 MB～GB 级日常及大流量负载，现网实测单日下行全链路线效率低至 `1.07×`，双流实测有效吞吐突破 `100 Mbps`。
+- **8 天全时段真实跨洋语料与 CI 基线数据集**：配套搭建了无人值守跨洋链路探针与系统辨识工具，连续 8 天跨多接入环境采集了超 **`250 MB`** 真实时序测量数据（涵盖凌晨 `0.0%` 干净链路、`50 ms` 无线抖动波纹与微黑洞、`7%–10%` 亚泊松周期丢包、晚高峰 `28%–57%` 极端慢桶、`1.0–2.5 s` 蜂窝缓冲膨胀以及定时路由阶跃等 27 种真实工况），并精选 10 段黄金切片接入 GitHub Actions 自动化对比基线（[`test/wan_baseline/`](../../test/wan_baseline/README.md)；注：`main` 分支当前默认 `prob` 算法并非面向跨洲高损无线场景设计，跨洲优化位于 `feat/sscp-relay-wan-v2` 分支）。
+- **高强度自动化压力测试与多流并发拷打**：在 Linux `netem` 命名空间、确定性虚拟网络与 GitHub Actions CI 中持续执行覆盖单流 1 GiB 完整性校验、AddressSanitizer 内存与泄漏检查、零缓冲限速器（Policer）、浅缓冲队列、8 长流 + 50 短流混合 FCT 以及 16–32 条大流交错并发收敛等多维度极限压力测试。
 
 ## 特性
 
@@ -26,7 +27,7 @@ SSCP 与底层链路严格解耦，我在很多场景进行了大量测试和实
 - 接收窗口流量控制
 - 平滑 RTT、RTT 方差统计与动态 RTO 估算
 - 完整的 CONNECT 三次握手与 FIN 连接生命周期管理
-- 可插拔拥塞控制机制：SSCP-PROB（非线性概率估计）与 AIMD 基准
+- 可插拔拥塞控制机制：`SSCP-PROB`、`CUBIC`（RFC 9438 + HyStart）与 `AIMD` 基准
 - 基于 `cwnd / RTT` 的发送端 Pacing 速率平滑
 - 基于侵入式红黑树的高效定时器与乱序队列管理
 - 纯 C 语言实现，无第三方运行时依赖
@@ -52,6 +53,7 @@ stateDiagram-v2
 ## 拥塞控制与 Pacing
 
 - **SSCP-PROB**：综合平滑丢包率与 RTT 膨胀程度生成连续的拥塞似然信号，驱动平滑的非线性窗口增减。
+- **CUBIC**：RFC 9438 三次方增长曲线，内置抗无线抖动 HyStart 延迟慢启动退出机制。
 - **AIMD**：标准加性增大、乘性减小拥塞控制器，作为基准对比。
 - **Pacing**：在拥塞窗口允许发送的情况下，根据 RTT 与 cwnd 为每个数据包计算离散间隔并由定时器调度，发送队列空闲时持久保留尾槽，避免突发注入。
 
@@ -99,12 +101,22 @@ python3 test/sscptrace.py test/results/udp-test -o test/results/udp-test/trace.x
 java -jar jPlot.jar test/results/udp-test/trace.xpl
 ```
 
+### 5. 真实跨洋数据集基线（CI）
+
+```sh
+python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
+```
+
+> **说明**：[`test/wan_baseline/`](../../test/wan_baseline/README.md) 中的跨太平洋真实数据集采集自跨洲开发分支（`feat/sscp-relay-wan-v2`）。`main` 当前默认 `prob` 算法并非为跨洲高损无线场景设计，其结果仅作为 CI 中性参照基线。
+
 ## 相关文档
 
 - User Guide (English): [docs/English/UserGuide.md](../English/UserGuide.md)
 - 使用手册 (中文): [docs/中文/使用手册.md](使用手册.md)
-- Testing Guide (English): [test/README.md](../../test/README.md)
-- 测试说明 (中文): [docs/中文/测试说明.md](测试说明.md)
+- Transport Tuning (English): [docs/English/TransportTuning.md](../English/TransportTuning.md)
+- 参数调优与传输机制 (中文): [docs/中文/参数调优与传输机制.md](参数调优与传输机制.md)
+- Testing & CI/CD Guide (English): [test/README.md](../../test/README.md)
+- 测试与 CI/CD 说明 (中文): [docs/中文/测试说明.md](测试说明.md)
 - README (English): [README.md](../../README.md)
 
 ## 参与贡献

@@ -146,6 +146,7 @@ static struct sockaddr_in target;
 static socket_t udp, listener = BAD_SOCKET;
 static int server;
 static uint32_t next_id;
+static uint32_t cached_cookie;
 static enum relay_cc_mode cc_mode = RELAY_CC_AIMD;
 static uint32_t prob_span_ms = 24U;
 static uint32_t prob_loss_q16 = 8000U;
@@ -965,6 +966,7 @@ static struct flow *new_flow(int id, struct sockaddr_in peer) {
         f->stream = sscp_stream_alloc(&f->transport, id, id);
         if (!f->stream) return NULL;
         f->id = id;
+        if (server) sscp_set_peer(id, (uint32_t)peer.sin_addr.s_addr);
         enum sscp_cc_id base_cc = SSCP_CC_AIMD;
         if (cc_mode == RELAY_CC_PROB) base_cc = SSCP_CC_PROB;
         else if (cc_mode == RELAY_CC_CUBIC || cc_mode == RELAY_CC_CUBIC_LOSS10 ||
@@ -1012,7 +1014,23 @@ static void accept_client(void) {
     struct flow *f = new_flow((int)next_id, target);
     if (!f) { close_socket(s); return; }
     f->tcp = s;
-    if (sscp_connect(f->id)) start_close(f);
+    int conn_rc;
+    if (cached_cookie) {
+        size_t max_early = (MSS > 6U) ? (MSS - 6U) : 0U;
+        int n = max_early ? recv(s, (char *)f->outgoing + 2, (int)max_early, 0) : -1;
+        if (n > 0) {
+            f->outgoing[0] = (unsigned char)((unsigned)n >> 8);
+            f->outgoing[1] = (unsigned char)n;
+            f->from_tcp += (uint64_t)n;
+            app_read += (uint64_t)n;
+            conn_rc = sscp_connect(f->id, cached_cookie, f->outgoing, (size_t)n + 2U);
+        } else {
+            conn_rc = sscp_connect(f->id, cached_cookie, NULL, 0U);
+        }
+    } else {
+        conn_rc = sscp_connect(f->id, 0U, NULL, 0U);
+    }
+    if (conn_rc) start_close(f);
 }
 static uint16_t socket_local_port(socket_t s) {
     struct sockaddr_in sa = {0};
@@ -1397,12 +1415,14 @@ static void receive_datagrams(void) {
             watchdog_tx_at_last_rx = tx_packets;
         }
         struct flow *f = flow_for_fd(hdr.fd);
-        if (!f && server && hdr.flags == SSCP_FLAG_CONNECT && plen == (int)sizeof(hdr)
-            && !hdr.len && !sscp_checksum(payload, (size_t)plen))
+        if (!f && server && hdr.flags == SSCP_FLAG_CONNECT
+            && plen >= (int)(sizeof(hdr) + sizeof(uint32_t))
+            && ntohs(hdr.len) == (uint16_t)(plen - (int)sizeof(hdr))
+            && !in_checksum(payload, (size_t)plen))
             f = new_flow((int)hdr.fd, peer);
         if (!f) continue;
         if (f->peer.sin_addr.s_addr != peer.sin_addr.s_addr || f->peer.sin_port != peer.sin_port) {
-            if (server && obfs_mode != OBFS_NONE && !sscp_checksum(payload, (size_t)plen)) {
+            if (server && obfs_mode != OBFS_NONE && !in_checksum(payload, (size_t)plen)) {
                 f->peer = peer;
             } else {
                 continue;
@@ -1596,6 +1616,10 @@ static int run(void) {
                 continue;
             }
             if (f->closing || f->stream->state != SSCP_ESTABLISHED) continue;
+            if (!server) {
+                uint32_t ck = sscp_get_cookie(f->id);
+                if (ck) cached_cookie = ck;
+            }
             f->last_rtx_cnt = f->stream->rtx_cnt;
             if (server && f->tcp == BAD_SOCKET && open_destination(f)) { start_close(f); continue; }
             if (f->connecting) {

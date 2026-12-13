@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""
+run_wan_baseline.py — Real-WAN Golden Dataset Benchmark & CI Regression Runner
+
+Zero external dependencies (Python 3 stdlib only).
+Compiles wan_bench.c directly against repo ../../sscp.c, executes the 15-case
+real-WAN + Policer + Mixed-FCT + 16-Flow suite in parallel, writes JSON/CSV/MD
+reports, and optionally compares against a saved baseline JSON.
+"""
+import argparse
+import concurrent.futures
+import csv
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+TRACES = HERE / 'traces'
+
+SCENARIOS = [
+    # 10 real-world trans-Pacific WAN traces (100 Mbps, 120s)
+    {'id': 'R01_clean_5g',         'kind': 'single',    'trace': 'R01_clean_5g.csv',         'dur': 120, 'cap': 100, 'desc': 'Clean 5G (0.0% loss, 195ms)'},
+    {'id': 'R19_phone_morning',    'kind': 'single',    'trace': 'R19_phone_morning.csv',    'dur': 120, 'cap': 100, 'desc': 'Phone Hotspot Morning (0.2% loss)'},
+    {'id': 'R14_home_wifi_ripple', 'kind': 'single',    'trace': 'R14_home_wifi_ripple.csv', 'dur': 120, 'cap': 100, 'desc': 'Home WiFi 50ms Ripple + Blackout (3.7%)'},
+    {'id': 'R24_subpoisson_7pct',  'kind': 'single',    'trace': 'R24_subpoisson_7pct.csv',  'dur': 120, 'cap': 100, 'desc': 'Sub-Poisson 7.5% Dropper (0.34x iid)'},
+    {'id': 'R26_peak_9pct',        'kind': 'single',    'trace': 'R26_peak_9pct.csv',        'dur': 120, 'cap': 100, 'desc': 'Evening Peak 9.4% Fast Lane'},
+    {'id': 'R08_office_wifi_peak', 'kind': 'single',    'trace': 'R08_office_wifi_peak.csv', 'dur': 120, 'cap': 100, 'desc': 'Office WiFi Peak (9.6% bursty)'},
+    {'id': 'R07_usb_peak',         'kind': 'single',    'trace': 'R07_usb_peak.csv',         'dur': 120, 'cap': 100, 'desc': 'Home USB 5G Peak (22:00)'},
+    {'id': 'R17_2000_step_onset',  'kind': 'single',    'trace': 'R17_2000_step_onset.csv',  'dur': 130, 'cap': 100, 'desc': '20:00 Exact Step-Onset (+89ms, 0->47%)'},
+    {'id': 'R21_2300_step_off',    'kind': 'single',    'trace': 'R21_2300_step_off.csv',    'dur': 170, 'cap': 100, 'desc': '23:00 Exact Step-Off (-92ms, 47->0%)'},
+    {'id': 'R25_usb_1s_bloat',     'kind': 'single',    'trace': 'R25_usb_1s_bloat.csv',     'dur': 120, 'cap': 100, 'desc': 'Extreme 1.0-2.4s Cellular Bufferbloat'},
+    # 3 synthetic policer / shallow-buffer safety checks
+    {'id': 'P1_policer_1F_30M',    'kind': 'policer',   'nflows': 1, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 1F 30M'},
+    {'id': 'P2_policer_2F_30M',    'kind': 'policer',   'nflows': 2, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 2F 30M'},
+    {'id': 'S1_shallow_8ms_2F',    'kind': 'shallow',   'nflows': 2, 'dur': 90, 'cap': 50, 'rtt': 180, 'maxq': 8,   'desc': 'Shallow 8ms Drop-Tail 2F 50M'},
+    # 2 multi-flow / mixed-FCT real-trace stress checks
+    {'id': 'M1_mixed_fct_R14',     'kind': 'mixed',     'trace': 'R14_home_wifi_ripple.csv', 'dur': 120, 'cap': 100, 'desc': 'Mixed 8 Long + 50x256KiB Short (R14)'},
+    {'id': 'M2_16f_conv_R14',      'kind': 'multiflow', 'trace': 'R14_home_wifi_ripple.csv', 'nflows': 16, 'dur': 110, 'cap': 150, 'desc': '16-Flow Staggered Convergence (R14)'},
+]
+
+
+def find_cc():
+    for cand in [os.environ.get('CC'), 'gcc', 'clang', 'cc',
+                 r'C:\Program Files\JetBrains\CLion 2024.1.5\bin\mingw\bin\gcc.exe']:
+        if not cand:
+            continue
+        found = shutil.which(cand) or (cand if os.path.exists(cand) else None)
+        if found:
+            return found
+    raise RuntimeError('No C compiler (gcc/clang) found in PATH')
+
+
+def build_bench(out_dir: Path) -> Path:
+    cc = find_cc()
+    ext = '.exe' if platform.system() == 'Windows' else ''
+    exe = out_dir / f'wan_bench{ext}'
+    cmd = [
+        cc, '-std=gnu99', '-O2',
+        f'-I{REPO}', f'-I{REPO / "lib" / "include"}',
+        '-DMTU=1280', '-DCWND_WIN_MAX=2097152',
+    ]
+    if platform.system() == 'Windows':
+        cmd.append(f'-I{REPO / "test" / "virtual" / "compat"}')
+    cmd += [
+        str(HERE / 'wan_bench.c'),
+        str(REPO / 'lib' / 'src' / 'hashmap.c'),
+        str(REPO / 'lib' / 'src' / 'link_list.c'),
+        str(REPO / 'lib' / 'src' / 'queue.c'),
+        str(REPO / 'lib' / 'src' / 'rbtree.c'),
+        '-lm',
+    ]
+    if platform.system() == 'Windows':
+        cmd.append('-lws2_32')
+    cmd += ['-o', str(exe)]
+
+    env = os.environ.copy()
+    if platform.system() == 'Windows':
+        cc_dir = str(Path(cc).parent)
+        env['PATH'] = cc_dir + os.pathsep + env.get('PATH', '')
+
+    subprocess.run(cmd, env=env, check=True)
+    return exe
+
+
+def build_args(exe: Path, sc: dict, cc_mode: str, span_ms: int):
+    k = sc['kind']
+    if k == 'single':
+        return [str(exe), 'single', str(TRACES / sc['trace']), str(sc['dur']), str(sc['cap']), cc_mode, str(span_ms)]
+    if k == 'policer':
+        return [str(exe), 'policer', str(sc['nflows']), str(sc['dur']), str(sc['cap']), str(sc['rtt']), str(sc['burst']), cc_mode, str(span_ms)]
+    if k == 'shallow':
+        return [str(exe), 'shallow', str(sc['nflows']), str(sc['dur']), str(sc['cap']), str(sc['rtt']), str(sc['maxq']), cc_mode, str(span_ms)]
+    if k == 'mixed':
+        return [str(exe), 'mixed', str(TRACES / sc['trace']), str(sc['dur']), str(sc['cap']), cc_mode, str(span_ms)]
+    if k == 'multiflow':
+        return [str(exe), 'multiflow', str(TRACES / sc['trace']), str(sc['nflows']), str(sc['dur']), str(sc['cap']), cc_mode, str(span_ms)]
+    raise ValueError(k)
+
+
+def parse_kv(line: str) -> dict:
+    out = {}
+    for k, v in re.findall(r'(\w+)=([0-9.\-/]+)', line):
+        if '/' in v:
+            out[k] = v
+        else:
+            out[k] = float(v) if '.' in v else int(v)
+    return out
+
+
+def run_job(task):
+    sc, cc_mode, cmd = task
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, check=True)
+    for line in r.stdout.splitlines():
+        if line.startswith('RESULT ') or line.startswith('MIXED '):
+            return sc['id'], cc_mode, parse_kv(line)
+    raise RuntimeError(f"No RESULT/MIXED line for {sc['id']}/{cc_mode}: {r.stdout} {r.stderr}")
+
+
+def git_rev() -> str:
+    try:
+        return subprocess.check_output(['git', '-C', str(REPO), 'rev-parse', '--short', 'HEAD'], universal_newlines=True).strip()
+    except Exception:
+        return 'unknown'
+
+
+def render_markdown(results: dict, ccs: list, baseline: Optional[dict], base_label: str, span_ms: int, rev: str):
+    lines = [
+        f'## Real-WAN Dataset Benchmark (`commit {rev}`, `prob span={span_ms}ms`)',
+        '',
+        '> **Note:** These trans-Pacific traces were collected for the cross-continental WAN branch (`feat/sscp-relay-wan-v2`). '
+        'The baseline `prob` algorithm on `main` was not designed for trans-continental high-loss wireless links; '
+        'its scores serve as a neutral reference baseline.',
+        '',
+    ]
+    if baseline:
+        lines.append(f'Baseline comparison against **{base_label}** (`Δ` shown for `{ccs[0]}`).\n')
+
+    hdr = ['Scenario', 'Description']
+    for cc in ccs:
+        hdr.append(f'`{cc}`')
+    if baseline:
+        hdr.append(f'Δ `{ccs[0]}` vs Baseline')
+    lines.append('| ' + ' | '.join(hdr) + ' |')
+    lines.append('|' + '|'.join(['---'] * len(hdr)) + '|')
+
+    regressions = []
+    for sc in SCENARIOS:
+        sid = sc['id']
+        row = [f'**{sid}**', sc['desc']]
+        for cc in ccs:
+            d = results[sid][cc]
+            if sc['kind'] == 'mixed':
+                row.append(f"`{d['long_mbps']:.1f}M` J={d['long_jain']:.3f} p95=`{d['fct_p95_ms']:.0f}ms` ({d['short_comp']})")
+            elif sc['kind'] in ('policer', 'shallow', 'multiflow') and sc.get('nflows', 1) > 1:
+                row.append(f"`{d['goodput_mbps']:.1f}M` w={d['wire_amp']:.2f}x J={d['jain']:.3f} q95={d['q95_ms']:.0f}ms")
+            else:
+                row.append(f"`{d['goodput_mbps']:.1f}M` q95={d['q95_ms']:.0f}ms w={d['wire_amp']:.2f}x")
+        if baseline:
+            cc0 = ccs[0]
+            cur = results[sid][cc0]
+            prev = baseline.get('results', {}).get(sid, {}).get(cc0)
+            if prev:
+                k_m = 'long_mbps' if sc['kind'] == 'mixed' else 'goodput_mbps'
+                c_val, p_val = cur[k_m], prev[k_m]
+                if p_val >= 1.0:
+                    pct = (c_val / p_val - 1.0) * 100.0
+                    row.append(f'`{pct:+.1f}%` ({p_val:.1f}→{c_val:.1f}M)')
+                    if pct < -15.0:
+                        regressions.append(f'{sid} ({cc0}): {p_val:.1f}M -> {c_val:.1f}M ({pct:+.1f}%)')
+                else:
+                    row.append(f'{p_val:.1f}→{c_val:.1f}M')
+            else:
+                row.append('—')
+        lines.append('| ' + ' | '.join(row) + ' |')
+
+    if regressions:
+        lines.append('\n> [!WARNING]\n> Notable throughput drops (>15%) vs baseline:\n' +
+                     '\n'.join(f'> - {r}' for r in regressions))
+    return '\n'.join(lines) + '\n', regressions
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Run SSCP real-WAN dataset baseline suite')
+    ap.add_argument('--cc', default='prob,cubic,aimd', help='Comma-separated CC modes (prob,cubic,aimd)')
+    ap.add_argument('--span-ms', type=int, default=48, help='PROB span_ms')
+    ap.add_argument('--jobs', type=int, default=min(8, os.cpu_count() or 4), help='Parallel workers')
+    ap.add_argument('--out', default=str(HERE / 'out'), help='Output directory')
+    ap.add_argument('--baseline', default=str(HERE / 'baseline.json'), help='Baseline JSON path for diff')
+    ap.add_argument('--baseline-label', default='committed baseline.json', help='Baseline label')
+    ap.add_argument('--update-baseline', action='store_true', help='Write results to baseline.json')
+    ap.add_argument('--strict-gate', action='store_true', help='Exit non-zero if primary CC regresses >15%% vs baseline')
+    args = ap.parse_args()
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ccs = [c.strip() for c in args.cc.split(',') if c.strip()]
+
+    t0 = time.time()
+    exe = build_bench(out_dir)
+    print(f'[wan-baseline] Built {exe.name} in {time.time() - t0:.1f}s', flush=True)
+
+    tasks = [(sc, cc, build_args(exe, sc, cc, args.span_ms)) for sc in SCENARIOS for cc in ccs]
+    t1 = time.time()
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        for sid, cc, kv in ex.map(run_job, tasks):
+            results.setdefault(sid, {})[cc] = kv
+    elapsed = time.time() - t1
+    print(f'[wan-baseline] Completed {len(tasks)} runs in {elapsed:.1f}s', flush=True)
+
+    rev = git_rev()
+    payload = {
+        'commit': rev,
+        'span_ms': args.span_ms,
+        'ccs': ccs,
+        'results': results,
+    }
+    (out_dir / 'results.json').write_text(json.dumps(payload, indent=2), encoding='utf-8')
+
+    with open(out_dir / 'results.csv', 'w', newline='', encoding='utf-8') as fp:
+        wr = csv.writer(fp)
+        wr.writerow(['scenario', 'cc', 'goodput_mbps', 'q95_ms', 'wire_amp', 'jain', 'fct_p50_ms', 'fct_p95_ms', 'short_comp'])
+        for sc in SCENARIOS:
+            sid = sc['id']
+            for cc in ccs:
+                d = results[sid][cc]
+                wr.writerow([
+                    sid, cc,
+                    d.get('long_mbps', d.get('goodput_mbps', '')),
+                    d.get('q95_ms', ''),
+                    d.get('wire_amp', ''),
+                    d.get('long_jain', d.get('jain', '')),
+                    d.get('fct_p50_ms', ''),
+                    d.get('fct_p95_ms', ''),
+                    d.get('short_comp', ''),
+                ])
+
+    if args.update_baseline:
+        Path(args.baseline).write_text(json.dumps(payload, indent=2), encoding='utf-8')
+        print(f'[wan-baseline] Updated baseline -> {args.baseline}', flush=True)
+
+    baseline = None
+    if args.baseline and Path(args.baseline).exists() and not args.update_baseline:
+        baseline = json.loads(Path(args.baseline).read_text(encoding='utf-8'))
+
+    md, regs = render_markdown(results, ccs, baseline, args.baseline_label, args.span_ms, rev)
+    (out_dir / 'report.md').write_text(md, encoding='utf-8')
+    print('\n' + md)
+
+    if args.strict_gate and regs:
+        print(f'[wan-baseline] FAIL: {len(regs)} regression(s) exceeded -15% threshold', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -6,20 +6,22 @@
 
 static void sscp_send_window_probe(struct sscp_stream *ss);
 static int sscp_retransmit(struct sscp_stream *ss);
+static void sscp_output_ctrl(struct sscp_stream *ss);
 static int sscp_output(struct sscp_stream *ss);
-static void sscp_finish_close(struct sscp_stream *ss);
+static int sscp_enqueue(struct sscp_stream *ss, const void *buf, size_t len, uint32_t first_mss);
 static void sscp_pacing_timer_cb(void *arg);
 static void sscp_pacing_send_due(struct sscp_stream *ss);
-static int sscp_install_cc(struct sscp_stream *ss,
-                          enum sscp_cc_id cc_id);
-void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb);
-void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh);
+static int sscp_install_cc(struct sscp_stream *ss,enum sscp_cc_id cc_id);
+static void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb);
+static void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh);
 
 extern uint32_t sscp_now_time(void);
 
 static struct rb_root sscp_timer_tree;
 static struct hashmap sscp_stream_map;
 static struct list_node sscp_stream_queue;
+static uint32_t sscp_cookie_key;
+
 static int sscp_receive_compare(struct rb_node *a, struct rb_node *b)
 {
     struct sscp_buf *pa = container_of(a, struct sscp_buf, rb);
@@ -353,7 +355,6 @@ static void sscp_rto_reset_snd_q(struct sscp_stream *ss, int clear_sack)
 static void sscp_timer_retrans_cb(void *arg)
 {
     struct sscp_stream *ss = arg;
-    if (!ss || ss->state == SSCP_CLOSED) return;
 
     if (ss->cc_on_timeout)
         ss->cc_on_timeout(ss);
@@ -469,13 +470,17 @@ static void sscp_schedule_ack(struct sscp_stream *ss,
 static void sscp_timer_persist_cb(void *arg)
 {
     struct sscp_stream *ss = arg;
-    if (!ss || ss->state == SSCP_CLOSED)
-        return;
-
     uint32_t now = sscp_now_time();
     int need_probe = 0;
 
     uint32_t idle = now - ss->last_active;
+
+    if ((ss->close_pending || (ss->state == SSCP_FIN_WAIT && !ss->t_retrans.active)) &&
+        idle >= IDLE_TIMEOUT) {
+        ss->state = SSCP_CLOSED;
+        sscp_stream_free(ss);
+        return;
+    }
 
     if (idle >= IDLE_TIMEOUT * (ss->idle_failures + 1)) {
         need_probe = 1;
@@ -512,6 +517,29 @@ static uint32_t random32(void)
 {
     uint32_t r = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
     return r ? r : 1;  
+}
+
+static inline uint32_t sscp_cookie_gen(uint32_t peer)
+{
+    uint32_t c = (peer ^ sscp_cookie_key) * 2654435761U;
+    if (!c)
+        c = 1U;
+    return c;
+}
+
+int sscp_set_peer(int fd, uint32_t peer)
+{
+    struct sscp_stream *ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)fd);
+    if (!ss) return -1;
+    ss->peer = peer;
+    return 0;
+}
+
+uint32_t sscp_get_cookie(int fd)
+{
+    struct sscp_stream *ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)fd);
+    if (!ss) return 0;
+    return ss->cookie;
 }
 
 /*
@@ -551,9 +579,7 @@ struct sscp_stream *sscp_stream_alloc(struct sscp_transport_class *st_class, int
         return NULL;
 
     struct sscp_stream *ss = sscp_malloc(sizeof(struct sscp_stream));
-    if (!ss) {
-        return NULL;
-    }
+    if (!ss) return NULL;
 
     *ss = (struct sscp_stream) {
             .src_fd   = src_fd,
@@ -590,8 +616,6 @@ struct sscp_stream *sscp_stream_alloc(struct sscp_transport_class *st_class, int
 
     sscp_timer_node_init(&ss->t_retrans);
     sscp_timer_node_init(&ss->t_persist);
-    sscp_timer_node_init(&ss->t_hs);
-    sscp_timer_node_init(&ss->t_fin);
     sscp_timer_node_init(&ss->t_pacing);
     sscp_timer_node_init(&ss->t_ack);
 
@@ -619,8 +643,6 @@ int sscp_stream_free(struct sscp_stream *ss)
 
     sscp_timer_remove(&ss->t_retrans);
     sscp_timer_remove(&ss->t_persist);
-    sscp_timer_remove(&ss->t_hs);
-    sscp_timer_remove(&ss->t_fin);
     sscp_timer_remove(&ss->t_pacing);
     sscp_timer_remove(&ss->t_ack);
 
@@ -661,6 +683,7 @@ int sscp_init(size_t max_streams)
     rb_root_init(&sscp_timer_tree, sscp_timer_compare);
     list_node_init(&sscp_stream_queue);
     hashmap_init(&sscp_stream_map, max_streams, HASHMAP_KEY_INT);
+    sscp_cookie_key = random32();
     return 0;
 }
 
@@ -673,30 +696,6 @@ static inline void sscp_update_rcv_wnd(struct sscp_stream *s)
         s->rcv_wnd = 0;
     else
         s->rcv_wnd = s->sb_hiwat - s->sb_cc;
-}
-
-static uint16_t sscp_checksum(const void *buf, size_t len)
-{
-    const uint8_t *p;
-    uint32_t sum;
-    uint16_t word;
-
-    p = (const uint8_t *)buf;
-    sum = 0;
-    while (len > 1) {
-        memcpy(&word, p, sizeof(word));
-        sum += word;
-        if (sum & 0x80000000U)
-            sum = (sum & 0xFFFFU) + (sum >> 16);
-        p += 2;
-        len -= 2;
-    }
-    if (len)
-        sum += (uint32_t)(*p);
-    while (sum >> 16)
-        sum = (sum >> 16) + (sum & 0xFFFFU);
-
-    return (uint16_t)(~sum);
 }
 
 /*
@@ -715,7 +714,7 @@ static void sscp_send_window_probe(struct sscp_stream *ss)
             .fd    = ss->dst_fd,
     };
 
-    hdr.cksum = sscp_checksum(&hdr, sizeof(hdr));
+    hdr.cksum = in_checksum(&hdr, sizeof(hdr));
     sscp_dump_hdr(ss, "WINDOWS_PING", &hdr);
     ss->st_class->send(ss->st_class->user, &hdr, sizeof(hdr));
 }
@@ -762,168 +761,111 @@ static int sscp_retransmit(struct sscp_stream *ss)
     return (int)sent;
 }
 
-/*
-* Just for swap iss.
-*/
-static void sscp_output_connect(struct sscp_stream *ss)
+static void sscp_timer_ctrl_cb(void *arg)
 {
-    struct sscp_hdr hdr = {
-        .seq = htonl(ss->iss),
-        .ack = 0,
-        .wnd = htonl(ss->rcv_wnd),
-        .len = 0,
-        .flags = SSCP_FLAG_CONNECT,
-        .fd = ss->dst_fd,
-    };
-    hdr.cksum = sscp_checksum(&hdr, sizeof(hdr));
-    sscp_debug_dump_tx("CONNECT", &hdr, sizeof(hdr));
-    sscp_dump_hdr(ss, "CONNECT", &hdr);
-    ss->st_class->send(ss->st_class->user, &hdr, sizeof(hdr));
+    struct sscp_stream *ss = arg;
+
+    if (++ss->retry > CTRL_RETRANS_COUNT_MAX) {
+        ss->state = SSCP_CLOSED;
+        sscp_stream_free(ss);
+        return;
+    }
+    sscp_output_ctrl(ss);
 }
 
-/*
-* Swap iss.
-*/
-static void sscp_output_connect_ack(struct sscp_stream *ss)
+static void sscp_output_hs(struct sscp_stream *ss, uint16_t flags,
+                           uint32_t pkt_id, const void *data, size_t len)
 {
+    size_t total = sizeof(struct sscp_hdr) + sizeof(uint32_t) + len;
+    struct sscp_hdr *hdr;
+    uint32_t cookie;
+
+    hdr = sscp_malloc(total);
+    if (!hdr) return;
+
+    cookie = htonl(ss->cookie);
+
+    *hdr = (struct sscp_hdr) {
+        .seq = htonl(ss->iss),
+        .pkt_id = htonl(pkt_id),
+        .wnd = htonl(ss->rcv_wnd),
+        .len = htons((uint16_t)(sizeof(cookie) + len)),
+        .flags = flags,
+        .fd = ss->dst_fd,
+    };
+    if (flags != SSCP_FLAG_CONNECT)
+        hdr->ack = htonl(ss->rcv_nxt);
+
+    memcpy(hdr + 1, &cookie, sizeof(cookie));
+    if (len)
+        memcpy((uint8_t *)(hdr + 1) + sizeof(cookie), data, len);
+
+    hdr->cksum = in_checksum(hdr, total);
+    sscp_debug_dump_tx("CTRL", hdr, total);
+    sscp_dump_hdr(ss, "CTRL", hdr);
+    ss->st_class->send(ss->st_class->user, hdr, total);
+    sscp_free(hdr);
+}
+
+static void sscp_output_ctrl(struct sscp_stream *ss)
+{
+    uint32_t timeout;
     struct sscp_hdr hdr = {
-        .seq = htonl(ss->snd_nxt),
+        .seq = htonl(ss->snd_seq_q),
         .ack = htonl(ss->rcv_nxt),
         .wnd = htonl(ss->rcv_wnd),
-        .len = 0,
-        .flags = SSCP_FLAG_CONNECT_ACK,
+        .flags = SSCP_FLAG_FIN | SSCP_FLAG_ACK,
         .fd = ss->dst_fd,
     };
-    hdr.cksum = 0;
-    hdr.cksum = sscp_checksum(&hdr, sizeof(hdr));
-    sscp_debug_dump_tx("CONNECT_ACK", &hdr, sizeof(hdr));
-    sscp_dump_hdr(ss, "CONNECT_ACK", &hdr);
-    ss->st_class->send(ss->st_class->user, &hdr, sizeof(hdr));
-}
 
-static void sscp_output_fin_first(struct sscp_stream *ss)
-{
-    struct sscp_hdr hdr = {0};
+    timeout = ss->rto << ss->retry;
+    if (timeout > SSCP_RTO_MAX)
+        timeout = SSCP_RTO_MAX;
+    sscp_timer_create(&ss->t_retrans, sscp_timer_ctrl_cb, ss, timeout);
 
-    hdr.seq  = htonl(ss->snd_nxt);
-    hdr.ack  = htonl(ss->rcv_nxt);
-    hdr.wnd  = htonl(ss->rcv_wnd);
-    hdr.len  = 0;
-    hdr.flags = SSCP_FLAG_FIN | SSCP_FLAG_ACK;
-    hdr.fd   = ss->dst_fd;
-    hdr.cksum = 0;
-    hdr.cksum = sscp_checksum(&hdr, sizeof(hdr));
-
-    sscp_debug_dump_tx("FIN_ACK", &hdr, sizeof(hdr));
-    sscp_dump_hdr(ss, "FIN_ACK", &hdr);
-    ss->st_class->send(ss->st_class->user, &hdr, sizeof(hdr));
-
-    ss->snd_nxt++;   
-}
-
-static void sscp_output_fin_retrans(struct sscp_stream *ss)
-{
-    struct sscp_hdr hdr = {0};
-
-    hdr.seq  = htonl(ss->snd_nxt - 1);  
-    hdr.ack  = htonl(ss->rcv_nxt);
-    hdr.wnd  = htonl(ss->rcv_wnd);
-    hdr.len  = 0;
-    hdr.flags = SSCP_FLAG_FIN | SSCP_FLAG_ACK;
-    hdr.fd   = ss->dst_fd;
-    hdr.cksum = 0;
-    hdr.cksum = sscp_checksum(&hdr, sizeof(hdr));
-
-    sscp_debug_dump_tx("FIN_RETRANS", &hdr, sizeof(hdr));
-    sscp_dump_hdr(ss, "FIN_RETRANS", &hdr);
-    ss->st_class->send(ss->st_class->user, &hdr, sizeof(hdr));
-}
-
-
-/*
-*For handshake timeout, we need to retrans it.
-*/
-static void sscp_handle_handshake_timeout(void *arg)
-{
-    struct sscp_stream *ss = arg;
-    if (!ss) return;
-
-    if (ss->state != SSCP_SYN_SENT && ss->state != SSCP_SYN_RECV) {
-        sscp_timer_delete(&ss->t_hs);  
-        return;
+    if (ss->state == SSCP_SYN_SENT) {
+        if(ss->cookie && !ss->retry && !list_empty(&ss->snd_q)) {
+            struct sscp_buf *sb = container_of(ss->snd_q.next, struct sscp_buf, list);
+            sscp_output_hs(ss, SSCP_FLAG_CONNECT, sb->pkt_id,
+                       sb->data + sizeof(struct sscp_hdr),
+                       sb->len - sizeof(struct sscp_hdr));
+        } else {
+            sscp_output_hs(ss, SSCP_FLAG_CONNECT, 0, NULL, 0);
+        }
+    } else if (ss->state == SSCP_SYN_RECV) {
+        sscp_output_hs(ss, SSCP_FLAG_CONNECT_ACK, 0, NULL, 0);
+    } else {
+        hdr.cksum = in_checksum(&hdr, sizeof(hdr));
+        sscp_debug_dump_tx("CTRL", &hdr, sizeof(hdr));
+        sscp_dump_hdr(ss, "CTRL", &hdr);
+        ss->st_class->send(ss->st_class->user, &hdr, sizeof(hdr));
     }
-
-    if (ss->retry++ < 5) {
-
-        if (ss->state == SSCP_SYN_SENT)
-            sscp_output_connect(ss);
-        else
-            sscp_output_connect_ack(ss);
-
-        sscp_timer_delete(&ss->t_hs);
-        sscp_timer_create(&ss->t_hs,
-            sscp_handle_handshake_timeout,
-            ss,
-            ss->rto << ss->retry
-        );
-
-        return;
-    }
-
-    ss->state = SSCP_CLOSED;
-
-    sscp_timer_delete(&ss->t_hs);
-    sscp_stream_free(ss);
 }
 
-static void sscp_handle_fin_timeout(void *arg)
+static int sscp_ctrl_ack(struct sscp_stream *ss, uint32_t ack)
 {
-    struct sscp_stream *ss = arg;
-    if (!ss) return;
+    if (!SEQ_EQ(ack, ss->snd_nxt))
+        return 0;
 
-    if (ss->state != SSCP_FIN_WAIT && ss->state != SSCP_LAST_ACK) {
-        sscp_timer_delete(&ss->t_fin);
-        return;
-    }
-
-    if (ss->retry++ < 5) {
-        sscp_output_fin_retrans(ss);
-
-        sscp_timer_delete(&ss->t_fin);
-        sscp_timer_create(&ss->t_fin,
-            sscp_handle_fin_timeout,
-            ss,
-            ss->rto << ss->retry
-        );
-
-        return;
-    }
-
-    ss->state = SSCP_CLOSED;
-
-    sscp_timer_delete(&ss->t_fin);
-    sscp_stream_free(ss);
-}
-
-static void sscp_handle_close_drain_timeout(void *arg)
-{
-    struct sscp_stream *ss = arg;
-    ss->state = SSCP_CLOSED;
-    sscp_stream_free(ss);
-}
-
-static void sscp_finish_close(struct sscp_stream *ss)
-{
-    if (!ss->close_pending || ss->state != SSCP_ESTABLISHED ||
-        !list_empty(&ss->snd_q) || ss->snd_una != ss->snd_seq_q)
-        return;
-
-    ss->state = ss->peer_fin ? SSCP_LAST_ACK : SSCP_FIN_WAIT;
-    ss->retry = 0;
-    sscp_timer_delete(&ss->t_pacing);
     sscp_timer_delete(&ss->t_retrans);
-    sscp_timer_create(&ss->t_fin, sscp_handle_fin_timeout, ss, ss->rto);
-    sscp_output_fin_first(ss);
+    ss->retry = 0;
+    ss->snd_una = ack;
+    return 1;
+}
+
+static void sscp_send_fin(struct sscp_stream *ss)
+{
+    ss->state = ss->close_pending;
+    ss->close_pending = 0;
+    ss->snd_nxt++;
+    sscp_output_ctrl(ss);
+}
+
+static void sscp_start_close(struct sscp_stream *ss, int state)
+{
+    ss->close_pending = state;
+    if (list_empty(&ss->snd_q))
+        sscp_send_fin(ss);
 }
 
 /*
@@ -1640,16 +1582,16 @@ static void sscp_process_ack(struct sscp_stream *ss,
     }
 
 out:
-    if (!list_empty(&ss->snd_q)) {
+    if (!list_empty(&ss->snd_q))
         sscp_output(ss);
-    }
-    sscp_finish_close(ss);
+    else if (ss->close_pending)
+        sscp_send_fin(ss);
 }
 
 /*
  *If we send data or ping, return ack.
  */
-void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh)
+static void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh)
 {
     uint8_t pkt[sizeof(struct sscp_hdr) + sizeof(struct sscp_sack_ext) +
                 SSCP_SACK_MAX_WORDS * sizeof(uint32_t)];
@@ -1682,7 +1624,7 @@ void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh)
     }
 
     total_len = sizeof(*sh) + ext_len;
-    sh->cksum = sscp_checksum(pkt, total_len);
+    sh->cksum = in_checksum(pkt, total_len);
 
     sscp_debug_dump_tx("ACK", pkt, total_len);
     sscp_dump_hdr(ss, "ACK", sh);
@@ -1694,7 +1636,7 @@ void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh)
  * Fragments may start at any offset, so we must assemble [hdr][payload].
  * sb->data is persistent state and must not be modified in-place.
  */
-void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
+static void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
 {
     struct sscp_hdr *hdr;
     uint32_t now;
@@ -1720,7 +1662,7 @@ void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
     }
 
     hdr->cksum = 0;
-    hdr->cksum = sscp_checksum(sb->data, sb->len);
+    hdr->cksum = in_checksum(sb->data, sb->len);
 
     sscp_debug_dump_tx("DATA", sb->data, sb->len);
     sscp_dump_hdr(ss, "DATA", hdr);
@@ -1850,9 +1792,6 @@ static void sscp_pacing_send_due(struct sscp_stream *ss)
     uint32_t now;
     uint8_t sent_any = 0;
 
-    if (!ss || ss->state != SSCP_ESTABLISHED)
-        return;
-
     now = sscp_now_time();
 
     while (ss->pacing_next &&
@@ -1899,8 +1838,6 @@ static void sscp_pacing_timer_cb(void *arg)
 {
     struct sscp_stream *ss = arg;
 
-    if (!ss || ss->state != SSCP_ESTABLISHED)
-        return;
     sscp_pacing_send_due(ss);
 
     if (ss->pacing_next) {
@@ -1910,35 +1847,46 @@ static void sscp_pacing_timer_cb(void *arg)
     }
 }
 
-/*
-* swap iss. start timer.
-*/
-int sscp_connect(int fd)
+static void sscp_start_handshake(struct sscp_stream *ss, int state)
+{
+    ss->state = state;
+    ss->iss = random32();
+    ss->snd_seq_q = ss->iss;
+    ss->snd_una = ss->iss;
+    ss->snd_nxt = ss->iss;
+    ss->hs_tx_time = sscp_now_time();
+    sscp_output_ctrl(ss);
+}
+
+int sscp_connect(int fd, uint32_t cookie, const void *data, size_t len)
 {
     struct sscp_stream *ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)fd);
-    if (!ss || ss->state != SSCP_CLOSED)
+    uint32_t first_mss;
+    int rc;
+
+    if (!ss || ss->state != SSCP_CLOSED || (len && !data))
         return -1;
 
-    ss->iss      = random32();
-    ss->snd_seq_q  = ss->iss;
-    ss->snd_una  = ss->iss;
+    ss->cookie = cookie;
+    if (!len) {
+        sscp_start_handshake(ss, SSCP_SYN_SENT);
+        return 0;
+    }
+
+    ss->iss = random32();
+    ss->snd_seq_q = ss->iss;
+    ss->snd_una = ss->iss;
     ss->snd_nxt = ss->iss;
-    ss->snd_pkt_seq = 0;
-    ss->rcv_pkt_nxt = 1U;
-    ss->sacked_bytes = 0;
+    first_mss = MSS;
+    if (cookie)
+        first_mss = MSS - sizeof(cookie);
+    rc = sscp_enqueue(ss, data, len, first_mss);
+    if (rc != 0)
+        return rc;
 
     ss->state = SSCP_SYN_SENT;
-    ss->retry = 0;
-
-    sscp_output_connect(ss);
-
-    sscp_timer_delete(&ss->t_hs);
-    sscp_timer_create(&ss->t_hs,
-        sscp_handle_handshake_timeout, 
-        ss,                         
-        ss->rto                      
-    );
-
+    ss->hs_tx_time = sscp_now_time();
+    sscp_output_ctrl(ss);
     return 0;
 }
 
@@ -1957,160 +1905,210 @@ int sscp_send(int fd, void *buf, size_t len)
     uint32_t win = ss->snd_wnd;
     if (flight >= win) return SSCP_ERR_NOBUF;
 
+    int rc = sscp_enqueue(ss, buf, len, (uint32_t)MSS);
+    if (rc != 0)
+        return rc;
+
+    sscp_output(ss);
+    return 0;
+}
+
+static int sscp_enqueue(struct sscp_stream *ss, const void *buf, size_t len,
+                        uint32_t first_mss)
+{
     struct list_node pending;
     size_t off = 0;
-    size_t count = len / MSS + (len % MSS != 0);
-    size_t overhead = sizeof(struct sscp_buf) + sizeof(struct sscp_hdr);
-    size_t required;
-    if (len > SEND_MEM_MAX || count > (SEND_MEM_MAX - len) / overhead)
+    size_t required = 0;
+    int err = 0;
+
+    if (len > SEND_MEM_MAX - ss->snd_wmem)
         return SSCP_ERR_NOBUF;
-    required = len + count * overhead;
-    if (required > SEND_MEM_MAX - ss->snd_wmem)
-        return SSCP_ERR_NOBUF;
+
     list_node_init(&pending);
     while (off < len) {
-        uint32_t frag = (len - off > MSS) ? MSS : (uint32_t)(len - off);
-        uint32_t total = sizeof(struct sscp_buf) + sizeof(struct sscp_hdr) + frag;
+        uint32_t seg_max = MSS;
+        uint32_t frag;
+        uint32_t total;
+        struct sscp_buf *sb;
 
-        struct sscp_buf *sb = sscp_buf_alloc(total);
-        if (!sb) {
-            while (!list_empty(&pending)) {
-                struct sscp_buf *p = container_of(pending.next, struct sscp_buf, list);
-                list_remove(&p->list);
-                sscp_free(p);
-            }
-            return SSCP_ERR_NOMEM;
+        if (off == 0)
+            seg_max = first_mss;
+        frag = (uint32_t)min(len - off, (size_t)seg_max);
+        total = sizeof(struct sscp_buf) + sizeof(struct sscp_hdr) + frag;
+        if (total > SEND_MEM_MAX - ss->snd_wmem - required) {
+            err = SSCP_ERR_NOBUF;
+            goto free;
         }
 
-        sb->len  = sizeof(struct sscp_hdr) + frag;
-        sb->seq  = ss->snd_seq_q + (uint32_t)off;
+        sb = sscp_buf_alloc(total);
+        if (!sb) {
+            err = SSCP_ERR_NOMEM;
+            goto free;
+        }
+
+        sb->len = sizeof(struct sscp_hdr) + frag;
+        sb->seq = ss->snd_seq_q + (uint32_t)off;
         sb->pacing_work_q32 = 0;
         sb->dir = SSCP_DIR_SEND;
         sb->retransmitted = 0;
         sb->tx_ambiguous = 0;
         sb->tx_inflight = 0;
 
-        uint8_t *pure = sb->data + sizeof(struct sscp_hdr);
-        memcpy(pure, (uint8_t *)buf + off, frag);
+        memcpy(sb->data + sizeof(struct sscp_hdr), (const uint8_t *)buf + off, frag);
         queue_enqueue(&pending, &sb->list);
-
+        required += total;
         off += frag;
     }
+
     while (!list_empty(&pending)) {
         struct sscp_buf *sb = container_of(pending.next, struct sscp_buf, list);
         list_remove(&sb->list);
         sb->pkt_id = ++ss->snd_pkt_seq;
         queue_enqueue(&ss->snd_q, &sb->list);
         ss->snd_q_count++;
-
         if (!ss->schedule_next)
             ss->schedule_next = sb;
-
     }
+
     ss->snd_seq_q += (uint32_t)len;
     ss->snd_wmem += (uint32_t)required;
-
-    sscp_output(ss);
     return 0;
-}
 
-/*
-*To swap iss, respond syn+ack.
-*/
-static void sscp_listen_like_process(struct sscp_stream *ss,
-                              struct sscp_buf *sb,
-                              uint32_t ack,
-                              uint32_t wnd)
-{
-    struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
-    if (sh->flags & SSCP_FLAG_CONNECT) {
-
-        ss->state = SSCP_SYN_RECV;
-
-        ss->irs     = ntohl(sh->seq);
-        ss->rcv_nxt = ss->irs;
-        ss->rcv_pkt_nxt = 1U;
-
-        ss->iss      = random32();
-        ss->snd_seq_q  = ss->iss;
-        ss->snd_una  = ss->iss;
-        ss->snd_nxt = ss->iss;
-        ss->snd_pkt_seq = 0;
-        ss->sacked_bytes = 0;
-
-        sscp_output_connect_ack(ss);
-
-        ss->retry = 0;
-
-        sscp_timer_delete(&ss->t_hs);
-        sscp_timer_create(&ss->t_hs,
-            sscp_handle_handshake_timeout,  
-            ss,                           
-            ss->rto                        
-        );
+free:
+    while (!list_empty(&pending)) {
+        struct sscp_buf *p = container_of(pending.next, struct sscp_buf, list);
+        list_remove(&p->list);
+        sscp_free(p);
     }
-
-    sscp_buf_free(ss, sb);
+    return err;
 }
 
-/*
-* handshake has done, delete t_hs.  
-* start persist for zeor wnd and keeplive.
-*/
-static void sscp_syn_sent_process(struct sscp_stream *ss,
-                                 struct sscp_buf *sb,
-                                 uint32_t ack,
-                                 uint32_t wnd)
+static void sscp_process_fin(struct sscp_stream *ss, struct sscp_hdr *sh)
 {
-    struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
-    if (sh->flags & SSCP_FLAG_CONNECT_ACK) {
-
-        ss->irs = ntohl(sh->seq);
-        ss->rcv_nxt = ss->irs;
-        ss->rcv_pkt_nxt = 1U;
-
+    if (!SEQ_EQ(ntohl(sh->seq), ss->rcv_nxt)) {
         sscp_output_ack(ss, NULL);
-
-        ss->state = SSCP_ESTABLISHED;
-
-        sscp_timer_delete(&ss->t_hs);
-
-        sscp_timer_create(&ss->t_persist,
-                sscp_timer_persist_cb,
-                ss,
-                PERSIST_INTERVAL
-            );
-    }
-
-    sscp_buf_free(ss, sb);
-}
-
-static void sscp_syn_recv_process(struct sscp_stream *ss,
-                                 struct sscp_buf *sb,
-                                 uint32_t ack,
-                                 uint32_t wnd)
-{
-    struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
-    if (sh->flags & SSCP_FLAG_ACK) {
-        ss->state = SSCP_ESTABLISHED;
-
-        sscp_timer_delete(&ss->t_hs);
-
-        sscp_timer_create(&ss->t_persist,
-                sscp_timer_persist_cb,
-                ss,
-                PERSIST_INTERVAL
-            );
-
-        if (sh->flags & SSCP_FLAG_DATA) {
-            sscp_process_data(ss, sb);
-            return;
-        }
-
-        sscp_buf_free(ss, sb);
         return;
     }
 
+    ss->rcv_nxt++;
+    sscp_output_ack(ss, NULL);
+    if (ss->state == SSCP_ESTABLISHED)
+        sscp_start_close(ss, SSCP_LAST_ACK);
+    else
+        ss->state = SSCP_LAST_ACK;
+}
+
+static void sscp_hs_rtt_sample(struct sscp_stream *ss)
+{
+    uint32_t now;
+
+    if (ss->retry || ss->srtt)
+        return;
+    now = sscp_now_time();
+    ss->rtt_sample = 1U;
+    if (SEQ_GT(now, ss->hs_tx_time))
+        ss->rtt_sample = now - ss->hs_tx_time;
+    sscp_update_rtt_base(ss);
+    sscp_update_rtt(ss);
+}
+
+static void sscp_syn_sent_process(struct sscp_stream *ss, struct sscp_buf *sb, uint32_t ack)
+{
+    struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
+    struct sscp_buf *sb0;
+    uint32_t early_end = ss->snd_una;
+    uint32_t cookie;
+
+    if (ss->cookie && !list_empty(&ss->snd_q)) {
+        sb0 = container_of(ss->snd_q.next, struct sscp_buf, list);
+        early_end = sb0->seq + (uint32_t)(sb0->len - sizeof(struct sscp_hdr));
+    }
+
+    switch (sh->flags) {
+    case SSCP_FLAG_CONNECT_ACK:
+        if (sb->len != sizeof(*sh) + sizeof(uint32_t))
+            goto free;
+        if (!SEQ_EQ(ack, ss->snd_una) && !SEQ_EQ(ack, early_end))
+            goto free;
+        memcpy(&cookie, sb->data + sizeof(*sh), sizeof(cookie));
+        ss->cookie = ntohl(cookie);
+        break;
+
+    case SSCP_FLAG_DATA:
+        if (SEQ_EQ(early_end, ss->snd_una))
+            goto free;
+        if (!SEQ_EQ(ack, early_end) || ntohl(sh->pkt_id) != 1U)
+            goto free;
+        break;
+
+    default:
+        goto free;
+    }
+
+    sscp_hs_rtt_sample(ss);
+    sscp_timer_delete(&ss->t_retrans);
+    ss->retry = 0;
+    ss->irs = ntohl(sh->seq);
+    ss->rcv_nxt = ss->irs;
+    ss->snd_wnd = ntohl(sh->wnd);
+    ss->state = SSCP_ESTABLISHED;
+    sscp_timer_create(&ss->t_persist, sscp_timer_persist_cb, ss, PERSIST_INTERVAL);
+
+    if (SEQ_GT(ack, ss->snd_una)) {
+        sscp_snd_buf_free(ss, ack);
+        ss->snd_una = ack;
+        ss->snd_nxt = ack;
+    }
+
+    ss->schedule_next = NULL;
+    if (!list_empty(&ss->snd_q)) {
+        ss->schedule_next = container_of(ss->snd_q.next, struct sscp_buf, list);
+        sscp_output(ss);
+    }
+
+    if (sh->flags == SSCP_FLAG_DATA) {
+        sscp_process_data(ss, sb);
+        return;
+    }
+    if (list_empty(&ss->snd_q))
+        sscp_output_ack(ss, NULL);
+free:
+    sscp_buf_free(ss, sb);
+}
+
+static void sscp_syn_process(struct sscp_stream *ss, struct sscp_buf *sb, uint32_t ack)
+{
+    struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
+    uint16_t expected = SSCP_FLAG_ACK | SSCP_FLAG_DATA;
+
+    if (ss->state == SSCP_SYN_SENT) {
+        sscp_syn_sent_process(ss, sb, ack);
+        return;
+    }
+
+    if (ss->state == SSCP_SYN_RECV && sh->flags == SSCP_FLAG_CONNECT &&
+        SEQ_EQ(ntohl(sh->seq), ss->irs)) {
+        if (!ss->retry) ss->retry = 1;
+        sscp_output_ctrl(ss);
+        goto free;
+    }
+
+    if (!(sh->flags & expected) || !SEQ_EQ(ack, ss->snd_nxt))
+        goto free;
+
+    sscp_hs_rtt_sample(ss);
+    sscp_ctrl_ack(ss, ack);
+    ss->snd_wnd = ntohl(sh->wnd);
+    ss->state = SSCP_ESTABLISHED;
+    sscp_timer_create(&ss->t_persist, sscp_timer_persist_cb, ss, PERSIST_INTERVAL);
+
+    if (sh->flags & SSCP_FLAG_DATA) {
+        sscp_process_data(ss, sb);
+        return;
+    }
+    if (sh->flags & SSCP_FLAG_FIN)
+        sscp_process_fin(ss, sh);
+free:
     sscp_buf_free(ss, sb);
 }
 
@@ -2125,6 +2123,13 @@ static void sscp_est_process(struct sscp_stream *ss,
                             uint32_t wnd)
 {
     struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
+    if (sh->flags == SSCP_FLAG_CONNECT) {
+        if (SEQ_EQ(ntohl(sh->seq), ss->irs))
+            sscp_output_hs(ss, SSCP_FLAG_CONNECT_ACK, 0, NULL, 0);
+        sscp_buf_free(ss, sb);
+        return;
+    }
+
     if (sh->flags == SSCP_FLAG_CONNECT_ACK) {
         if (ntohl(sh->seq) == ss->irs)
             sscp_output_ack(ss, NULL);
@@ -2132,7 +2137,11 @@ static void sscp_est_process(struct sscp_stream *ss,
         sscp_buf_free(ss, sb);
         return;
     }
-    if (sh->flags & SSCP_FLAG_ACK) {
+
+    if (ss->state == SSCP_FIN_WAIT || ss->state == SSCP_LAST_ACK) {
+        if ((sh->flags & SSCP_FLAG_ACK) && ss->t_retrans.active)
+            sscp_ctrl_ack(ss, ack);
+    } else if (sh->flags & SSCP_FLAG_ACK) {
         /*
          * Only a pure ACK (with or without optional SACK) carries an echoed
          * DATA timestamp.
@@ -2183,90 +2192,74 @@ static void sscp_est_process(struct sscp_stream *ss,
         sscp_output_ack(ss, NULL);
     }
 
-    if (sh->flags & SSCP_FLAG_FIN) {
-        uint32_t seq = ntohl(sh->seq);
-
-        if (SEQ_LT(seq, ss->rcv_nxt)) {
-            sscp_output_ack(ss, NULL);
-            sscp_buf_free(ss, sb);
-            return;
-        }
-
-        ss->rcv_nxt = seq + 1;
-        sscp_output_ack(ss, NULL);
-
-        ss->peer_fin = 1;
-        sscp_close(ss->src_fd);
-        sscp_buf_free(ss, sb);
-        return;
-    }
+    if (sh->flags & SSCP_FLAG_FIN)
+        sscp_process_fin(ss, sh);
 
     sscp_buf_free(ss, sb);
+    if (ss->state == SSCP_LAST_ACK && !ss->t_retrans.active) {
+        ss->state = SSCP_CLOSED;
+        sscp_stream_free(ss);
+    }
 }
 
-static void sscp_fin_wait_process(struct sscp_stream *ss,
-                                 struct sscp_buf *sb,
-                                 uint32_t ack,
-                                 uint32_t wnd)
+static int sscp_accept_early(struct sscp_stream *ss, struct sscp_hdr *sh,
+                             const uint8_t *data, size_t len)
 {
-    struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
-    if (sh->flags & SSCP_FLAG_ACK) {
-        sscp_process_ack(ss, sb, ack, wnd);
-    }
+    uint32_t total = (uint32_t)(sizeof(struct sscp_buf) + sizeof(*sh) + len);
+    struct sscp_buf *sb;
 
-    if (sh->flags & SSCP_FLAG_PING) {
-        sscp_output_ack(ss, NULL);
-    }
+    if (len > ss->rcv_wnd || ss->rcv_wmem + total > RECV_MEM_MAX)
+        return -1;
+    sb = sscp_buf_alloc(total);
+    if (!sb) return -1;
 
-    if (sh->flags & SSCP_FLAG_DATA) {
-        sscp_process_data(ss, sb);
-        return;
-    }
+    ss->rcv_wmem += total;
+    sb->len = sizeof(*sh) + len;
+    sb->seq = ss->irs;
+    sb->pkt_id = ntohl(sh->pkt_id);
+    sb->dir = SSCP_DIR_INPUT;
+    memcpy(sb->data + sizeof(*sh), data, len);
 
-    if (sh->flags & SSCP_FLAG_FIN) {
-        uint32_t seq = ntohl(sh->seq);
-        if (SEQ_GEQ(seq, ss->rcv_nxt)) {
-            ss->rcv_nxt = seq + 1;
-        }
-
-        sscp_output_ack(ss, NULL);
-
-        sscp_timer_delete(&ss->t_fin);
-
-        ss->state = SSCP_CLOSED;
-        sscp_buf_free(ss, sb);
-        sscp_stream_free(ss);
-        return;
-    }
-
-    sscp_buf_free(ss, sb);
+    queue_enqueue(&ss->rcv_data_q, &sb->list);
+    ss->rcv_nxt += (uint32_t)len;
+    if (SEQ_GEQ(sb->pkt_id, ss->rcv_pkt_nxt))
+        ss->rcv_pkt_nxt = sb->pkt_id + 1U;
+    ss->sb_cc += (uint32_t)len;
+    sscp_update_rcv_wnd(ss);
+    return 0;
 }
 
-static void sscp_last_ack_process(struct sscp_stream *ss,
-                                 struct sscp_buf *sb,
-                                 uint32_t ack,
-                                 uint32_t wnd)
+static void sscp_accept_connect(struct sscp_stream *ss, struct sscp_buf *sb)
 {
     struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
-    if (sh->flags & SSCP_FLAG_PING) {
-        sscp_output_ack(ss, NULL);
+    size_t hs_len = sizeof(*sh) + sizeof(uint32_t);
+    size_t early_len;
+    uint32_t cookie;
+
+    if (sb->len < hs_len || sh->flags != SSCP_FLAG_CONNECT)
+        goto free;
+
+    ss->irs = ntohl(sh->seq);
+    ss->rcv_nxt = ss->irs;
+    ss->snd_wnd = ntohl(sh->wnd);
+    ss->cookie = sscp_cookie_gen(ss->peer);
+    memcpy(&cookie, sb->data + sizeof(*sh), sizeof(cookie));
+    early_len = sb->len - hs_len;
+
+    if (ntohl(cookie) != ss->cookie ||
+        (early_len && sscp_accept_early(ss, sh, sb->data + hs_len, early_len))) {
+        sscp_start_handshake(ss, SSCP_SYN_RECV);
+        goto free;
     }
 
-    if (sh->flags & SSCP_FLAG_FIN) {
-        sscp_output_ack(ss, NULL);
-        sscp_buf_free(ss, sb);
-        return;
-    }
-
-    if (sh->flags & SSCP_FLAG_ACK) {
-        sscp_timer_delete(&ss->t_fin);
-
-        ss->state = SSCP_CLOSED;
-        sscp_buf_free(ss, sb);
-        sscp_stream_free(ss);
-        return;
-    }
-
+    ss->state = SSCP_ESTABLISHED;
+    ss->iss = random32();
+    ss->snd_seq_q = ss->iss;
+    ss->snd_una = ss->iss;
+    ss->snd_nxt = ss->iss;
+    sscp_output_hs(ss, SSCP_FLAG_CONNECT_ACK, 0, NULL, 0);
+    sscp_timer_create(&ss->t_persist, sscp_timer_persist_cb, ss, PERSIST_INTERVAL);
+free:
     sscp_buf_free(ss, sb);
 }
 
@@ -2290,7 +2283,7 @@ int sscp_input(void *ctx, void *buf, size_t len)
     if (ntohs(sh->len) != len - sizeof(struct sscp_hdr))
         return SSCP_ERR_GENERIC;
 
-    uint16_t calc = sscp_checksum(buf, len);
+    uint16_t calc = in_checksum(buf, len);
     if (calc != 0) return -1;
 
     uint32_t ack = ntohl(sh->ack);
@@ -2316,22 +2309,16 @@ int sscp_input(void *ctx, void *buf, size_t len)
 
     switch (ss->state) {
     case SSCP_CLOSED:
-        sscp_listen_like_process(ss, sb, ack, wnd);
+        sscp_accept_connect(ss, sb);
         break;
     case SSCP_SYN_SENT:
-        sscp_syn_sent_process(ss, sb, ack, wnd);
-        break;
     case SSCP_SYN_RECV:
-        sscp_syn_recv_process(ss, sb, ack, wnd);
+        sscp_syn_process(ss, sb, ack);
         break;
     case SSCP_ESTABLISHED:
-        sscp_est_process(ss, sb, ack, wnd);
-        break;
     case SSCP_FIN_WAIT:
-        sscp_fin_wait_process(ss, sb, ack, wnd);
-        break;
     case SSCP_LAST_ACK:
-        sscp_last_ack_process(ss, sb, ack, wnd);
+        sscp_est_process(ss, sb, ack, wnd);
         break;
     default:
         sscp_buf_free(ss, sb);
@@ -2350,28 +2337,14 @@ void sscp_close(int fd)
     if (!ss) return;
 
     switch (ss->state) {
-
     case SSCP_ESTABLISHED:
-        if (!ss->close_pending) {
-            ss->close_pending = 1;
-            sscp_timer_create(&ss->t_fin, sscp_handle_close_drain_timeout,
-                             ss, IDLE_TIMEOUT);
-        }
-        sscp_finish_close(ss);
+        if (!ss->close_pending)
+            sscp_start_close(ss, SSCP_FIN_WAIT);
         break;
-
+    case SSCP_CLOSED:
     case SSCP_SYN_SENT:
     case SSCP_SYN_RECV:
         ss->state = SSCP_CLOSED;
-        sscp_stream_free(ss);
-        break;
-
-    case SSCP_FIN_WAIT:
-    case SSCP_LAST_ACK:
-        break;
-
-    case SSCP_CLOSED:
-    default:
         sscp_stream_free(ss);
         break;
     }

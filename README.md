@@ -12,11 +12,12 @@ Initially, I just felt that TCP was way too bloated, and mechanisms like AIMD re
 
 ## Real-World Deployments & Experimental Validation
 
-SSCP is strictly decoupled from underlying packet transports, and I have conducted extensive testing and experiments across many scenarios:
+SSCP is strictly decoupled from underlying packet transports and has been battle-tested across constrained microcontrollers, continuous trans-Pacific daily use, and automated high-intensity stress suites:
 
 - **Microcontrollers**: In an early prototype, I ported the protocol to an STM32F103C8T6 MCU with only 20 KB of SRAM. To be completely candid, running a full streaming protocol with window control and retransmission state machines on an MCU is complete overkill ("using a sledgehammer to crack a nut"). But I just wanted to see if it could even run. Surprisingly, it ran remarkably well—not only could it run, but it could even run the operating system and programming language I wrote. Later, I used it directly for data transfer in another of my microcontroller distributed projects, where it performed smoothly.
-- **Transcontinental Real-World WAN**: Repeatedly transferred 100 MB files between a local machine in China and a US VPS over public Internet routes across multiple experiments, thoroughly testing end-to-end data integrity and performance.
-- **Intensive Linux & Netem Stress Testing**: Set up rigorous network namespace topologies using Linux `netem` qdiscs with bandwidth bottlenecks, round-trip propagation delays (RTT), and random packet loss, conducting large-scale, high-intensity transfer tests from hundreds of megabytes up to 1 GiB.
+- **Continuous Trans-Pacific Daily Dogfooding (`feat/sscp-relay-wan-v2` branch)**: Beyond one-off 100 MB file transfers, SSCP runs continuously as the underlying reliable transport for a long-lived encrypted tunnel between multi-access local networks in China (5G USB, home Wi-Fi, office Wi-Fi, mobile hotspot) and a US public server, **directly carrying the author's daily development, Git sync, interactive terminal, and remote-work traffic**. Across thousands of live concurrent flows and hundreds of megabytes to gigabytes of real traffic, field audits measured downlink wire efficiency down to `1.07×` and live dual-flow goodput exceeding `100 Mbps`.
+- **8-Day Multi-Access WAN Measurement Corpus & CI Baseline**: Using custom unattended probes and system-identification tooling, over **`250 MB`** of real trans-Pacific link telemetry was harvested across 8 days and 27 operating regimes (spanning `0.0%`-loss clean paths, `50 ms` wireless ripples and micro-blackouts, `7%–10%` sub-Poisson periodic droppers, `28%–57%` peak slow buckets, `1.0–2.5 s` cellular bufferbloat, and scheduled route steps). Ten compact golden slices are integrated directly into GitHub Actions ([`test/wan_baseline/`](test/wan_baseline/README.md); note that the baseline `prob` controller on `main` was not designed for trans-continental high-loss wireless links, while cross-continental optimizations live on `feat/sscp-relay-wan-v2`).
+- **Automated High-Intensity Stress & Multi-Flow Testing**: Continuously validated across Linux `netem` namespaces, a deterministic virtual network, and GitHub Actions CI covering 1 GiB integrity transfers, AddressSanitizer leak checks, zero-buffer token-bucket policers, shallow queues, mixed 8-long + 50-short FCT workloads, and 16–32 staggered concurrent flow convergence tests.
 
 ## Features
 
@@ -26,7 +27,7 @@ SSCP is strictly decoupled from underlying packet transports, and I have conduct
 - Receiver-advertised flow-control window
 - Smoothed RTT, RTT variance, and dynamic RTO estimation
 - Full CONNECT and FIN connection lifecycle
-- Pluggable congestion control: SSCP-PROB and AIMD baseline
+- Pluggable congestion control: `SSCP-PROB`, `CUBIC` (RFC 9438 + HyStart), and `AIMD` baseline
 - Sender-side pacing based on `cwnd / RTT`
 - Intrusive red-black trees for timers and out-of-order buffers
 - Clean C implementation with no external runtime dependencies
@@ -52,6 +53,7 @@ stateDiagram-v2
 ## Congestion Control and Pacing
 
 - **SSCP-PROB**: Combines smoothed loss rate with RTT inflation to produce a continuous congestion signal, driving nonlinear window adjustments.
+- **CUBIC**: RFC 9438 cubic window growth with jitter-tolerant HyStart delay-based slow-start exit for high-BDP paths.
 - **AIMD**: Standard additive-increase, multiplicative-decrease controller used as a baseline.
 - **Pacing**: Dispatches packets admitted by `cwnd` using per-packet intervals derived from RTT and `cwnd`. Batches start at `max(next_slot, now)` and preserve pacing intervals across empty queue states.
 
@@ -99,12 +101,22 @@ python3 test/sscptrace.py test/results/udp-test -o test/results/udp-test/trace.x
 java -jar jPlot.jar test/results/udp-test/trace.xpl
 ```
 
+### 5. Real-WAN Dataset Baseline (CI)
+
+```sh
+python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
+```
+
+> **Note:** The trans-Pacific real-WAN trace suite under [`test/wan_baseline/`](test/wan_baseline/README.md) was collected for and is actively developed against our cross-continental WAN branch (`feat/sscp-relay-wan-v2`). The baseline `prob` congestion-control algorithm currently on `main` was **not** designed for trans-continental high-loss wireless links; its `main` results are recorded solely as a reference baseline for CI comparison.
+
 ## Documentation
 
 - User Guide (English): [docs/English/UserGuide.md](docs/English/UserGuide.md)
 - 使用手册 (中文): [docs/中文/使用手册.md](docs/中文/使用手册.md)
-- Testing Guide (English): [test/README.md](test/README.md)
-- 测试说明 (中文): [docs/中文/测试说明.md](docs/中文/测试说明.md)
+- Transport Tuning (English): [docs/English/TransportTuning.md](docs/English/TransportTuning.md)
+- 参数调优与传输机制 (中文): [docs/中文/参数调优与传输机制.md](docs/中文/参数调优与传输机制.md)
+- Testing & CI/CD Guide (English): [test/README.md](test/README.md)
+- 测试与 CI/CD 说明 (中文): [docs/中文/测试说明.md](docs/中文/测试说明.md)
 - README (中文): [docs/中文/README中文.md](docs/中文/README中文.md)
 
 ## Contributing

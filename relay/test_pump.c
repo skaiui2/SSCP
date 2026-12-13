@@ -72,7 +72,7 @@ int main(void) {
     }
     vnet_attach(&t[0], &t[1]);
     t[0].started = 1;
-    if (sscp_connect(1)) return 1;
+    if (sscp_connect(1, 0U, NULL, 0U)) return 1;
     for (int step = 0; step < 100000; ++step) {
         if (vnet_step() || failed) return 1;
         for (int i = 0; i < 2; ++i) {

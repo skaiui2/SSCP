@@ -34,7 +34,7 @@ int main(void)
     sender = sscp_stream_alloc(&ta, 1, 2); receiver = sscp_stream_alloc(&tb, 2, 1);
     assert(sender && receiver);
     assert(!sscp_set_cc(1, SSCP_CC_AIMD) && !sscp_set_cc(2, SSCP_CC_AIMD));
-    assert(!sscp_connect(1));
+    assert(!sscp_connect(1, 0, NULL, 0));
     while (sender->state != SSCP_ESTABLISHED || receiver->state != SSCP_ESTABLISHED) {
         assert(sscp_now_time() < 13000U * SSCP_TICK_SCALE && !vnet_step());
     }

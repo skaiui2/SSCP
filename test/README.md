@@ -1,16 +1,17 @@
 # SSCP Testing and Reproduction Guide
 
-[测试说明 (中文)](../docs/中文/测试说明.md) · [User Guide](../docs/English/UserGuide.md) · [README](../README.md)
+[测试说明 (中文)](../docs/中文/测试说明.md) · [User Guide](../docs/English/UserGuide.md) · [Transport Tuning](../docs/English/TransportTuning.md) · [README](../README.md)
 
-This guide explains how to run SSCP's automated tests, reproduce network experiment scenarios under emulated impairments, and visualize protocol traces with jPlot.
+This guide covers SSCP's automated tests, network impairment benchmarks, real-WAN dataset suite, GitHub Actions CI/CD pipelines, and jPlot trace visualization.
 
 ## Test Environments
 
 | Environment | Purpose | Harness & Backend |
 |---|---|---|
-| **Deterministic Virtual Network** | Verifies transport correctness, retransmissions, state transitions, and memory cleanup without physical elapsed time | `sscp_virtual` + `vnet.c` (1 μs simulated tick) |
-| **Real Localhost UDP** | Tests OS socket I/O, process scheduling, and bulk file delivery | `sscp_udp` + `run.py` (real-time clock) |
-| **Linux Network Namespaces** | Tests against the real Linux kernel network stack and qdisc netem impairments (loss, delay, rate limiting) | `setup_sscp_netns.sh` + `ip netns` |
+| **Deterministic Virtual Network** | Fast functional checks, recovery, pacing, and multi-environment sweeps without wall-clock wait | `sscp_virtual` + `vnet.c` + `sweep.py` |
+| **Real Localhost UDP** | OS socket I/O, real-time scheduling, and bulk file integrity | `sscp_udp` + `run.py` |
+| **Linux Network Namespaces** | Real kernel stack under `netem` rate/delay/loss impairments | `setup_sscp_netns.sh` + `ip netns` |
+| **Real-WAN Trace Replay** | Replay of 10 curated trans-Pacific WAN traces + policer / FCT / 16-flow stress | `test/wan_baseline/` (`wan_bench.c`) |
 
 ## Building and Running Tests
 
@@ -21,32 +22,38 @@ cmake -S test -B test/build -DCMAKE_BUILD_TYPE=Release
 cmake --build test/build -j
 ```
 
-### 2. Run Virtual Network Tests (CTest)
+### 2. Run CTest Suites
 
-Execute the 11 registered virtual tests:
+17 registered CTest cases cover `virtual` (10) and `real` localhost UDP (7) tests across `AIMD`, `PROB`, and `CUBIC` (handshake loss, lifecycle/close, OOO wrap, recovery, pacing, and integrity):
 
 ```sh
+# Fast deterministic virtual suite (10 cases)
 ctest --test-dir test/build -L virtual --output-on-failure
+
+# Full suite including real UDP transfers (17 cases)
+ctest --test-dir test/build --output-on-failure
 ```
 
-CTest suites cover:
-- Handshake ACK loss and recovery
-- Connection lifecycle and immediate closure
-- Out-of-order receive buffer sequence wrap
-- Pacing startup timing
-- High random loss recovery and FNV-1a checksum verification
-- Behavior of AIMD and PROB controllers under fixed feedback
-
-### 3. Run Real UDP Paired Transfers
-
-Use `test/run.py` to execute coordinated paired transfers and verify checksums:
+### 3. Run Real UDP Transfers & Multi-Scenario Sweeps
 
 ```sh
-# 8 MiB transfer
+# Paired 8 MiB localhost UDP transfer with checksum verification
 python3 test/run.py test/build/sscp_udp --bytes 8388608 --out test/results/udp-test
+
+# Virtual network scenario sweep (see test/virtual/network_sweep.json)
+python3 test/virtual/sweep.py test/build/sscp_virtual \
+  --config test/virtual/network_sweep.json --profile quick --cc both --out test/results/sweep
 ```
 
-### 4. Linux Netem Impairment Experiments
+### 4. Run Real-WAN Dataset Baseline
+
+```sh
+python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
+```
+
+> **Note:** The 10 trans-Pacific traces in [`test/wan_baseline/`](wan_baseline/README.md) were harvested for the cross-continental WAN branch (`feat/sscp-relay-wan-v2`). The baseline `prob` controller on `main` was not designed for trans-continental high-loss wireless links; its `main` results serve purely as a neutral CI reference baseline.
+
+### 5. Linux Netem Impairment Experiments
 
 Set up client (`sscp-c`), router (`sscp-r`), and server (`sscp-s`) network namespaces:
 
@@ -77,3 +84,12 @@ jPlot provides:
 - Seamless timeline zooming and panning
 - Visual separation of original sends and retransmissions
 - Real-time tracking of `cwnd` growth and SRTT evolution
+
+## Automated CI/CD Pipelines (GitHub Actions)
+
+Two workflows run automatically on pushes and pull requests to `main` (and support manual `workflow_dispatch`):
+
+| Workflow | Trigger / Scope | What It Verifies & Publishes |
+|---|---|---|
+| **SSCP transfer curves and network sweep** ([`.github/workflows/virtual-network.yml`](../.github/workflows/virtual-network.yml)) | `push` / `PR` (`main`), manual profile & CC selection | 1. Full CTest suite + **AddressSanitizer** virtual leak/memory checks.<br>2. **1 GiB** virtual & real Linux UDP transfers (`AIMD` & `CUBIC`).<br>3. 8-shard parallel `sweep.py` network matrix with automatic regression diff against the previous `main` baseline, published to Job Summary & downloadable artifacts. |
+| **Real-WAN Dataset Baseline** ([`.github/workflows/wan-baseline.yml`](../.github/workflows/wan-baseline.yml)) | `push` / `PR` (`main`), manual CC / `span_ms` / `strict_gate` | Runs the 15-case real trans-Pacific WAN + zero-buffer policer + mixed FCT + 16-flow convergence suite (`prob`, `cubic`, `aimd`) in `< 1 min`, diffs against `test/wan_baseline/baseline.json`, and publishes the Markdown scorecard & CSV/JSON artifacts. |

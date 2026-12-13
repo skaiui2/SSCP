@@ -38,6 +38,10 @@ if(SSCP_TEST_TRANSFER)
     add_test(NAME handshake_ack_loss_${drops} COMMAND test_handshake ${drops})
     set_tests_properties(handshake_ack_loss_${drops} PROPERTIES LABELS virtual TIMEOUT 30)
   endforeach()
+  foreach(case_arg rescue 0rtt)
+    add_test(NAME handshake_${case_arg} COMMAND test_handshake ${case_arg})
+    set_tests_properties(handshake_${case_arg} PROPERTIES LABELS virtual TIMEOUT 30)
+  endforeach()
     add_test(NAME udp_transfer COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/run.py $<TARGET_FILE:sscp_udp>
       --no-plot --bytes 8388625 --out ${CMAKE_CURRENT_BINARY_DIR}/results/udp)

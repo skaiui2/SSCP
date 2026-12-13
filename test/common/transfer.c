@@ -27,7 +27,7 @@ int transfer_init(struct transfer *t, struct sscp_transport_class *transport,
     if (!t->stream || sscp_set_cc(local_fd, cc)) return -1;
     if (sender) {
         t->started = 1;
-        if (sscp_connect(local_fd)) return -1;
+        if (sscp_connect(local_fd, 0, NULL, 0)) return -1;
     }
     printf("[%c][SSCP] waiting for ESTABLISHED; bytes=%" PRIu64 "\n", sender ? 'A' : 'B', bytes);
     return 0;

@@ -79,7 +79,7 @@ To reduce ACK volume without hurting loss recovery, `sscp_schedule_ack()` transm
 4. The stream is in fast recovery (`fr_active`);
 5. Pending unacknowledged in-order packets reach `SSCP_ACK_BATCH_MAX`.
 
-Otherwise, `t_ack` is armed with `clamp(srtt >> 2, 1 ms, SSCP_ACK_DELAY_MS)` (falling back to `SSCP_ACK_DELAY_MS` when `srtt == 0`).
+Otherwise, `t_ack` is armed with `clamp(srtt >> 2, 1 ms, SSCP_ACK_DELAY_MS)` (falling back to `SSCP_ACK_DELAY_MS` when `srtt == 0`). When transmitting a delayed ACK, the receiver deducts its local hold time from the echoed `time_val` so delayed ACKs never inflate sender RTT or `rtt_base`.
 
 ---
 
@@ -124,6 +124,6 @@ SSCP sends discrete packets enqueued in `sscp_send()` without ever re-segmenting
 
 | Controller | Best Suited For | Key Behavior |
 |---|---|---|
-| `SSCP_CC_PROB` (default) | Public WAN / intercontinental links with mixed loss & queueing | Maps `srtt - rtt_base` and `p_ema` into a continuous congestion probability `q`; probability-weighted exponential slow start, continuous adaptation during recovery, configurable via `sscp_prob_configure(ss, rtt_span_ms, loss_q16)`. |
+| `SSCP_CC_PROB` (default) | General WAN links with mixed queueing & mild loss (trans-continental high-loss wireless optimizations live on `feat/sscp-relay-wan-v2`) | Maps `srtt - rtt_base` and `p_ema` into a continuous congestion probability `q`; probability-weighted exponential slow start, configurable via `sscp_prob_configure(ss, rtt_span_ms, loss_q16)`. |
 | `SSCP_CC_AIMD` | Conservative baseline / Reno-style fairness | Classic additive increase, multiplicative decrease. |
-| `SSCP_CC_CUBIC` | High-BDP / high-bandwidth links | RFC 9438 cubic growth with HyStart delay-based slow-start exit. |
+| `SSCP_CC_CUBIC` | High-BDP / high-bandwidth links | RFC 9438 cubic growth with jitter-tolerant HyStart delay-based slow-start exit. |
