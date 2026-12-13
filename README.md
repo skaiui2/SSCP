@@ -26,7 +26,7 @@ SSCP is strictly decoupled from underlying packet transports and has been battle
 - Out-of-order buffering and retransmission
 - Receiver-advertised flow-control window
 - Smoothed RTT, RTT variance, and dynamic RTO estimation
-- Full CONNECT and FIN connection lifecycle
+- Full CONNECT and FIN connection lifecycle with bidirectional initial RTT, optional 0-RTT cookie fast handshake, and shared retransmission timer
 - Pluggable congestion control: `SSCP-PROB`, `CUBIC` (RFC 9438 + HyStart), and `AIMD` baseline
 - Sender-side pacing based on `cwnd / RTT`
 - Intrusive red-black trees for timers and out-of-order buffers
@@ -37,10 +37,11 @@ SSCP is strictly decoupled from underlying packet transports and has been battle
 ```mermaid
 stateDiagram-v2
     [*] --> CLOSED
-    CLOSED --> SYN_SENT: send CONNECT
+    CLOSED --> SYN_SENT: send CONNECT (1-RTT / 0-RTT cookie)
     CLOSED --> SYN_RECV: receive CONNECT / send CONNECT_ACK
+    CLOSED --> ESTABLISHED: receive valid-cookie CONNECT / send CONNECT_ACK
     SYN_SENT --> ESTABLISHED: receive CONNECT_ACK / send ACK
-    SYN_RECV --> ESTABLISHED: receive ACK
+    SYN_RECV --> ESTABLISHED: receive ACK or DATA
     ESTABLISHED --> ESTABLISHED: DATA / ACK / SACK
     ESTABLISHED --> FIN_WAIT: active close / send FIN+ACK
     ESTABLISHED --> LAST_ACK: receive FIN+ACK / send ACK+FIN
@@ -69,7 +70,7 @@ cmake --build test/build -j
 ### 2. Run Tests
 
 ```sh
-# Virtual network suite (11/11 tests)
+# Virtual network suite (12/12 tests)
 ctest --test-dir test/build -L virtual --output-on-failure
 
 # Paired localhost UDP transfer

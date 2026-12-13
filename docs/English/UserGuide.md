@@ -16,7 +16,7 @@ extern uint32_t sscp_now_time(void);
 
 Physical timeout constants scale with the clock:
 - Default initial RTO is 500 ms, dynamically clamped within `[200 ms, 2000 ms]` once RTT samples arrive (all tunable in `sscp.h`).
-- Before an SRTT sample exists, pacing falls back to a 1 ms interval.
+- Initial RTT is measured during the handshake (both endpoints on 1-RTT; client side on 0-RTT). Before an SRTT sample exists, pacing falls back to a 1 ms interval.
 
 ## Pacing Policy
 
@@ -55,12 +55,20 @@ int sscp_prob_configure(struct sscp_stream *ss, uint32_t rtt_span_ms, uint32_t l
 ```
 Selects `SSCP_CC_PROB` (default), `SSCP_CC_AIMD`, or `SSCP_CC_CUBIC` while the stream is in `SSCP_CLOSED`.
 
-### 4. Connection Establishment
+### 4. Connection Establishment (1-RTT & 0-RTT Cookie Fast Handshake)
 
 ```c
-int sscp_connect(int fd);
+int sscp_connect(int fd, uint32_t cookie, const void *data, size_t len);
+int sscp_set_peer(int fd, uint32_t peer);
+uint32_t sscp_get_cookie(int fd);
 ```
-Initiates the 3-way handshake with the remote endpoint.
+
+- **Standard 1-RTT handshake**: Pass `cookie = 0` (optional initial `data`/`len` is queued and sent as soon as the stream reaches `ESTABLISHED`). Both sides measure initial RTT and synchronize the advertised window `snd_wnd` during the handshake.
+- **0-RTT cookie fast handshake**:
+  1. On the server side, call `sscp_set_peer(fd, peer_id)` (e.g., a hash of the client endpoint) before feeding packets into `sscp_input`.
+  2. After an initial 1-RTT handshake, the client caches the server-issued 32-bit cookie via `sscp_get_cookie(fd)`.
+  3. On subsequent connections, pass `cookie` together with early `data`/`len` to `sscp_connect` (up to `MSS - 4` bytes are piggybacked inside `CONNECT`; any remainder is sent once `ESTABLISHED`). If cookie validation fails, the server transparently falls back to a standard 1-RTT handshake and issues a fresh cookie.
+  - **Security boundary**: The cookie is a lightweight path token, not cryptographic authentication or replay protection. Public-network deployments should rely on an outer encryption/authentication layer.
 
 ### 5. Input Packet Processing
 

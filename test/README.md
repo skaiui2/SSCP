@@ -24,13 +24,13 @@ cmake --build test/build -j
 
 ### 2. Run CTest Suites
 
-17 registered CTest cases cover `virtual` (10) and `real` localhost UDP (7) tests across `AIMD`, `PROB`, and `CUBIC` (handshake loss, lifecycle/close, OOO wrap, recovery, pacing, and integrity):
+19 registered CTest cases cover `virtual` (12) and `real` localhost UDP (7) tests across `AIMD`, `PROB`, and `CUBIC` (handshake loss/rescue, 0-RTT cookie fast handshake, lifecycle/close, OOO wrap, recovery, pacing, and integrity):
 
 ```sh
-# Fast deterministic virtual suite (10 cases)
+# Fast deterministic virtual suite (12 cases)
 ctest --test-dir test/build -L virtual --output-on-failure
 
-# Full suite including real UDP transfers (17 cases)
+# Full suite including real UDP transfers (19 cases)
 ctest --test-dir test/build --output-on-failure
 ```
 

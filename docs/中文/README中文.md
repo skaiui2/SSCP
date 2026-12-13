@@ -26,7 +26,7 @@ SSCP 与底层链路严格解耦，已经在资源受限嵌入式设备、跨洋
 - 乱序缓冲重组与超时重传
 - 接收窗口流量控制
 - 平滑 RTT、RTT 方差统计与动态 RTO 估算
-- 完整的 CONNECT 三次握手与 FIN 连接生命周期管理
+- 完整的 CONNECT 三次握手与 FIN 连接生命周期管理，支持双向初始 RTT 测量、可选 0-RTT Cookie 快速建连与统一重传定时器
 - 可插拔拥塞控制机制：`SSCP-PROB`、`CUBIC`（RFC 9438 + HyStart）与 `AIMD` 基准
 - 基于 `cwnd / RTT` 的发送端 Pacing 速率平滑
 - 基于侵入式红黑树的高效定时器与乱序队列管理
@@ -37,10 +37,11 @@ SSCP 与底层链路严格解耦，已经在资源受限嵌入式设备、跨洋
 ```mermaid
 stateDiagram-v2
     [*] --> CLOSED
-    CLOSED --> SYN_SENT: 发送 CONNECT
+    CLOSED --> SYN_SENT: 发送 CONNECT (1-RTT / 0-RTT cookie)
     CLOSED --> SYN_RECV: 收到 CONNECT / 发送 CONNECT_ACK
+    CLOSED --> ESTABLISHED: 收到有效 cookie 的 CONNECT / 发送 CONNECT_ACK
     SYN_SENT --> ESTABLISHED: 收到 CONNECT_ACK / 发送 ACK
-    SYN_RECV --> ESTABLISHED: 收到 ACK
+    SYN_RECV --> ESTABLISHED: 收到 ACK 或 DATA
     ESTABLISHED --> ESTABLISHED: DATA / ACK / SACK
     ESTABLISHED --> FIN_WAIT: 主动关闭 / 发送 FIN+ACK
     ESTABLISHED --> LAST_ACK: 收到 FIN+ACK / 发送 ACK+FIN
@@ -69,7 +70,7 @@ cmake --build test/build -j
 ### 2. 运行自动化测试
 
 ```sh
-# 虚拟网络完整测试套件 (11/11 项)
+# 虚拟网络完整测试套件 (12/12 项)
 ctest --test-dir test/build -L virtual --output-on-failure
 
 # 真实本地回环 UDP 传输

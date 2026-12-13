@@ -114,13 +114,21 @@ SSCP sends discrete packets enqueued in `sscp_send()` without ever re-segmenting
 3. **Window gating (`sscp_output`)**:
    - Flow control (`snd_wnd`) bounds total unacked flight `raw_flight = schedule_next->seq - snd_una`.
    - Congestion control (`cwnd`) bounds network pipe `pipe = raw_flight - sacked_bytes`.
-4. **RTT echo & strict-aliasing-safe checksum**:
+4. **RTT echo & portable checksum**:
    - Pure ACKs with `SSCP_FLAG_SACK` continue to echo DATA timestamps for RTT/RTO estimation.
-   - `sscp_checksum()` uses `memcpy`-based 16-bit accumulation so `-O3` strict aliasing cannot reorder packed header stores past checksum computation.
+   - Checksumming uses the portable, strict-aliasing-safe `in_checksum()` (`lib/include/in_cksum.h`) with byte-wise 16-bit accumulation, avoiding unaligned accesses and `-O3` packed-header reordering issues.
 
 ---
 
-## 5. Congestion Control Summary
+## 5. Handshake, 0-RTT Cookie & Shared Retransmission Timer
+
+- **Bidirectional initial RTT & window sync**: `CONNECT` and `CONNECT_ACK` carry timestamps and advertised `wnd`, allowing both endpoints in a 1-RTT handshake to initialize RTT and `snd_wnd` immediately before the first DATA ACK arrives.
+- **0-RTT cookie wire format**: `CONNECT` and `CONNECT_ACK` begin with a 4-byte big-endian cookie (in 0-RTT mode, `CONNECT` may append up to `MSS - 4` bytes of early data). A valid cookie transitions the server directly to `ESTABLISHED` and delivers the early payload; an invalid cookie transparently falls back to `SYN_RECV` (standard 1-RTT). If the final handshake ACK is lost, arriving `DATA` in `SYN_RECV` also completes establishment.
+- **Unified retransmission timer (`t_retrans`)**: Handshake (`SYN_SENT` / `SYN_RECV`), DATA (`ESTABLISHED`), and teardown (`FIN_WAIT` / `LAST_ACK`) share a single retransmission timer while keeping control retries separate from DATA loss recovery.
+
+---
+
+## 6. Congestion Control Summary
 
 | Controller | Best Suited For | Key Behavior |
 |---|---|---|
