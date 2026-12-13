@@ -683,30 +683,6 @@ static inline void sscp_update_rcv_wnd(struct sscp_stream *s)
         s->rcv_wnd = s->sb_hiwat - s->sb_cc;
 }
 
-static uint16_t sscp_checksum(const void *buf, size_t len)
-{
-    const uint8_t *p;
-    uint32_t sum;
-    uint16_t word;
-
-    p = (const uint8_t *)buf;
-    sum = 0;
-    while (len > 1) {
-        memcpy(&word, p, sizeof(word));
-        sum += word;
-        if (sum & 0x80000000U)
-            sum = (sum & 0xFFFFU) + (sum >> 16);
-        p += 2;
-        len -= 2;
-    }
-    if (len)
-        sum += (uint32_t)(*p);
-    while (sum >> 16)
-        sum = (sum >> 16) + (sum & 0xFFFFU);
-
-    return (uint16_t)(~sum);
-}
-
 /*
  * When no respond, we need to get information from remote.
  * So ping it, get wnd or other.
@@ -723,7 +699,7 @@ static void sscp_send_window_probe(struct sscp_stream *ss)
             .fd    = ss->dst_fd,
     };
 
-    hdr.cksum = sscp_checksum(&hdr, sizeof(hdr));
+    hdr.cksum = in_checksum(&hdr, sizeof(hdr));
     sscp_dump_hdr(ss, "WINDOWS_PING", &hdr);
     ss->st_class->send(ss->st_class->user, &hdr, sizeof(hdr));
 }
@@ -809,7 +785,7 @@ static void sscp_output_hs(struct sscp_stream *ss, uint16_t flags,
     if (len)
         memcpy((uint8_t *)(hdr + 1) + sizeof(cookie), data, len);
 
-    hdr->cksum = sscp_checksum(hdr, total);
+    hdr->cksum = in_checksum(hdr, total);
     sscp_debug_dump_tx("CTRL", hdr, total);
     sscp_dump_hdr(ss, "CTRL", hdr);
     ss->st_class->send(ss->st_class->user, hdr, total);
@@ -844,7 +820,7 @@ static void sscp_output_ctrl(struct sscp_stream *ss)
     } else if (ss->state == SSCP_SYN_RECV) {
         sscp_output_hs(ss, SSCP_FLAG_CONNECT_ACK, 0, NULL, 0);
     } else {
-        hdr.cksum = sscp_checksum(&hdr, sizeof(hdr));
+        hdr.cksum = in_checksum(&hdr, sizeof(hdr));
         sscp_debug_dump_tx("CTRL", &hdr, sizeof(hdr));
         sscp_dump_hdr(ss, "CTRL", &hdr);
         ss->st_class->send(ss->st_class->user, &hdr, sizeof(hdr));
@@ -1468,7 +1444,7 @@ static void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh)
     }
 
     total_len = sizeof(*sh) + ext_len;
-    sh->cksum = sscp_checksum(pkt, total_len);
+    sh->cksum = in_checksum(pkt, total_len);
 
     sscp_debug_dump_tx("ACK", pkt, total_len);
     sscp_dump_hdr(ss, "ACK", sh);
@@ -1494,7 +1470,7 @@ static void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
     hdr->time_val = htonl(sscp_now_time());
 
     hdr->cksum = 0;
-    hdr->cksum = sscp_checksum(sb->data, sb->len);
+    hdr->cksum = in_checksum(sb->data, sb->len);
 
     sscp_debug_dump_tx("DATA", sb->data, sb->len);
     sscp_dump_hdr(ss, "DATA", hdr);
@@ -2094,7 +2070,7 @@ int sscp_input(void *ctx, void *buf, size_t len)
     if (ntohs(sh->len) != len - sizeof(struct sscp_hdr))
         return SSCP_ERR_GENERIC;
 
-    uint16_t calc = sscp_checksum(buf, len);
+    uint16_t calc = in_checksum(buf, len);
     if (calc != 0) return -1;
 
     uint32_t ack = ntohl(sh->ack);
