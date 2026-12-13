@@ -77,7 +77,7 @@ static int nonblocking(socket_t s) {
 enum {
     MAX_FLOWS = 256,
     BLOCK = 16384,
-    BACKLOG = 4 * 1024 * 1024,
+    BACKLOG = 8 * 1024 * 1024,
     UDP_BUF_BYTES = 4 * 1024 * 1024,
     PSK_TAG_LEN = 4,
     GATED_ENTER_PPM = 5000,
@@ -122,6 +122,8 @@ struct flow {
     int queued, header_used, remaining, start, end;
     uint64_t from_tcp, to_tcp;
     uint32_t last_rtx_cnt;
+    uint64_t last_trace_from, last_trace_to;
+    uint32_t last_trace_sent, last_trace_rtx;
     /* Paper-aligned Gated SCP-PROB per-flow state. */
     void (*native_ack)(struct sscp_stream *, uint32_t);
     uint32_t block_tick, block_segments, block_gaps, recent_ppm, prev_ppm;
@@ -189,6 +191,16 @@ struct dup_slot {
 };
 static struct dup_slot dup_queue[DUP_QUEUE_CAP];
 static FILE *trace_file;
+static const char *trace_path_cfg;
+static uint64_t trace_max_bytes;
+static uint64_t trace_bytes_written;
+static uint32_t trace_interval_ms = 100U;
+static int trace_skip_idle;
+static const char TRACE_HEADER[] =
+    "tick_ms,event,flow_id,cc,srtt,rtt_base,rtt_sample,rto,cwnd,flight,ssthresh,"
+    "q_u16,cc_phase,prob_active,mode_switches,recent_ppm,live_ppm,"
+    "tcp_read,tcp_written,udp_tx_bytes,udp_rx_bytes,"
+    "span_ms,prob_pk,rtt_jitter,sacked,sent_cnt,rtx_cnt,timeouts\n";
 static FILE *diag_file;
 static const char *diag_path;
 static uint64_t diag_max_bytes = 2048ULL * 1024ULL;
@@ -299,7 +311,78 @@ static void stats(int periodic) {
     emit_json_line(buf);
 }
 
-static void trace_row(const char *event, const struct flow *f) {
+/* Decimate trace log by 2x along tick_ms boundaries (preserving all concurrent flows per kept tick). */
+static void trace_compact(void) {
+    if (!trace_file || !trace_path_cfg) return;
+    fclose(trace_file);
+    trace_file = NULL;
+
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", trace_path_cfg);
+    uint64_t kept_bytes = 0ULL;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        FILE *in = fopen(trace_path_cfg, "rb");
+        FILE *out = in ? fopen(tmp, "wb") : NULL;
+        if (!in || !out) {
+            if (in) fclose(in);
+            if (out) fclose(out);
+            break;
+        }
+        char buf[512];
+        int first_line = 1;
+        int has_tick = 0;
+        uint32_t prev_tick = 0U;
+        uint64_t tick_idx = 0ULL;
+        uint64_t row_idx = 0ULL;
+        kept_bytes = 0ULL;
+        while (fgets(buf, sizeof(buf), in)) {
+            size_t n = strlen(buf);
+            if (first_line) {
+                fwrite(buf, 1, n, out);
+                kept_bytes += n;
+                first_line = 0;
+                continue;
+            }
+            int keep;
+            if (pass == 0) {
+                char *comma = strchr(buf, ',');
+                int is_sample = (comma && !strncmp(comma + 1, "sample,", 7));
+                if (!is_sample) {
+                    keep = 1;
+                } else {
+                    uint32_t tick = (uint32_t)strtoul(buf, NULL, 10);
+                    if (!has_tick || tick != prev_tick) {
+                        if (has_tick) ++tick_idx;
+                        prev_tick = tick;
+                        has_tick = 1;
+                    }
+                    keep = ((tick_idx & 1ULL) == 0ULL);
+                }
+            } else {
+                keep = ((row_idx & 1ULL) == 0ULL);
+            }
+            ++row_idx;
+            if (keep) {
+                fwrite(buf, 1, n, out);
+                kept_bytes += n;
+            }
+        }
+        fclose(in);
+        fclose(out);
+        if (pass == 0 && kept_bytes >= (trace_max_bytes * 3ULL) / 4ULL) {
+            continue; /* degenerate single-tick case: fall back to alternating rows */
+        }
+        remove(trace_path_cfg);
+        rename(tmp, trace_path_cfg);
+        break;
+    }
+
+    trace_file = fopen(trace_path_cfg, "ab");
+    trace_bytes_written = kept_bytes;
+}
+
+static void trace_row(const char *event, struct flow *f) {
     if (!trace_file || !f) return;
     const struct sscp_stream *s =
         hashmap_get(&sscp_stream_map, (void *)(uintptr_t)f->id);
@@ -312,14 +395,45 @@ static void trace_row(const char *event, const struct flow *f) {
     uint32_t ssthresh = s ? s->ssthresh : 0;
     unsigned cong_q = s ? (unsigned)s->cong_q : 0U;
     unsigned cc_phase = s ? (unsigned)s->cc_phase : 0U;
-    fprintf(trace_file,
-            "%u,%s,%d,%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,%u,%.2f,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+    double span_ms = s ? (double)s->prob_span_ms : 0.0;
+    double prob_pk = s ? (double)s->prob_last_pk : 0.0;
+    uint32_t rtt_jitter = s ? s->rtt_jitter : 0;
+    uint32_t sacked = s ? s->sacked_bytes : 0;
+    uint32_t sent_cnt = s ? s->packet_count : 0;
+    uint32_t rtx_cnt = s ? s->rtx_cnt : f->last_rtx_cnt;
+    unsigned timeouts = s ? (unsigned)s->timeout_count : 0U;
+    if (trace_skip_idle && !strcmp(event, "sample") &&
+        flight == 0U &&
+        f->from_tcp == f->last_trace_from &&
+        f->to_tcp == f->last_trace_to &&
+        sent_cnt == f->last_trace_sent &&
+        rtx_cnt == f->last_trace_rtx) {
+        return;
+    }
+    f->last_trace_from = f->from_tcp;
+    f->last_trace_to = f->to_tcp;
+    f->last_trace_sent = sent_cnt;
+    f->last_trace_rtx = rtx_cnt;
+
+    char line[512];
+    int n = snprintf(line, sizeof(line),
+            "%u,%s,%d,%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,%u,%.2f,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+            ",%.2f,%.4f,%u,%u,%u,%u,%u\n",
             sscp_now_time(), event, f->id, relay_cc_names[cc_mode],
             srtt, rtt_base, rtt_sample, rto, cwnd, flight, ssthresh,
             cong_q, cc_phase,
             cc_mode == RELAY_CC_PROB ? 1 : f->prob_active,
             f->mode_switches, f->recent_ppm, f->live_ppm,
-            f->from_tcp, f->to_tcp, tx_bytes, rx_bytes);
+            f->from_tcp, f->to_tcp, tx_bytes, rx_bytes,
+            span_ms, prob_pk, rtt_jitter, sacked, sent_cnt, rtx_cnt, timeouts);
+    if (n <= 0) return;
+    size_t len = (size_t)n >= sizeof(line) ? (sizeof(line) - 1U) : (size_t)n;
+    if (trace_max_bytes > 0ULL && trace_bytes_written + len > trace_max_bytes && trace_path_cfg) {
+        trace_compact();
+        if (!trace_file) return;
+    }
+    fwrite(line, 1, len, trace_file);
+    trace_bytes_written += len;
 }
 
 static void derive_psk_tag(const char *key, unsigned char tag[PSK_TAG_LEN]) {
@@ -1540,7 +1654,7 @@ static int run(void) {
                 }
             }
         }
-        if (trace_file && now - last_trace >= 100) {
+        if (trace_file && now - last_trace >= trace_interval_ms) {
             for (int i = 0; i < MAX_FLOWS; ++i) {
                 struct flow *f = &flows[i];
                 if (f->id && f->stream && f->stream->state == SSCP_ESTABLISHED)
@@ -1563,7 +1677,8 @@ static void usage(void) {
             "[--pad 0..64] [--dup 1..3] [--dup-step 1..500] "
             "[--port-lottery 0..32] [--lottery-probes 5..50] [--lottery-backoff SEC] [--watchdog 0..600] [--bind-ip IP] "
             "[--stats-interval SEC] [--stats-skip-idle] [--diag-log FILE] [--diag-max-kb N] "
-            "[--prob-span MS] [--prob-loss Q16] [--trace FILE]\n");
+            "[--prob-span MS] [--prob-loss Q16] "
+            "[--trace FILE] [--trace-interval MS] [--trace-max-kb N] [--trace-skip-idle]\n");
 }
 int main(int argc, char **argv) {
     struct sockaddr_in local = {0};
@@ -1668,6 +1783,20 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--trace")) {
             if (i + 1 >= argc || !argv[i + 1][0]) { usage(); return 2; }
             trace_path = argv[++i];
+        } else if (!strcmp(argv[i], "--trace-interval")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v < 50 || v > 60000) { usage(); return 2; }
+            trace_interval_ms = (uint32_t)v;
+        } else if (!strcmp(argv[i], "--trace-max-kb")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!*argv[i] || *end || v < 16 || v > 1048576) { usage(); return 2; }
+            trace_max_bytes = (uint64_t)v * 1024ULL;
+        } else if (!strcmp(argv[i], "--trace-skip-idle")) {
+            trace_skip_idle = 1;
         } else if (!cc_seen && argv[i][0] != '-') {
             if (!strcmp(argv[i], "aimd")) cc_mode = RELAY_CC_AIMD;
             else if (!strcmp(argv[i], "prob")) cc_mode = RELAY_CC_PROB;
@@ -1702,14 +1831,15 @@ int main(int argc, char **argv) {
         }
     }
     if (trace_path) {
-        trace_file = fopen(trace_path, "w");
+        trace_path_cfg = trace_path;
+        trace_file = fopen(trace_path, "wb");
         if (!trace_file) {
             fprintf(stderr, "cannot open trace file: %s\n", trace_path);
             return 1;
         }
-        fputs("tick_ms,event,flow_id,cc,srtt,rtt_base,rtt_sample,rto,cwnd,flight,ssthresh,"
-              "q_u16,cc_phase,prob_active,mode_switches,recent_ppm,live_ppm,"
-              "tcp_read,tcp_written,udp_tx_bytes,udp_rx_bytes\n", trace_file);
+        size_t hlen = sizeof(TRACE_HEADER) - 1U;
+        fwrite(TRACE_HEADER, 1, hlen, trace_file);
+        trace_bytes_written = hlen;
         fflush(trace_file);
     }
 #ifdef _WIN32

@@ -15,7 +15,7 @@ endif()
 add_executable(sscp-relay relay.c "${root}/test/common/real_clock.c")
 target_compile_definitions(sscp-relay PRIVATE
   MTU=1280
-  CWND_WIN_MAX=2097152
+  CWND_WIN_MAX=8388608
   RETRANS_GAP_MAX=24
   SSCP_ACK_BATCH_MAX=4U
   SSCP_ACK_DELAY_MS=8U

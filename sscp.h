@@ -296,6 +296,7 @@ struct sscp_stream {
     int32_t prob_gamma_q16;
     int32_t prob_beta_q16;
     float   prob_span_ms;
+    float   prob_last_pk;
     uint32_t prob_adapt_next_ts;
     uint32_t prob_a_n;
     double  prob_a_mf;

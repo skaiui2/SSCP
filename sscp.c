@@ -2549,6 +2549,7 @@ int sscp_prob_configure(struct sscp_stream *ss,
     ss->prob_beta_q16 = (int32_t)beta_q16;
     ss->prob_gamma_q16 = (int32_t)gamma_q16;
     ss->prob_span_ms = (float)rtt_span_ms;
+    ss->prob_last_pk = 0.0f;
     ss->prob_adapt_next_ts = 0;
     ss->prob_a_n = 0;
     ss->prob_a_mf = ss->prob_a_mr = ss->prob_a_m2f = ss->prob_a_m2r = 0.0;
@@ -2617,6 +2618,7 @@ static void sscp_prob_adapt_sample(struct sscp_stream *ss, uint32_t tx_inflight)
                 if (p_k > 1.0)
                     p_k = 1.0;
             }
+            ss->prob_last_pk = (float)p_k;
 
             excess = (ss->prob_a_mr > ss->prob_a_mr0) ? (ss->prob_a_mr - ss->prob_a_mr0) : 0.0;
             s_star = SSCP_PROB_ALPHA0 * ss->prob_a_mr0 + 0.8 * (1.0 - p_k) * excess;
