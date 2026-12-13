@@ -799,17 +799,6 @@ static void sscp_output_ctrl(struct sscp_stream *ss)
     }
 }
 
-static int sscp_ctrl_ack(struct sscp_stream *ss, uint32_t ack)
-{
-    if (!SEQ_EQ(ack, ss->snd_nxt))
-        return 0;
-
-    sscp_timer_delete(&ss->t_retrans);
-    ss->retry = 0;
-    ss->snd_una = ack;
-    return 1;
-}
-
 static void sscp_send_fin(struct sscp_stream *ss)
 {
     ss->state = ss->close_pending;
@@ -1809,7 +1798,9 @@ static void sscp_syn_process(struct sscp_stream *ss, struct sscp_buf *sb, uint32
         goto free;
 
     sscp_hs_rtt_sample(ss);
-    sscp_ctrl_ack(ss, ack);
+    sscp_timer_delete(&ss->t_retrans);
+    ss->retry = 0;
+    ss->snd_una = ack;
     ss->snd_wnd = ntohl(sh->wnd);
     ss->state = SSCP_ESTABLISHED;
     sscp_timer_create(&ss->t_persist, sscp_timer_persist_cb, ss, PERSIST_INTERVAL);
@@ -1851,8 +1842,11 @@ static void sscp_est_process(struct sscp_stream *ss,
     }
 
     if (ss->state == SSCP_FIN_WAIT || ss->state == SSCP_LAST_ACK) {
-        if ((sh->flags & SSCP_FLAG_ACK) && ss->t_retrans.active)
-            sscp_ctrl_ack(ss, ack);
+        if ((sh->flags & SSCP_FLAG_ACK) && ss->t_retrans.active && SEQ_EQ(ack, ss->snd_nxt)) {
+            sscp_timer_delete(&ss->t_retrans);
+            ss->retry = 0;
+            ss->snd_una = ack;
+        }
     } else if (sh->flags & SSCP_FLAG_ACK) {
         /*
          * Only a pure ACK (with or without optional SACK) carries an echoed
