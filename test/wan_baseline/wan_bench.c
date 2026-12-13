@@ -237,7 +237,7 @@ static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, uint32_t spa
                 sscp_set_cc(sid_tx[i], cc);
                 sscp_set_cc(sid_rx[i], SSCP_CC_AIMD);
                 if (cc == SSCP_CC_PROB) sscp_prob_configure(st, span_ms, 0);
-                sscp_connect(sid_tx[i]);
+                sscp_connect(sid_tx[i], 0, NULL, 0);
                 started[i] = 1;
             }
         }
@@ -318,7 +318,7 @@ static int run_mixed(double dur_s, enum sscp_cc_id cc, uint32_t span_ms) {
         sscp_set_cc(100 + i * 2, cc);
         sscp_set_cc(101 + i * 2, SSCP_CC_AIMD);
         if (cc == SSCP_CC_PROB) sscp_prob_configure(st, span_ms, 0);
-        sscp_connect(100 + i * 2);
+        sscp_connect(100 + i * 2, 0, NULL, 0);
     }
 
     uint32_t s_start[50], s_sent[50], s_recv[50], s_done_ms[50];
@@ -356,7 +356,7 @@ static int run_mixed(double dur_s, enum sscp_cc_id cc, uint32_t span_ms) {
                 sscp_set_cc(sfd, cc);
                 sscp_set_cc(rfd, SSCP_CC_AIMD);
                 if (cc == SSCP_CC_PROB) sscp_prob_configure(st, span_ms, 0);
-                sscp_connect(sfd);
+                sscp_connect(sfd, 0, NULL, 0);
                 s_active[j] = 1;
             }
         }
