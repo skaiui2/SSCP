@@ -74,7 +74,6 @@ struct sscp_timer {
 #define MAX_IDLE_FAIL  3
 #define IDLE_TIMEOUT (100000U * (SSCP_TICK_SCALE))
 #define MSS (MTU - sizeof(struct sscp_hdr))
-#define P_WND  32
 #define SEND_MEM_MAX  (1 << 30)
 #define RECV_MEM_MAX  (1 << 30)
 
@@ -145,15 +144,29 @@ enum {
     SSCP_LAST_ACK,
 };
 
-enum sscp_cc_phase {
-    SSCP_CC_PHASE_INC = 0,
-    SSCP_CC_PHASE_DEC = 1
-};
-
 enum sscp_cc_id {
     SSCP_CC_PROB  = 0,
     SSCP_CC_AIMD  = 1,
     SSCP_CC_CUBIC = 2
+};
+
+struct sscp_stream;
+
+/*
+ * Congestion control callback table.
+ * Each stream keeps only one read-only ops pointer and its own cc_ctx,
+ * so the transport core stays free of algorithm-specific fields and branches.
+ */
+struct sscp_cc_ops {
+    size_t ctx_size;
+    void (*init)(struct sscp_stream *ss);
+    void (*on_ack)(struct sscp_stream *ss, uint32_t acked);
+    void (*on_rtt)(struct sscp_stream *ss);
+    void (*on_loss)(struct sscp_stream *ss);
+    void (*on_timeout)(struct sscp_stream *ss);
+    void (*on_tx_start)(struct sscp_stream *ss);
+    uint64_t (*pacing_work)(struct sscp_stream *ss, uint32_t frag_len);
+    uint32_t (*pacing_gain)(struct sscp_stream *ss, uint64_t raw_gain_q16);
 };
 
 struct sscp_stream {
@@ -223,49 +236,20 @@ struct sscp_stream {
     uint32_t peer;
 
     uint32_t cwnd;                      // congestion window
-    uint32_t cwnd_cnt;                  // CA byte-counting remainder (< cwnd)
     uint8_t dup_acks;                   // duplicate ACK counter
 
     uint8_t fr_active;
-    uint32_t sacked_bytes;
-
-    uint32_t sent_cnt;
-    uint32_t loss_cnt;
-    uint32_t rtx_cnt;                   // monotonic retransmitted segment counter
-    uint32_t p_ema;
-    uint32_t p;
-
-    int32_t  d;
-    int32_t  z;
-    uint16_t cong_q;
-    uint16_t cong_q_ema;
-
-    uint8_t cc_phase;
-    uint8_t cc_id;
-
-    uint32_t ssthresh;
     uint32_t recover_seq;
+    uint32_t sacked_bytes;
+    uint32_t rtx_cnt;                   // monotonic retransmitted segment counter
 
-    uint32_t cubic_epoch_start; // CA epoch start timestamp (0 = inactive)
-    uint32_t cubic_w_max;       // W_max before last loss reduction (bytes)
-    uint32_t cubic_origin;      // W_origin at epoch start (bytes)
-    uint32_t cubic_k;           // K in SSCP ticks
-    uint32_t cubic_tcp_cwnd;    // Reno-friendly W_est (bytes)
-    uint32_t cubic_ack_cnt;     // remainder for cubic_tcp_cwnd (< cwnd)
-
-    int32_t prob_gamma_q16;
-    int32_t prob_beta_q16;
+    uint8_t cc_id;
+    const struct sscp_cc_ops *cc_ops;
+    void *cc_ctx;
 
     uint64_t pacing_work_sum_q32; // sum of in-flight next-RTT pacing work, Q32.32
     uint32_t pacing_gain_q16; // fixed pacing gain for current RTT round, Q16
     uint32_t pacing_next_tick; // next timestamp to refresh pacing_gain_q16
-
-    void (*cc_init)(struct sscp_stream *ss);
-    void (*cc_on_ack)(struct sscp_stream *ss, uint32_t acked);
-    uint32_t (*cc_on_rtt)(struct sscp_stream *ss);
-    void (*cc_on_loss)(struct sscp_stream *ss);
-    void (*cc_on_timeout)(struct sscp_stream *ss);
-    uint64_t (*cc_pacing_work)(struct sscp_stream *ss, uint32_t frag_len);
 };
 
 /*

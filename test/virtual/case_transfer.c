@@ -29,11 +29,13 @@ static uint32_t srtt_max, highest_seq[2];
 static uint64_t wire_bytes[2];
 static int data_seen[2], sequence_ok = 1;
 static void (*timeout_handler[2])(struct sscp_stream *);
+static struct sscp_cc_ops wrap_ops[2];
 
 static void count_timeout(struct sscp_stream *ss)
 {
     ++timeouts[ss->src_fd - 1];
-    timeout_handler[ss->src_fd - 1](ss);
+    if (timeout_handler[ss->src_fd - 1])
+        timeout_handler[ss->src_fd - 1](ss);
 }
 
 static void observe(unsigned direction, int event, const void *buf, size_t len, uint32_t now)
@@ -132,10 +134,14 @@ int main(int argc, char **argv)
     if (cc == SSCP_CC_PROB &&
         (sscp_prob_configure(a.stream, 100, 8000) || sscp_prob_configure(b.stream, 100, 8000))) return 2;
     vnet_attach(&a, &b);
-    timeout_handler[0] = a.stream->cc_on_timeout;
-    timeout_handler[1] = b.stream->cc_on_timeout;
-    a.stream->cc_on_timeout = count_timeout;
-    b.stream->cc_on_timeout = count_timeout;
+    wrap_ops[0] = *a.stream->cc_ops;
+    wrap_ops[1] = *b.stream->cc_ops;
+    timeout_handler[0] = wrap_ops[0].on_timeout;
+    timeout_handler[1] = wrap_ops[1].on_timeout;
+    wrap_ops[0].on_timeout = count_timeout;
+    wrap_ops[1].on_timeout = count_timeout;
+    a.stream->cc_ops = &wrap_ops[0];
+    b.stream->cc_ops = &wrap_ops[1];
     a.send_backlog_bytes = backlog;
     printf("Generated transfer: %" PRIu64 " bytes, %s, %u Mbps/direction, %u ms one-way, %u ppm loss, seed %u\n",
         total, rate ? "serialized link" : "fixed delay without serialization", rate, delay, loss, seed);

@@ -30,6 +30,7 @@ extern uint32_t sscp_now_time(void);
 static int g_test_mode;
 static struct transfer g_a, g_b;
 static void (*g_orig_timeout[2])(struct sscp_stream *);
+static struct sscp_cc_ops g_wrap_ops[2];
 static uint64_t g_timeouts[2];
 static uint64_t g_retrans_packets;
 static uint32_t g_highest_seq[2];
@@ -219,10 +220,14 @@ static int run_burst_drop_test(void)
         return 0;
     vnet_attach(&g_a, &g_b);
 
-    g_orig_timeout[0] = g_a.stream->cc_on_timeout;
-    g_orig_timeout[1] = g_b.stream->cc_on_timeout;
-    g_a.stream->cc_on_timeout = count_timeout;
-    g_b.stream->cc_on_timeout = count_timeout;
+    g_wrap_ops[0] = *g_a.stream->cc_ops;
+    g_wrap_ops[1] = *g_b.stream->cc_ops;
+    g_orig_timeout[0] = g_wrap_ops[0].on_timeout;
+    g_orig_timeout[1] = g_wrap_ops[1].on_timeout;
+    g_wrap_ops[0].on_timeout = count_timeout;
+    g_wrap_ops[1].on_timeout = count_timeout;
+    g_a.stream->cc_ops = &g_wrap_ops[0];
+    g_b.stream->cc_ops = &g_wrap_ops[1];
 
     while (steps < (uint64_t)60000U * SSCP_TICK_SCALE) {
         ++steps;
@@ -266,10 +271,14 @@ static int run_dropped_rexmit_test(void)
         return 0;
     vnet_attach(&g_a, &g_b);
 
-    g_orig_timeout[0] = g_a.stream->cc_on_timeout;
-    g_orig_timeout[1] = g_b.stream->cc_on_timeout;
-    g_a.stream->cc_on_timeout = count_timeout;
-    g_b.stream->cc_on_timeout = count_timeout;
+    g_wrap_ops[0] = *g_a.stream->cc_ops;
+    g_wrap_ops[1] = *g_b.stream->cc_ops;
+    g_orig_timeout[0] = g_wrap_ops[0].on_timeout;
+    g_orig_timeout[1] = g_wrap_ops[1].on_timeout;
+    g_wrap_ops[0].on_timeout = count_timeout;
+    g_wrap_ops[1].on_timeout = count_timeout;
+    g_a.stream->cc_ops = &g_wrap_ops[0];
+    g_b.stream->cc_ops = &g_wrap_ops[1];
 
     while (steps < (uint64_t)60000U * SSCP_TICK_SCALE) {
         ++steps;
@@ -436,10 +445,14 @@ static int run_multi_hole_sack_test(void)
         return 0;
     vnet_attach(&g_a, &g_b);
 
-    g_orig_timeout[0] = g_a.stream->cc_on_timeout;
-    g_orig_timeout[1] = g_b.stream->cc_on_timeout;
-    g_a.stream->cc_on_timeout = count_timeout;
-    g_b.stream->cc_on_timeout = count_timeout;
+    g_wrap_ops[0] = *g_a.stream->cc_ops;
+    g_wrap_ops[1] = *g_b.stream->cc_ops;
+    g_orig_timeout[0] = g_wrap_ops[0].on_timeout;
+    g_orig_timeout[1] = g_wrap_ops[1].on_timeout;
+    g_wrap_ops[0].on_timeout = count_timeout;
+    g_wrap_ops[1].on_timeout = count_timeout;
+    g_a.stream->cc_ops = &g_wrap_ops[0];
+    g_b.stream->cc_ops = &g_wrap_ops[1];
 
     while (steps < (uint64_t)60000U * SSCP_TICK_SCALE) {
         struct sscp_stream *live_a;
