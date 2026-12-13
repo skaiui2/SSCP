@@ -1056,42 +1056,47 @@ static uint16_t sscp_sack_build(struct sscp_stream *ss, uint8_t *out)
     uint32_t base_id;
     uint32_t idx;
     uint32_t word;
-    uint16_t map_words;
+    uint16_t map_words = 0;
     uint16_t i;
+    uint8_t *p;
 
     if (ss->rcv_buf_q.rb_node == NULL)
         return 0;
 
     memset(map, 0, sizeof(map));
     base_id = ss->rcv_pkt_nxt;
-    map_words = 0;
 
     for (n = rb_first(&ss->rcv_buf_q); n != NULL; n = rb_next(n)) {
         b = container_of(n, struct sscp_buf, rb);
         if (SEQ_LT(b->pkt_id, base_id))
             continue;
+
         idx = b->pkt_id - base_id;
-        if (idx >= SSCP_SACK_MAX_WORDS * 32U)
+        if (idx >= SSCP_SACK_MAX_WORDS * BITMAP_WORD_BITS)
             break;
-        word = idx >> 5;
-        map[word] |= (1U << (idx & 31U));
-        if ((uint16_t)(word + 1U) > map_words)
-            map_words = (uint16_t)(word + 1U);
+
+        bitmap_set(map, idx);
+        if ((idx >> 5) + 1U > map_words)
+            map_words = (uint16_t)((idx >> 5) + 1U);
     }
 
     if (map_words == 0)
         return 0;
 
-    ext.base_id = htonl(base_id);
-    ext.map_words = htons(map_words);
+    ext = (struct sscp_sack_ext) {
+        .base_id = htonl(base_id),
+        .map_words = htons(map_words),
+    };
     memcpy(out, &ext, sizeof(ext));
-    for (i = 0; i < map_words; ++i) {
+
+    p = out + sizeof(ext);
+    for (i = 0; i < map_words; i++) {
         word = htonl(map[i]);
-        memcpy(out + sizeof(ext) + (size_t)i * sizeof(uint32_t),
-               &word, sizeof(word));
+        memcpy(p, &word, sizeof(word));
+        p += sizeof(word);
     }
 
-    return (uint16_t)(sizeof(ext) + (size_t)map_words * sizeof(uint32_t));
+    return (uint16_t)(sizeof(ext) + map_words * sizeof(uint32_t));
 }
 
 static int sscp_sack_decode(const struct sscp_buf *sb_ack,
@@ -1115,22 +1120,23 @@ static int sscp_sack_decode(const struct sscp_buf *sb_ack,
         return 0;
 
     ext_len = ntohs(sh->len);
-    if (ext_len < sizeof(ext) ||
-        sb_ack->len < sizeof(*sh) + (size_t)ext_len)
+    if (ext_len < sizeof(ext) || sb_ack->len < sizeof(*sh) + ext_len)
         return 0;
 
     p = sb_ack->data + sizeof(*sh);
     memcpy(&ext, p, sizeof(ext));
+
     words = ntohs(ext.map_words);
     if (words == 0 || words > SSCP_SACK_MAX_WORDS)
         return 0;
-    if (ext_len != sizeof(ext) + (size_t)words * sizeof(uint32_t))
+    if (ext_len != sizeof(ext) + words * sizeof(uint32_t))
         return 0;
 
     p += sizeof(ext);
-    for (i = 0; i < words; ++i) {
-        memcpy(&word, p + (size_t)i * sizeof(uint32_t), sizeof(word));
+    for (i = 0; i < words; i++) {
+        memcpy(&word, p, sizeof(word));
         map[i] = ntohl(word);
+        p += sizeof(word);
     }
 
     *base_id = ntohl(ext.base_id);
@@ -1138,70 +1144,54 @@ static int sscp_sack_decode(const struct sscp_buf *sb_ack,
     return 1;
 }
 
-static int sscp_sack_highest_id(uint32_t base_id,
-                                uint16_t map_words,
-                                const uint32_t *map,
-                                uint32_t max_id,
-                                uint32_t *out_highest)
+static int sscp_handle_sack(struct sscp_stream *ss,
+                            const struct sscp_buf *sb_ack)
 {
-    uint32_t w;
-    uint32_t word;
-    uint32_t id;
-    int bit;
-
-    for (w = map_words; w > 0; --w) {
-        word = map[w - 1U];
-        if (word == 0)
-            continue;
-        for (bit = 31; bit >= 0; --bit) {
-            if (!(word & (1U << (unsigned)bit)))
-                continue;
-            id = base_id + ((w - 1U) << 5) + (uint32_t)bit;
-            if (SEQ_LEQ(id, max_id)) {
-                *out_highest = id;
-                return 1;
-            }
-        }
-    }
-    return 0;
-}
-
-static int sscp_sack_bit(uint32_t base_id,
-                         uint16_t map_words,
-                         const uint32_t *map,
-                         uint32_t id)
-{
-    uint32_t idx;
-
-    if (SEQ_LT(id, base_id))
-        return 0;
-    idx = id - base_id;
-    if (idx >= (uint32_t)map_words * 32U)
-        return 0;
-    return (map[idx >> 5] & (1U << (idx & 31U))) != 0;
-}
-
-static int sscp_sack_mark_and_retransmit(struct sscp_stream *ss,
-                                         uint32_t base_id,
-                                         uint16_t map_words,
-                                         const uint32_t *map,
-                                         uint32_t highest_id)
-{
+    uint32_t map[SSCP_SACK_MAX_WORDS];
+    uint32_t base_id;
+    uint32_t map_bits;
+    uint32_t span;
+    uint32_t nbits;
+    uint32_t highest_id;
+    uint32_t payload_len;
+    uint16_t map_words;
     struct list_node *n;
     struct sscp_buf *sb;
-    uint32_t payload_len;
-    int sent_frags;
+    int last_bit;
+    int sent = 0;
 
-    sent_frags = 0;
+    if (list_empty(&ss->snd_q))
+        return 0;
+    if (!sscp_sack_decode(sb_ack, &base_id, &map_words, map))
+        return 0;
+    if (SEQ_LT(ss->snd_pkt_seq, base_id))
+        return 0;
+
+    map_bits = map_words * BITMAP_WORD_BITS;
+    span = ss->snd_pkt_seq - base_id;
+    nbits = map_bits;
+    if (span < map_bits)
+        nbits = span + 1U;
+
+    last_bit = bitmap_last_bit(map, nbits);
+    if (last_bit < 0)
+        return 0;
+
+    highest_id = base_id + (uint32_t)last_bit;
+    sb = container_of(ss->snd_q.next, struct sscp_buf, list);
+    if (SEQ_LT(highest_id, sb->pkt_id))
+        return 0;
+
+    sscp_enter_recovery(ss);
+
     for (n = ss->snd_q.next; n != &ss->snd_q; n = n->next) {
         sb = container_of(n, struct sscp_buf, list);
-        if (SEQ_GEQ(sb->seq, ss->snd_nxt))
-            break;
-        if (SEQ_GT(sb->pkt_id, highest_id))
+        if (SEQ_GEQ(sb->seq, ss->snd_nxt) || SEQ_GT(sb->pkt_id, highest_id))
             break;
 
         payload_len = (uint32_t)(sb->len - sizeof(struct sscp_hdr));
-        if (sscp_sack_bit(base_id, map_words, map, sb->pkt_id)) {
+        if (SEQ_GEQ(sb->pkt_id, base_id) &&
+            bitmap_test(map, map_bits, sb->pkt_id - base_id)) {
             if (!sb->sacked) {
                 sb->sacked = 1;
                 ss->sacked_bytes += payload_len;
@@ -1209,7 +1199,7 @@ static int sscp_sack_mark_and_retransmit(struct sscp_stream *ss,
             continue;
         }
 
-        if (sb->sacked || sb->retransmitted || sent_frags >= RETRANS_GAP_MAX)
+        if (sb->sacked || sb->retransmitted || sent >= RETRANS_GAP_MAX)
             continue;
         if (sb->pkt_id != base_id && SEQ_LT(highest_id, sb->pkt_id + 3U))
             continue;
@@ -1217,36 +1207,10 @@ static int sscp_sack_mark_and_retransmit(struct sscp_stream *ss,
         sb->retransmitted = 1;
         ss->rtx_cnt++;
         sscp_output_data(ss, sb);
-        sent_frags++;
+        sent++;
     }
 
-    return sent_frags;
-}
-
-static int sscp_handle_sack(struct sscp_stream *ss,
-                            const struct sscp_buf *sb_ack)
-{
-    uint32_t map[SSCP_SACK_MAX_WORDS];
-    uint32_t base_id;
-    uint32_t highest_id;
-    uint16_t map_words;
-    struct sscp_buf *head;
-
-    if (list_empty(&ss->snd_q))
-        return 0;
-    if (!sscp_sack_decode(sb_ack, &base_id, &map_words, map))
-        return 0;
-    if (!sscp_sack_highest_id(base_id, map_words, map,
-                              ss->snd_pkt_seq, &highest_id))
-        return 0;
-
-    head = container_of(ss->snd_q.next, struct sscp_buf, list);
-    if (SEQ_LT(highest_id, head->pkt_id))
-        return 0;
-
-    sscp_enter_recovery(ss);
-    return sscp_sack_mark_and_retransmit(ss, base_id, map_words,
-                                         map, highest_id);
+    return sent;
 }
 
 /* 

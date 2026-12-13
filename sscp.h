@@ -9,6 +9,7 @@
 #include "queue.h"
 #include "in_cksum.h"
 #include "rbtree.h"
+#include "bitmap.h"
 
 typedef void (*sscp_timer_cb_t)(void *arg);
 typedef void *sscp_timer_handle_t;
