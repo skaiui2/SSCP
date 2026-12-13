@@ -1856,6 +1856,7 @@ static void sscp_syn_sent_process(struct sscp_stream *ss, struct sscp_buf *sb, u
     ss->retry = 0;
     ss->irs = ntohl(sh->seq);
     ss->rcv_nxt = ss->irs;
+    ss->snd_wnd = ntohl(sh->wnd);
     ss->state = SSCP_ESTABLISHED;
     sscp_timer_create(&ss->t_persist, sscp_timer_persist_cb, ss, PERSIST_INTERVAL);
 
@@ -1903,6 +1904,7 @@ static void sscp_syn_process(struct sscp_stream *ss, struct sscp_buf *sb, uint32
 
     sscp_hs_rtt_sample(ss);
     sscp_ctrl_ack(ss, ack);
+    ss->snd_wnd = ntohl(sh->wnd);
     ss->state = SSCP_ESTABLISHED;
     sscp_timer_create(&ss->t_persist, sscp_timer_persist_cb, ss, PERSIST_INTERVAL);
 
@@ -2029,6 +2031,7 @@ static void sscp_accept_connect(struct sscp_stream *ss, struct sscp_buf *sb)
 
     ss->irs = ntohl(sh->seq);
     ss->rcv_nxt = ss->irs;
+    ss->snd_wnd = ntohl(sh->wnd);
     ss->cookie = sscp_cookie_gen(ss->peer);
     memcpy(&cookie, sb->data + sizeof(*sh), sizeof(cookie));
     early_len = sb->len - hs_len;
