@@ -37,6 +37,7 @@ struct sscp_timer {
 #define SSCP_DUMP_HDR  0
 
 #define RETRANS_COUNT_MAX 1000
+#define CTRL_RETRANS_COUNT_MAX 5
 #define SSCP_RTO_INIT (500U * (SSCP_TICK_SCALE))
 #define SSCP_RTO_MIN (200U * (SSCP_TICK_SCALE))
 #define SSCP_RTO_MAX (2000U * (SSCP_TICK_SCALE))
@@ -161,8 +162,6 @@ struct sscp_stream {
 
     struct sscp_timer t_retrans;         // retransmission timer
     struct sscp_timer t_persist;         // persist / keepalive timer
-    struct sscp_timer t_hs;              // handshake retry timer
-    struct sscp_timer t_fin;             // FIN retry timer
     struct sscp_timer t_pacing;          // pacing timer
     struct sscp_timer t_ack;             // delayed/batched ACK timer
     uint16_t ack_pending;
@@ -213,13 +212,11 @@ struct sscp_stream {
     uint32_t idle_failures;             // idle timeout counter
     uint32_t last_active;               // last activity timestamp
 
-    uint32_t timestamp;                 // local timestamp
     int state;                          // connection state
     uint32_t iss;                       // initial send seq
     uint32_t irs;                       // initial recv seq
     uint8_t retry;                      // handshake/FIN retry count
-    uint8_t close_pending;
-    uint8_t peer_fin;
+    uint8_t close_pending;              // FIN_WAIT or LAST_ACK after snd_q drains
 
     uint32_t cwnd;                      // congestion window
     uint32_t cwnd_cnt;                  // CA byte-counting remainder (< cwnd)

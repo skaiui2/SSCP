@@ -36,12 +36,13 @@ int main(int argc, char **argv)
         transfer_init(&a, &ta, 1, 2, 1, 1048576, SSCP_CC_AIMD)) return 1;
     vnet_attach(&a, &b);
     while (sscp_now_time() < 30000U * SSCP_TICK_SCALE) {
-        if (vnet_step() || transfer_step(&a) || transfer_step(&b)) break;
-        if (!established && !sscp_is_closed(a.fd) && !sscp_is_closed(b.fd) &&
-            a.stream->state == SSCP_ESTABLISHED && b.stream->state == SSCP_ESTABLISHED) {
-            if (a.stream->t_hs.active || b.stream->t_hs.active) break;
-            established = 1;
-        }
+        if (vnet_step()) break;
+        if (!a.established && !sscp_is_closed(a.fd) &&
+            a.stream->state == SSCP_ESTABLISHED && a.stream->t_retrans.active) break;
+        if (!b.established && !sscp_is_closed(b.fd) &&
+            b.stream->state == SSCP_ESTABLISHED && b.stream->t_retrans.active) break;
+        if (transfer_step(&a) || transfer_step(&b)) break;
+        established = a.established && b.established;
         if (a.done && b.done) { ok = established && dropped == requested; break; }
     }
     transfer_cleanup(&a);
