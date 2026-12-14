@@ -1903,73 +1903,99 @@ free:
     sscp_buf_free(ss, sb);
 }
 
+static int sscp_est_handle_hs(struct sscp_stream *ss, const struct sscp_hdr *sh)
+{
+    switch (sh->flags) {
+    case SSCP_FLAG_CONNECT:
+        if (SEQ_EQ(ntohl(sh->seq), ss->irs))
+            sscp_output_hs(ss, SSCP_FLAG_CONNECT_ACK, 0, NULL, 0);
+        return 1;
+
+    case SSCP_FLAG_CONNECT_ACK:
+        if (SEQ_EQ(ntohl(sh->seq), ss->irs))
+            sscp_output_ack(ss, NULL);
+        return 1;
+
+    default:
+        return 0;
+    }
+}
+
+/*
+ * Only a pure ACK (with or without optional SACK) carries an echoed
+ * DATA timestamp.
+ *
+ * FIN|ACK and other control packets do not carry an RTT echo.
+ * Reading their time_val would interpret an unrelated or
+ * uninitialized value as a send timestamp and could make the
+ * unsigned subtraction wrap to a value near UINT32_MAX.
+ */
+static void sscp_ack_rtt_sample(struct sscp_stream *ss, const struct sscp_hdr *sh)
+{
+    uint32_t time_val;
+    uint32_t now;
+    uint32_t sample;
+
+    if ((sh->flags & ~SSCP_FLAG_SACK) != SSCP_FLAG_ACK)
+        return;
+
+    time_val = ntohl(sh->time_val);
+    if (time_val == 0)
+        return;
+
+    now = sscp_now_time();
+    sample = 1U;
+    if (SEQ_GT(now, time_val))
+        sample = now - time_val;
+
+    ss->rtt_sample = sample;
+    sscp_update_rtt_base(ss);
+    sscp_update_rtt(ss);
+}
+
+static void sscp_est_handle_ack(struct sscp_stream *ss, struct sscp_buf *sb,
+                                uint32_t ack, uint32_t wnd)
+{
+    struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
+
+    if (ss->state == SSCP_FIN_WAIT || ss->state == SSCP_LAST_ACK) {
+        if (ss->t_retrans.active && SEQ_EQ(ack, ss->snd_nxt)) {
+            sscp_timer_delete(&ss->t_retrans);
+            ss->retry = 0;
+            ss->snd_una = ack;
+        }
+        return;
+    }
+
+    sscp_ack_rtt_sample(ss, sh);
+    sscp_process_ack(ss, sb, ack, wnd);
+}
+
 /* Process ACK/PING first to update send state immediately.
  * FIN consumes one sequence number and must be acknowledged reliably.
  * DATA is delivered or buffered according to rcv_nxt.
  * Any unhandled packet is freed after state‑specific processing.
  */
 static void sscp_est_process(struct sscp_stream *ss,
-                            struct sscp_buf *sb,
-                            uint32_t ack,
-                            uint32_t wnd)
+                             struct sscp_buf *sb,
+                             uint32_t ack,
+                             uint32_t wnd)
 {
     struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
-    if (sh->flags == SSCP_FLAG_CONNECT) {
-        if (SEQ_EQ(ntohl(sh->seq), ss->irs))
-            sscp_output_hs(ss, SSCP_FLAG_CONNECT_ACK, 0, NULL, 0);
+
+    if (sscp_est_handle_hs(ss, sh)) {
         sscp_buf_free(ss, sb);
         return;
     }
 
-    if (sh->flags == SSCP_FLAG_CONNECT_ACK) {
-        if (ntohl(sh->seq) == ss->irs)
-            sscp_output_ack(ss, NULL);
-
-        sscp_buf_free(ss, sb);
-        return;
-    }
-
-    if (ss->state == SSCP_FIN_WAIT || ss->state == SSCP_LAST_ACK) {
-        if ((sh->flags & SSCP_FLAG_ACK) && ss->t_retrans.active && SEQ_EQ(ack, ss->snd_nxt)) {
-            sscp_timer_delete(&ss->t_retrans);
-            ss->retry = 0;
-            ss->snd_una = ack;
-        }
-    } else if (sh->flags & SSCP_FLAG_ACK) {
-        /*
-         * Only a pure ACK (with or without optional SACK) carries an echoed
-         * DATA timestamp.
-         *
-         * FIN|ACK and other control packets do not carry an RTT echo.
-         * Reading their time_val would interpret an unrelated or
-         * uninitialized value as a send timestamp and could make the
-         * unsigned subtraction wrap to a value near UINT32_MAX.
-         */
-        if ((sh->flags & ~SSCP_FLAG_SACK) == SSCP_FLAG_ACK) {
-            uint32_t time_val = ntohl(sh->time_val);
-
-            if (time_val) {
-                uint32_t now = sscp_now_time();
-                uint32_t sample = SEQ_GT(now, time_val) ? (now - time_val) : 1U;
-
-                ss->rtt_sample = sample;
-                sscp_update_rtt_base(ss);
-                sscp_update_rtt(ss);
-            }
-        }
-
-        sscp_process_ack(ss, sb, ack, wnd);
-    }
-
+    if (sh->flags & SSCP_FLAG_ACK)
+        sscp_est_handle_ack(ss, sb, ack, wnd);
     if (sh->flags & SSCP_FLAG_DATA) {
         sscp_process_data(ss, sb);
         return;
     }
-
-    if (sh->flags & SSCP_FLAG_PING) {
+    if (sh->flags & SSCP_FLAG_PING)
         sscp_output_ack(ss, NULL);
-    }
-
     if (sh->flags & SSCP_FLAG_FIN)
         sscp_process_fin(ss, sh);
 
