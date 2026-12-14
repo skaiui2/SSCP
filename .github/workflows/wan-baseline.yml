@@ -10,10 +10,6 @@ on:
         description: Comma-separated CC modes to evaluate
         type: string
         default: prob,cubic,aimd
-      span_ms:
-        description: PROB span_ms parameter
-        type: string
-        default: '48'
       strict_gate:
         description: Fail job if primary CC regresses >15% vs baseline
         type: boolean
@@ -33,7 +29,6 @@ jobs:
       - name: Run 15-case Real-WAN dataset baseline suite
         env:
           CC_MODES: ${{ inputs.cc || 'prob,cubic,aimd' }}
-          SPAN_MS: ${{ inputs.span_ms || '48' }}
           STRICT_GATE: ${{ inputs.strict_gate || 'false' }}
         run: |
           EXTRA_ARGS=""
@@ -42,7 +37,6 @@ jobs:
           fi
           python3 test/wan_baseline/run_wan_baseline.py \
             --cc "$CC_MODES" \
-            --span-ms "$SPAN_MS" \
             --jobs 4 \
             --out build-wan-baseline \
             --baseline test/wan_baseline/baseline.json \

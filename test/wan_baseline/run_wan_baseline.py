@@ -90,18 +90,18 @@ def build_bench(out_dir: Path) -> Path:
     return exe
 
 
-def build_args(exe: Path, sc: dict, cc_mode: str, span_ms: int):
+def build_args(exe: Path, sc: dict, cc_mode: str):
     k = sc['kind']
     if k == 'single':
-        return [str(exe), 'single', str(TRACES / sc['trace']), str(sc['dur']), str(sc['cap']), cc_mode, str(span_ms)]
+        return [str(exe), 'single', str(TRACES / sc['trace']), str(sc['dur']), str(sc['cap']), cc_mode]
     if k == 'policer':
-        return [str(exe), 'policer', str(sc['nflows']), str(sc['dur']), str(sc['cap']), str(sc['rtt']), str(sc['burst']), cc_mode, str(span_ms)]
+        return [str(exe), 'policer', str(sc['nflows']), str(sc['dur']), str(sc['cap']), str(sc['rtt']), str(sc['burst']), cc_mode]
     if k == 'shallow':
-        return [str(exe), 'shallow', str(sc['nflows']), str(sc['dur']), str(sc['cap']), str(sc['rtt']), str(sc['maxq']), cc_mode, str(span_ms)]
+        return [str(exe), 'shallow', str(sc['nflows']), str(sc['dur']), str(sc['cap']), str(sc['rtt']), str(sc['maxq']), cc_mode]
     if k == 'mixed':
-        return [str(exe), 'mixed', str(TRACES / sc['trace']), str(sc['dur']), str(sc['cap']), cc_mode, str(span_ms)]
+        return [str(exe), 'mixed', str(TRACES / sc['trace']), str(sc['dur']), str(sc['cap']), cc_mode]
     if k == 'multiflow':
-        return [str(exe), 'multiflow', str(TRACES / sc['trace']), str(sc['nflows']), str(sc['dur']), str(sc['cap']), cc_mode, str(span_ms)]
+        return [str(exe), 'multiflow', str(TRACES / sc['trace']), str(sc['nflows']), str(sc['dur']), str(sc['cap']), cc_mode]
     raise ValueError(k)
 
 
@@ -131,13 +131,9 @@ def git_rev() -> str:
         return 'unknown'
 
 
-def render_markdown(results: dict, ccs: list, baseline: Optional[dict], base_label: str, span_ms: int, rev: str):
+def render_markdown(results: dict, ccs: list, baseline: Optional[dict], base_label: str, rev: str):
     lines = [
-        f'## Real-WAN Dataset Benchmark (`commit {rev}`, `prob span={span_ms}ms`)',
-        '',
-        '> **Note:** These trans-Pacific traces were collected for the cross-continental WAN branch (`feat/sscp-relay-wan-v2`). '
-        'The baseline `prob` algorithm on `main` was not designed for trans-continental high-loss wireless links; '
-        'its scores serve as a neutral reference baseline.',
+        f'## Real-WAN Dataset Benchmark (`commit {rev}`, tuning-free Form B `prob`)',
         '',
     ]
     if baseline:
@@ -190,7 +186,6 @@ def render_markdown(results: dict, ccs: list, baseline: Optional[dict], base_lab
 def main():
     ap = argparse.ArgumentParser(description='Run SSCP real-WAN dataset baseline suite')
     ap.add_argument('--cc', default='prob,cubic,aimd', help='Comma-separated CC modes (prob,cubic,aimd)')
-    ap.add_argument('--span-ms', type=int, default=48, help='PROB span_ms')
     ap.add_argument('--jobs', type=int, default=min(8, os.cpu_count() or 4), help='Parallel workers')
     ap.add_argument('--out', default=str(HERE / 'out'), help='Output directory')
     ap.add_argument('--baseline', default=str(HERE / 'baseline.json'), help='Baseline JSON path for diff')
@@ -207,7 +202,7 @@ def main():
     exe = build_bench(out_dir)
     print(f'[wan-baseline] Built {exe.name} in {time.time() - t0:.1f}s', flush=True)
 
-    tasks = [(sc, cc, build_args(exe, sc, cc, args.span_ms)) for sc in SCENARIOS for cc in ccs]
+    tasks = [(sc, cc, build_args(exe, sc, cc)) for sc in SCENARIOS for cc in ccs]
     t1 = time.time()
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
@@ -219,7 +214,6 @@ def main():
     rev = git_rev()
     payload = {
         'commit': rev,
-        'span_ms': args.span_ms,
         'ccs': ccs,
         'results': results,
     }
@@ -251,7 +245,7 @@ def main():
     if args.baseline and Path(args.baseline).exists() and not args.update_baseline:
         baseline = json.loads(Path(args.baseline).read_text(encoding='utf-8'))
 
-    md, regs = render_markdown(results, ccs, baseline, args.baseline_label, args.span_ms, rev)
+    md, regs = render_markdown(results, ccs, baseline, args.baseline_label, rev)
     (out_dir / 'report.md').write_text(md, encoding='utf-8')
     print('\n' + md)
 

@@ -5,11 +5,11 @@
  * branches across Linux (gcc/clang) and Windows (MinGW).
  *
  * Modes:
- *   single    <trace_csv> <dur_s> <cap_mbps> <cc:prob|cubic|aimd> <span_ms>
- *   policer   <nflows> <dur_s> <cap_mbps> <rtt_ms> <burst_kb> <cc> <span_ms>
- *   shallow   <nflows> <dur_s> <cap_mbps> <rtt_ms> <maxq_ms> <cc> <span_ms>
- *   mixed     <trace_csv> <dur_s> <cap_mbps> <cc> <span_ms>
- *   multiflow <trace_csv> <nflows> <dur_s> <cap_mbps> <cc> <span_ms>
+ *   single    <trace_csv> <dur_s> <cap_mbps> <cc:prob|cubic|aimd>
+ *   policer   <nflows> <dur_s> <cap_mbps> <rtt_ms> <burst_kb> <cc>
+ *   shallow   <nflows> <dur_s> <cap_mbps> <rtt_ms> <maxq_ms> <cc>
+ *   mixed     <trace_csv> <dur_s> <cap_mbps> <cc>
+ *   multiflow <trace_csv> <nflows> <dur_s> <cap_mbps> <cc>
  */
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -193,7 +193,7 @@ static void pump_wheel(uint32_t t) {
     sscp_timer_process();
 }
 
-static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, uint32_t span_ms, int staggered) {
+static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, int staggered) {
     if (nflows > 32) nflows = 32;
     sscp_init(128);
 
@@ -232,11 +232,10 @@ static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, uint32_t spa
         g_now_ms = t;
         for (int i = 0; i < nflows; ++i) {
             if (!started[i] && t >= starts[i]) {
-                struct sscp_stream *st = sscp_stream_alloc(&tr_tx[i], sid_tx[i], sid_rx[i]);
+                sscp_stream_alloc(&tr_tx[i], sid_tx[i], sid_rx[i]);
                 sscp_stream_alloc(&tr_rx[i], sid_rx[i], sid_tx[i]);
                 sscp_set_cc(sid_tx[i], cc);
                 sscp_set_cc(sid_rx[i], SSCP_CC_AIMD);
-                if (cc == SSCP_CC_PROB) sscp_prob_configure(st, span_ms, 0);
                 sscp_connect(sid_tx[i], 0, NULL, 0);
                 started[i] = 1;
             }
@@ -295,7 +294,7 @@ static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, uint32_t spa
     return 0;
 }
 
-static int run_mixed(double dur_s, enum sscp_cc_id cc, uint32_t span_ms) {
+static int run_mixed(double dur_s, enum sscp_cc_id cc) {
     const int NL = 8, NS = 50;
     const uint32_t SHORT_BYTES = 256U * 1024U;
     sscp_init(160);
@@ -313,11 +312,10 @@ static int run_mixed(double dur_s, enum sscp_cc_id cc, uint32_t span_ms) {
         memset(&tr_lrx[i], 0, sizeof(tr_lrx[i]));
         tr_ltx[i].send = link_send; tr_ltx[i].user = &ep_ltx[i];
         tr_lrx[i].send = link_send; tr_lrx[i].user = &ep_lrx[i];
-        struct sscp_stream *st = sscp_stream_alloc(&tr_ltx[i], 100 + i * 2, 101 + i * 2);
+        sscp_stream_alloc(&tr_ltx[i], 100 + i * 2, 101 + i * 2);
         sscp_stream_alloc(&tr_lrx[i], 101 + i * 2, 100 + i * 2);
         sscp_set_cc(100 + i * 2, cc);
         sscp_set_cc(101 + i * 2, SSCP_CC_AIMD);
-        if (cc == SSCP_CC_PROB) sscp_prob_configure(st, span_ms, 0);
         sscp_connect(100 + i * 2, 0, NULL, 0);
     }
 
@@ -351,11 +349,10 @@ static int run_mixed(double dur_s, enum sscp_cc_id cc, uint32_t span_ms) {
         for (int j = 0; j < NS; ++j) {
             if (!s_active[j] && !s_done[j] && t >= s_start[j]) {
                 int sfd = 300 + j * 2, rfd = 301 + j * 2;
-                struct sscp_stream *st = sscp_stream_alloc(&tr_stx[j], sfd, rfd);
+                sscp_stream_alloc(&tr_stx[j], sfd, rfd);
                 sscp_stream_alloc(&tr_srx[j], rfd, sfd);
                 sscp_set_cc(sfd, cc);
                 sscp_set_cc(rfd, SSCP_CC_AIMD);
-                if (cc == SSCP_CC_PROB) sscp_prob_configure(st, span_ms, 0);
                 sscp_connect(sfd, 0, NULL, 0);
                 s_active[j] = 1;
             }
@@ -449,40 +446,40 @@ int main(int argc, char **argv) {
     pool_reset();
 
     int rc = 0;
-    if (strcmp(argv[1], "single") == 0 && argc >= 7) {
+    if (strcmp(argv[1], "single") == 0 && argc >= 6) {
         g_link_mode = 0;
         g_base_rtt_ms = 180.0;
         g_max_q_ms = 250.0;
         if (load_trace(argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
         g_cap_mbps = atof(argv[4]);
-        rc = run_nflows(1, atof(argv[3]), parse_cc(argv[5]), (uint32_t)atoi(argv[6]), 0);
-    } else if (strcmp(argv[1], "policer") == 0 && argc >= 9) {
+        rc = run_nflows(1, atof(argv[3]), parse_cc(argv[5]), 0);
+    } else if (strcmp(argv[1], "policer") == 0 && argc >= 8) {
         g_link_mode = 1;
         g_cap_mbps = atof(argv[4]);
         g_base_rtt_ms = atof(argv[5]);
         g_tb_burst = atof(argv[6]) * 1024.0;
         g_tb_tokens = g_tb_burst;
-        rc = run_nflows(atoi(argv[2]), atof(argv[3]), parse_cc(argv[7]), (uint32_t)atoi(argv[8]), 0);
-    } else if (strcmp(argv[1], "shallow") == 0 && argc >= 9) {
+        rc = run_nflows(atoi(argv[2]), atof(argv[3]), parse_cc(argv[7]), 0);
+    } else if (strcmp(argv[1], "shallow") == 0 && argc >= 8) {
         g_link_mode = 2;
         g_cap_mbps = atof(argv[4]);
         g_base_rtt_ms = atof(argv[5]);
         g_max_q_ms = atof(argv[6]);
-        rc = run_nflows(atoi(argv[2]), atof(argv[3]), parse_cc(argv[7]), (uint32_t)atoi(argv[8]), 0);
-    } else if (strcmp(argv[1], "mixed") == 0 && argc >= 7) {
+        rc = run_nflows(atoi(argv[2]), atof(argv[3]), parse_cc(argv[7]), 0);
+    } else if (strcmp(argv[1], "mixed") == 0 && argc >= 6) {
         g_link_mode = 0;
         g_base_rtt_ms = 180.0;
         g_max_q_ms = 250.0;
         if (load_trace(argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
         g_cap_mbps = atof(argv[4]);
-        rc = run_mixed(atof(argv[3]), parse_cc(argv[5]), (uint32_t)atoi(argv[6]));
-    } else if (strcmp(argv[1], "multiflow") == 0 && argc >= 8) {
+        rc = run_mixed(atof(argv[3]), parse_cc(argv[5]));
+    } else if (strcmp(argv[1], "multiflow") == 0 && argc >= 7) {
         g_link_mode = 0;
         g_base_rtt_ms = 180.0;
         g_max_q_ms = 250.0;
         if (load_trace(argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
         g_cap_mbps = atof(argv[5]);
-        rc = run_nflows(atoi(argv[3]), atof(argv[4]), parse_cc(argv[6]), (uint32_t)atoi(argv[7]), 1);
+        rc = run_nflows(atoi(argv[3]), atof(argv[4]), parse_cc(argv[6]), 1);
     } else {
         fprintf(stderr, "Invalid arguments\n");
         rc = 1;

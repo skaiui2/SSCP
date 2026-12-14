@@ -131,8 +131,6 @@ int main(int argc, char **argv)
     if (sscp_init(16)) return 2;
     if (transfer_init(&b, &tb, 2, 1, 0, total, cc) ||
         transfer_init(&a, &ta, 1, 2, 1, total, cc)) return 2;
-    if (cc == SSCP_CC_PROB &&
-        (sscp_prob_configure(a.stream, 100, 8000) || sscp_prob_configure(b.stream, 100, 8000))) return 2;
     vnet_attach(&a, &b);
     wrap_ops[0] = *a.stream->cc_ops;
     wrap_ops[1] = *b.stream->cc_ops;

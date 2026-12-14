@@ -150,8 +150,6 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
             apps[i].file = fopen(file_path, sender ? "rb" : "wb");
             if (!apps[i].file) { perror(file_path); goto cleanup; }
         }
-        if (seconds && (mixed && i == 1 ? SSCP_CC_AIMD : cc) == SSCP_CC_PROB &&
-            sscp_prob_configure(apps[i].stream, 100, 8000)) goto cleanup;
     }
     start = last_report = sscp_now_time();
     while (sscp_now_time() - start < (seconds ? (seconds + 120) * 1000 : 36000000)) {

@@ -295,9 +295,6 @@ int sscp_recv(int fd, void *buf, size_t len);
 void sscp_close(int fd);
 int sscp_is_closed(int fd);
 int sscp_set_cc(int fd, enum sscp_cc_id cc_id);
-int sscp_prob_configure(struct sscp_stream *ss,
-                              uint32_t rtt_span_ms,
-                              uint32_t loss_q16);
 
 void sscp_timer_process(void);
 
