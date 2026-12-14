@@ -1571,45 +1571,40 @@ static int sscp_output(struct sscp_stream *ss)
 static void sscp_pacing_send_due(struct sscp_stream *ss)
 {
     uint32_t now;
-    uint8_t sent_any = 0;
+    uint32_t due;
+    uint32_t frag_len;
+    uint32_t end_seq;
+    struct sscp_buf *sb;
+    struct sscp_buf *next_buf;
+    struct list_node *next;
+    int sent_any = 0;
 
     now = sscp_now_time();
+    while (ss->pacing_next != NULL) {
+        sb = ss->pacing_next;
+        due = (uint32_t)(sb->sent_time >> SSCP_PACING_SHIFT);
+        if (SEQ_GT(due, now))
+            break;
 
-    while (ss->pacing_next &&
-           SEQ_LEQ((uint32_t)(ss->pacing_next->sent_time >> SSCP_PACING_SHIFT), now)) {
-        struct sscp_buf *sb = ss->pacing_next;
-        struct list_node *next = sb->list.next;
-        uint32_t frag_len =
-            sb->len - sizeof(struct sscp_hdr);
-        uint32_t end_seq = sb->seq + frag_len;
-
+        frag_len = (uint32_t)(sb->len - sizeof(struct sscp_hdr));
+        end_seq = sb->seq + frag_len;
         sscp_output_data(ss, sb);
 
         if (SEQ_GT(end_seq, ss->snd_nxt))
             ss->snd_nxt = end_seq;
 
-        if (next == &ss->snd_q) {
-            ss->pacing_next = NULL;
-        } else {
-            struct sscp_buf *next_buf = container_of(next, struct sscp_buf, list);
-
-            if (next_buf == ss->schedule_next)
-                ss->pacing_next = NULL;
-            else
+        next = sb->list.next;
+        ss->pacing_next = NULL;
+        if (next != &ss->snd_q) {
+            next_buf = container_of(next, struct sscp_buf, list);
+            if (next_buf != ss->schedule_next)
                 ss->pacing_next = next_buf;
         }
-
         sent_any = 1;
     }
 
-    if (sent_any &&
-        !ss->t_retrans.active &&
-        ss->snd_una != ss->snd_nxt) {
-        sscp_timer_create(&ss->t_retrans,
-                         sscp_timer_retrans_cb,
-                         ss,
-                         ss->rto);
-    }
+    if (sent_any && !ss->t_retrans.active && ss->snd_una != ss->snd_nxt)
+        sscp_timer_create(&ss->t_retrans, sscp_timer_retrans_cb, ss, ss->rto);
 }
 
 static void sscp_pacing_timer_cb(void *arg)
