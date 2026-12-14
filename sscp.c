@@ -1686,12 +1686,42 @@ int sscp_send(int fd, void *buf, size_t len)
     return 0;
 }
 
+static void sscp_commit_pending(struct sscp_stream *ss, struct list_node *pending)
+{
+    struct sscp_buf *sb;
+
+    while (!list_empty(pending)) {
+        sb = container_of(pending->next, struct sscp_buf, list);
+        list_remove(&sb->list);
+        sb->pkt_id = ++ss->snd_pkt_seq;
+        queue_enqueue(&ss->snd_q, &sb->list);
+        ss->snd_q_count++;
+        if (!ss->schedule_next)
+            ss->schedule_next = sb;
+    }
+}
+
+static void sscp_free_pending(struct list_node *pending)
+{
+    struct sscp_buf *sb;
+
+    while (!list_empty(pending)) {
+        sb = container_of(pending->next, struct sscp_buf, list);
+        list_remove(&sb->list);
+        sscp_free(sb);
+    }
+}
+
 static int sscp_enqueue(struct sscp_stream *ss, const void *buf, size_t len,
                         uint32_t first_mss)
 {
     struct list_node pending;
+    struct sscp_buf *sb;
+    const uint8_t *src = buf;
     size_t off = 0;
     size_t required = 0;
+    uint32_t frag;
+    uint32_t total;
     int err = 0;
 
     if (len > SEND_MEM_MAX - ss->snd_wmem)
@@ -1699,14 +1729,12 @@ static int sscp_enqueue(struct sscp_stream *ss, const void *buf, size_t len,
 
     list_node_init(&pending);
     while (off < len) {
-        uint32_t seg_max = MSS;
-        uint32_t frag;
-        uint32_t total;
-        struct sscp_buf *sb;
-
+        frag = MSS;
         if (off == 0)
-            seg_max = first_mss;
-        frag = (uint32_t)min(len - off, (size_t)seg_max);
+            frag = first_mss;
+        if (len - off < frag)
+            frag = (uint32_t)(len - off);
+
         total = sizeof(struct sscp_buf) + sizeof(struct sscp_hdr) + frag;
         if (total > SEND_MEM_MAX - ss->snd_wmem - required) {
             err = SSCP_ERR_NOBUF;
@@ -1719,38 +1747,25 @@ static int sscp_enqueue(struct sscp_stream *ss, const void *buf, size_t len,
             goto free;
         }
 
-        sb->len = sizeof(struct sscp_hdr) + frag;
-        sb->seq = ss->snd_seq_q + (uint32_t)off;
+        sb->len             = sizeof(struct sscp_hdr) + frag;
+        sb->seq             = ss->snd_seq_q + (uint32_t)off;
         sb->pacing_work_q32 = 0;
-        sb->dir = SSCP_DIR_SEND;
-        sb->retransmitted = 0;
+        sb->dir             = SSCP_DIR_SEND;
+        sb->retransmitted   = 0;
 
-        memcpy(sb->data + sizeof(struct sscp_hdr), (const uint8_t *)buf + off, frag);
+        memcpy(sb->data + sizeof(struct sscp_hdr), src + off, frag);
         queue_enqueue(&pending, &sb->list);
         required += total;
         off += frag;
     }
 
-    while (!list_empty(&pending)) {
-        struct sscp_buf *sb = container_of(pending.next, struct sscp_buf, list);
-        list_remove(&sb->list);
-        sb->pkt_id = ++ss->snd_pkt_seq;
-        queue_enqueue(&ss->snd_q, &sb->list);
-        ss->snd_q_count++;
-        if (!ss->schedule_next)
-            ss->schedule_next = sb;
-    }
-
+    sscp_commit_pending(ss, &pending);
     ss->snd_seq_q += (uint32_t)len;
     ss->snd_wmem += (uint32_t)required;
     return 0;
 
 free:
-    while (!list_empty(&pending)) {
-        struct sscp_buf *p = container_of(pending.next, struct sscp_buf, list);
-        list_remove(&p->list);
-        sscp_free(p);
-    }
+    sscp_free_pending(&pending);
     return err;
 }
 
