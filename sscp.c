@@ -1011,35 +1011,46 @@ void sscp_snd_buf_free(struct sscp_stream *ss, uint32_t ack)
 static void sscp_update_rtt(struct sscp_stream *s)
 {
     uint32_t rtt_sample = s->rtt_sample;
+    uint32_t rto;
+    int32_t delta;
+    int32_t abs_delta;
+    int32_t rttvar_i;
+    int32_t diff;
+    int32_t jitter_i;
 
     if (s->cc_ops->on_rtt)
         s->cc_ops->on_rtt(s);
+
     if (s->srtt == 0) {
         s->srtt       = rtt_sample;
         s->rttvar     = rtt_sample >> 1;
         s->rtt_jitter = 0;
-        s->rto        = s->srtt + (s->rttvar << 2);
-        if (s->rto < SSCP_RTO_MIN) s->rto = SSCP_RTO_MIN;
-        if (s->rto > SSCP_RTO_MAX) s->rto = SSCP_RTO_MAX;
+        rto           = s->srtt + (s->rttvar << 2);
+        if (rto < SSCP_RTO_MIN) rto = SSCP_RTO_MIN;
+        if (rto > SSCP_RTO_MAX) rto = SSCP_RTO_MAX;
+        s->rto = rto;
         return;
     }
 
-    int32_t delta = (int32_t)rtt_sample - (int32_t)s->srtt;
+    delta = (int32_t)rtt_sample - (int32_t)s->srtt;
+    s->srtt = s->srtt + (delta >> 3);
 
-    s->srtt = s->srtt + (delta >> 3);  
+    abs_delta = delta;
+    if (abs_delta < 0)
+        abs_delta = -abs_delta;
 
-    int32_t abs_delta = delta >= 0 ? delta : -delta;
-    int32_t rttvar_i  = (int32_t)s->rttvar;
-    int32_t diff      = abs_delta - rttvar_i;
-    int32_t jitter_i  = (int32_t)s->rtt_jitter;
+    rttvar_i = (int32_t)s->rttvar;
+    diff     = abs_delta - rttvar_i;
+    jitter_i = (int32_t)s->rtt_jitter;
 
-    rttvar_i = rttvar_i + (diff >> 2); 
-    if (rttvar_i < 1) rttvar_i = 1;   
+    rttvar_i = rttvar_i + (diff >> 2);
+    if (rttvar_i < 1)
+        rttvar_i = 1;
 
     s->rttvar     = (uint32_t)rttvar_i;
     s->rtt_jitter = (uint32_t)(jitter_i + ((abs_delta - jitter_i) >> 2));
 
-    uint32_t rto = s->srtt + (s->rttvar << 2);
+    rto = s->srtt + (s->rttvar << 2);
     if (rto < SSCP_RTO_MIN) rto = SSCP_RTO_MIN;
     if (rto > SSCP_RTO_MAX) rto = SSCP_RTO_MAX;
     s->rto = rto;
