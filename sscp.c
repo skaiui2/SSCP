@@ -284,13 +284,13 @@ void sscp_timer_delete(sscp_timer_handle_t h)
 void sscp_timer_process(void)
 {
     struct rb_node *n;
+    struct sscp_timer *t;
 
     for (;;) {
         n = sscp_timer_tree.first_node;
         if (!n) break;
-    
-        struct sscp_timer *t = container_of(n, struct sscp_timer, node);
 
+        t = container_of(n, struct sscp_timer, node);
         if (SEQ_GT(t->expire, sscp_now_time())) break;
 
         rb_remove_node(&sscp_timer_tree, &t->node);
@@ -299,12 +299,15 @@ void sscp_timer_process(void)
         t->cb(t->arg);
     }
 #if SSCP_DUMP_SS
-    uint32_t now = sscp_now_time();
-    if (now - sscp_dump_time >= SSCP_DUMP_INTERVAL_MS) {
+    {
+        uint32_t now = sscp_now_time();
         struct list_node *node;
-        sscp_dump_time = now;
-        for (node = sscp_stream_queue.next; node != &sscp_stream_queue; node = node->next)
-            sscp_dump_ss_state(container_of(node, struct sscp_stream, node));
+
+        if (now - sscp_dump_time >= SSCP_DUMP_INTERVAL_MS) {
+            sscp_dump_time = now;
+            for (node = sscp_stream_queue.next; node != &sscp_stream_queue; node = node->next)
+                sscp_dump_ss_state(container_of(node, struct sscp_stream, node));
+        }
     }
 #endif
 }
@@ -333,6 +336,7 @@ static void sscp_rto_reset_snd_q(struct sscp_stream *ss, int clear_sack)
 static void sscp_timer_retrans_cb(void *arg)
 {
     struct sscp_stream *ss = arg;
+    uint32_t next_rto;
 
     ss->dup_acks = 0;
     ss->fr_active = 0;
@@ -357,17 +361,12 @@ static void sscp_timer_retrans_cb(void *arg)
         return;
     }
 
-    uint32_t next_rto = ss->rto * 2; 
-    if (next_rto > SSCP_RTO_MAX) 
-        next_rto = SSCP_RTO_MAX; 
+    next_rto = ss->rto * 2;
+    if (next_rto > SSCP_RTO_MAX)
+        next_rto = SSCP_RTO_MAX;
     ss->rto = next_rto;
 
-    sscp_timer_create(&ss->t_retrans,
-                sscp_timer_retrans_cb,
-                ss,                      
-                ss->rto 
-                );
-
+    sscp_timer_create(&ss->t_retrans, sscp_timer_retrans_cb, ss, ss->rto);
 }
 
 static void sscp_timer_ack_cb(void *arg)
@@ -543,10 +542,12 @@ static void sscp_buf_free(struct sscp_stream *ss, struct sscp_buf *b)
 */
 struct sscp_stream *sscp_stream_alloc(struct sscp_transport_class *st_class, int src_fd, int dst_fd)
 {
+    struct sscp_stream *ss;
+
     if (hashmap_get(&sscp_stream_map, (void *)(uintptr_t)src_fd))
         return NULL;
 
-    struct sscp_stream *ss = sscp_malloc(sizeof(struct sscp_stream));
+    ss = sscp_malloc(sizeof(struct sscp_stream));
     if (!ss) return NULL;
 
     *ss = (struct sscp_stream) {
