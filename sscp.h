@@ -184,6 +184,7 @@ struct sscp_stream {
     struct sscp_timer t_persist;         // persist / keepalive timer
     struct sscp_timer t_pacing;          // pacing timer
     struct sscp_timer t_ack;             // delayed/batched ACK timer
+    struct sscp_timer t_rack;            // RACK reorder loss-detection timer
     uint16_t ack_pending;
     uint32_t ack_echo_time;
     uint32_t ack_echo_pkt_id;
@@ -252,6 +253,12 @@ struct sscp_stream {
     uint32_t recover_seq;
     uint32_t sacked_bytes;
     uint32_t rtx_cnt;                   // monotonic retransmitted segment counter
+    uint8_t rack_active;                // RACK has a valid latest-acked packet
+    uint8_t rack_reord;                 // packet reordering observed on path
+    uint32_t rack_xmit_ts;              // RACK.xmit_ts (RFC 8985)
+    uint32_t rack_end_seq;              // RACK.end_seq tie-breaker
+    uint32_t rack_rtt;                  // RACK.rtt of latest-acked packet
+    uint32_t rack_fack;                 // highest end_seq ACKed or SACKed
 
     uint8_t cc_id;
     const struct sscp_cc_ops *cc_ops;
