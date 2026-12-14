@@ -293,10 +293,10 @@ static int run_dropped_rexmit_test(void)
     ok = ok && g_a.sent == total && g_b.received == total &&
          g_a.hash == g_b.hash && g_a.peer_hash == g_a.hash &&
          g_rexdrop_drops == 2 &&
-         g_rexdrop_pre_rto_rexmits == 1 &&
-         g_timeouts[0] >= 1;
+         g_rexdrop_pre_rto_rexmits == 2 &&
+         g_timeouts[0] == 0;
 
-    printf("TestB(dropped_rexmit_rto): ok=%d drops=%d pre_rto_rexmit=%d rto=%" PRIu64 " total_retrans=%" PRIu64 "\n",
+    printf("TestB(dropped_rexmit): ok=%d drops=%d pre_rto_rexmit=%d rto=%" PRIu64 " total_retrans=%" PRIu64 "\n",
            ok, g_rexdrop_drops, g_rexdrop_pre_rto_rexmits, g_timeouts[0], g_retrans_packets);
 
     transfer_cleanup(&g_a);

@@ -1231,6 +1231,33 @@ static int sscp_sack_highest_id(struct sscp_stream *ss, uint32_t base_id,
     return 1;
 }
 
+/* Allow SACK re-retransmit after one cooldown if the prior retry was lost. */
+static int sscp_sack_can_retransmit(const struct sscp_stream *ss,
+                                    const struct sscp_buf *sb,
+                                    uint32_t now)
+{
+    uint32_t cool;
+    uint32_t lo;
+    uint32_t hi;
+
+    if (!sb->retransmitted)
+        return 1;
+
+    hi = ss->rto + SSCP_ACK_DELAY_MS;
+    if (ss->srtt == 0) {
+        cool = hi;
+    } else {
+        lo = ss->srtt + SSCP_ACK_DELAY_MS;
+        cool = ss->srtt + (ss->rttvar << 1) + SSCP_ACK_DELAY_MS;
+        cool = max(cool, lo);
+        cool = min(cool, hi);
+    }
+
+    if (!SEQ_GEQ(now, sb->last_tx_time))
+        return 0;
+    return (uint32_t)(now - sb->last_tx_time) >= cool;
+}
+
 /* Mark SACKed packets and retransmit unacked gaps below highest_id. */
 static int sscp_sack_retransmit(struct sscp_stream *ss, uint32_t base_id,
                                 uint32_t map_bits, const uint32_t *map,
@@ -1238,6 +1265,7 @@ static int sscp_sack_retransmit(struct sscp_stream *ss, uint32_t base_id,
 {
     struct list_node *node;
     struct sscp_buf *sb;
+    uint32_t now = sscp_now_time();
     int sent = 0;
 
     for (node = ss->snd_q.next; node != &ss->snd_q; node = node->next) {
@@ -1263,7 +1291,9 @@ static int sscp_sack_retransmit(struct sscp_stream *ss, uint32_t base_id,
             continue;
         }
 
-        if (sb->sacked || sb->retransmitted || sent >= RETRANS_GAP_MAX)
+        if (sb->sacked || sent >= RETRANS_GAP_MAX)
+            continue;
+        if (!sscp_sack_can_retransmit(ss, sb, now))
             continue;
         if (sb->pkt_id != base_id && SEQ_LT(highest_id, sb->pkt_id + 3U))
             continue;
@@ -1466,6 +1496,7 @@ static void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh)
 static void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
 {
     struct sscp_hdr *hdr = (struct sscp_hdr *)sb->data;
+    uint32_t now = sscp_now_time();
     uint32_t flight;
 
     if (!sb->retransmitted && sb->tx_inflight == 0U) {
@@ -1475,6 +1506,8 @@ static void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
         sb->tx_inflight = flight + SSCP_BUF_PLEN(sb);
     }
 
+    sb->last_tx_time = now;
+
     hdr->seq    = htonl(sb->seq);
     hdr->ack    = htonl(ss->rcv_nxt);
     hdr->pkt_id = htonl(sb->pkt_id);
@@ -1482,7 +1515,7 @@ static void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
     hdr->len    = htons((uint16_t)SSCP_BUF_PLEN(sb));
     hdr->flags  = SSCP_FLAG_DATA;
     hdr->fd     = ss->dst_fd;
-    hdr->time_val = htonl(sscp_now_time());
+    hdr->time_val = htonl(now);
 
     hdr->cksum = 0;
     hdr->cksum = in_checksum(sb->data, sb->len);

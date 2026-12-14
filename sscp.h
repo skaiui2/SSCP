@@ -99,6 +99,7 @@ struct sscp_buf {
     uint64_t sent_time; // planned pacing send time, Q32.32 ticks
     uint64_t pacing_work_q32; // predicted next-RTT pacing work, Q32.32
     uint32_t tx_inflight; // bytes in flight on initial send; 0 once retransmitted
+    uint32_t last_tx_time; // timestamp of most recent transmission
     uint8_t dir:1;
     uint8_t retransmitted:1;
     uint8_t sacked:1;
