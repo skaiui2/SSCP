@@ -1080,17 +1080,24 @@ static void sscp_update_rtt(struct sscp_stream *s)
 static inline void sscp_update_rtt_base(struct sscp_stream *ss)
 {
     uint32_t rtt = ss->rtt_sample;
+    uint32_t now;
+
     if (rtt == 0)
         return;
 
-    if (ss->rtt_base == 0) {
+    now = sscp_now_time();
+    if (ss->rtt_base == 0 || rtt <= ss->rtt_base) {
         ss->rtt_base = rtt;
+        ss->rtt_base_ts = now;
         return;
     }
 
-    if (rtt < ss->rtt_base) {
+#if SSCP_RTT_BASE_EXPIRE_MS > 0
+    if ((uint32_t)(now - ss->rtt_base_ts) >= SSCP_RTT_BASE_EXPIRE_MS) {
         ss->rtt_base = rtt;
+        ss->rtt_base_ts = now;
     }
+#endif
 }
 
 static inline void sscp_enter_recovery(struct sscp_stream *ss)

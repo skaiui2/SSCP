@@ -42,6 +42,9 @@ struct sscp_timer {
 #define SSCP_RTO_INIT (500U * (SSCP_TICK_SCALE))
 #define SSCP_RTO_MIN (200U * (SSCP_TICK_SCALE))
 #define SSCP_RTO_MAX (2000U * (SSCP_TICK_SCALE))
+#ifndef SSCP_RTT_BASE_EXPIRE_MS
+#define SSCP_RTT_BASE_EXPIRE_MS (10000U * (SSCP_TICK_SCALE))
+#endif
 #define RETRANS_RECO_MAX 1
 #define RETRANS_GAP_MAX  4
 #define SSCP_SACK_MAX_WORDS 64U
@@ -209,6 +212,7 @@ struct sscp_stream {
     uint32_t rtt_sample;
     uint32_t srtt;                      // smoothed RTT
     uint32_t rtt_base;
+    uint32_t rtt_base_ts;
     uint32_t rttvar;                    // RTT variation (RFC 6298, for RTO)
     uint32_t rtt_jitter;                // smoothed |rtt_sample - srtt| for pacing
     uint32_t rto;                       // retransmission timeout
