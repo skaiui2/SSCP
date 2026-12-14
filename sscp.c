@@ -54,14 +54,18 @@ static uint32_t sscp_dump_time;
     #define SSCP_PRINT(...) ((void)0)
 #endif
 
+#if SSCP_DEBUG
+static int a = 0;
+static int b = 0;
+
 static void sscp_debug_hex(const char *tag, const void *buf, size_t len)
 {
-#if SSCP_DEBUG
     const uint8_t *p = buf;
+    size_t i;
 
     printf("---- %s (%zu bytes) ----\n", tag, len);
 
-    for (size_t i = 0; i < len; i++) {
+    for (i = 0; i < len; i++) {
         printf("%02X ", p[i]);
         if ((i + 1) % 16 == 0)
             printf("\n");
@@ -70,28 +74,25 @@ static void sscp_debug_hex(const char *tag, const void *buf, size_t len)
         printf("\n");
 
     printf("-----------------------------\n");
-#endif
 }
 
-static int a = 0;
-static void sscp_debug_dump_tx(const char *reason,
-                              const void *buf, size_t len)
+static void sscp_debug_dump_tx(const char *reason, const void *buf, size_t len)
 {
-#if SSCP_DEBUG
     printf("\n[SSCP TX] %s, a:%d\n", reason, a++);
     sscp_debug_hex("TX Packet", buf, len);
-#endif
 }
 
-static int b = 0;
 static void sscp_debug_dump_rx(const void *buf, size_t len)
 {
-#if SSCP_DEBUG
     printf("\n[SSCP RX] %d\n", b++);
     sscp_debug_hex("RX Packet", buf, len);
-#endif
 }
+#else
+#define sscp_debug_dump_tx(reason, buf, len) ((void)0)
+#define sscp_debug_dump_rx(buf, len) ((void)0)
+#endif
 
+#if SSCP_DUMP_SS || SSCP_DUMP_HDR
 static void sscp_dump_ss_fields(struct sscp_stream *ss)
 {
     uint32_t flight = ss->snd_nxt - ss->snd_una;
@@ -155,21 +156,24 @@ static void sscp_dump_ss_fields(struct sscp_stream *ss)
            (unsigned)ss->cc_id
     );
 }
+#endif
 
+#if SSCP_DUMP_SS
 static void sscp_dump_ss_state(struct sscp_stream *ss)
 {
-#if SSCP_DUMP_SS
     printf("{\"t\":%u,\"type\":\"ss\",", sscp_now_time());
     sscp_dump_ss_fields(ss);
     printf("}\n");
-#endif
 }
+#else
+#define sscp_dump_ss_state(ss) ((void)0)
+#endif
 
-static void sscp_dump_hdr(struct sscp_stream *ss,
-                         const char *dir,
-                         const struct sscp_hdr *h)
-{
 #if SSCP_DUMP_HDR
+static void sscp_dump_hdr(struct sscp_stream *ss,
+                          const char *dir,
+                          const struct sscp_hdr *h)
+{
     uint32_t seq    = ntohl(h->seq);
     uint32_t ack    = ntohl(h->ack);
     uint32_t pkt_id = ntohl(h->pkt_id);
@@ -198,8 +202,10 @@ static void sscp_dump_hdr(struct sscp_stream *ss,
     sscp_dump_ss_fields(ss);
 
     printf("}\n");
-#endif
 }
+#else
+#define sscp_dump_hdr(ss, dir, h) ((void)0)
+#endif
 
 //write by yourself
 void *sscp_malloc(size_t want_size)
