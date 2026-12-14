@@ -95,6 +95,7 @@ struct sscp_buf {
     uint32_t pkt_id;
     uint64_t sent_time; // planned pacing send time, Q32.32 ticks
     uint64_t pacing_work_q32; // predicted next-RTT pacing work, Q32.32
+    uint32_t tx_inflight; // bytes in flight on initial send; 0 once retransmitted
     uint8_t dir:1;
     uint8_t retransmitted:1;
     uint8_t sacked:1;
@@ -163,6 +164,7 @@ struct sscp_cc_ops {
     void (*init)(struct sscp_stream *ss);
     void (*on_ack)(struct sscp_stream *ss, uint32_t acked);
     void (*on_rtt)(struct sscp_stream *ss);
+    void (*on_sample)(struct sscp_stream *ss, uint32_t tx_inflight);
     void (*on_loss)(struct sscp_stream *ss);
     void (*on_timeout)(struct sscp_stream *ss);
     void (*on_tx_start)(struct sscp_stream *ss);
@@ -180,6 +182,7 @@ struct sscp_stream {
     struct sscp_timer t_ack;             // delayed/batched ACK timer
     uint16_t ack_pending;
     uint32_t ack_echo_time;
+    uint32_t ack_echo_pkt_id;
     uint32_t ack_recv_time;
 
     uint32_t dst_fd;                    // remote endpoint id
@@ -202,6 +205,7 @@ struct sscp_stream {
     uint32_t packet_count;
 
     uint8_t  rtt_updated;
+    uint32_t rtt_echo_pkt_id;
     uint32_t rtt_sample;
     uint32_t srtt;                      // smoothed RTT
     uint32_t rtt_base;
