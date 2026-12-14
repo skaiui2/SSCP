@@ -1271,6 +1271,65 @@ static int sscp_handle_sack(struct sscp_stream *ss,
     return sscp_sack_retransmit(ss, base_id, map_bits, map, highest_id);
 }
 
+static void sscp_exit_recovery(struct sscp_stream *ss, uint32_t ack)
+{
+    if (!ss->fr_active || !SEQ_GEQ(ack, ss->recover_seq))
+        return;
+
+    ss->fr_active = 0;
+    ss->recover_seq = 0;
+}
+
+static void sscp_retrans_timer_reset(struct sscp_stream *ss)
+{
+    sscp_timer_delete(&ss->t_retrans);
+    if (ss->snd_una == ss->snd_nxt)
+        return;
+
+    sscp_timer_create(&ss->t_retrans, sscp_timer_retrans_cb, ss, ss->rto);
+}
+
+static void sscp_pacing_update_gain(struct sscp_stream *ss)
+{
+    uint32_t now;
+    uint64_t gain;
+
+    if (ss->fr_active || ss->timeout_count)
+        return;
+
+    now = sscp_now_time();
+    if (!SEQ_GEQ(now, ss->pacing_next_tick))
+        return;
+
+    gain = (ss->pacing_work_sum_q32 + (1ULL << 15)) >> 16;
+    if (ss->cc_ops->pacing_gain) {
+        ss->pacing_gain_q16 = ss->cc_ops->pacing_gain(ss, gain);
+    } else {
+        if (gain < SSCP_GAIN_ONE_Q16)
+            gain = SSCP_GAIN_ONE_Q16;
+        ss->pacing_gain_q16 = (uint32_t)gain;
+    }
+    ss->pacing_next_tick = now + ss->srtt;
+}
+
+static int sscp_handle_dupack(struct sscp_stream *ss)
+{
+    int sent = 0;
+
+    if (!SEQ_LT(ss->snd_una, ss->snd_nxt))
+        return 0;
+
+    if (ss->dup_acks < UINT8_MAX)
+        ss->dup_acks++;
+
+    if (ss->dup_acks >= 3 && !ss->fr_active) {
+        sscp_enter_recovery(ss);
+        sent = sscp_retransmit(ss);
+        ss->dup_acks = 0;
+    }
+    return sent;
+}
+
 /* 
  * An ACK tells us the peer has received data.
  * We update RTT from this sample and free sent buffers.
@@ -1278,100 +1337,47 @@ static int sscp_handle_sack(struct sscp_stream *ss,
  * Handle ACK: update RTT, free bufferr, run SB.
  */
 static void sscp_process_ack(struct sscp_stream *ss,
-                            struct sscp_buf *sb_ack,
-                            uint32_t ack,
-                            uint32_t wnd)
+                             struct sscp_buf *sb_ack,
+                             uint32_t ack,
+                             uint32_t wnd)
 {
     uint32_t old_una;
+    uint32_t acked;
     int rexmit_sent;
 
     if (SEQ_LT(ack, ss->snd_una) || SEQ_GT(ack, ss->snd_nxt))
         goto out;
 
     old_una = ss->snd_una;
-
     if (SEQ_GT(ack, old_una)) {
-        uint32_t acked;
-        uint32_t now;
-
         acked = ack - old_una;
-        now = sscp_now_time();
-
-        if (!ss->fr_active && !ss->timeout_count &&
-            SEQ_GEQ(now, ss->pacing_next_tick)) {
-            uint64_t g = (ss->pacing_work_sum_q32 + (1ULL << 15)) >> 16;
-
-            if (ss->cc_ops->pacing_gain) {
-                ss->pacing_gain_q16 = ss->cc_ops->pacing_gain(ss, g);
-            } else {
-                if (g < SSCP_GAIN_ONE_Q16)
-                    g = SSCP_GAIN_ONE_Q16;
-                ss->pacing_gain_q16 = (uint32_t)g;
-            }
-            ss->pacing_next_tick = now + ss->srtt;
-        }
-
-        if (ss->fr_active &&
-            SEQ_GEQ(ack, ss->recover_seq)) {
-            ss->fr_active = 0;
-            ss->recover_seq = 0;
-        }
-
+        sscp_pacing_update_gain(ss);
+        sscp_exit_recovery(ss, ack);
         if (ss->cc_ops->on_ack)
             ss->cc_ops->on_ack(ss, acked);
-
         ss->rto_recovery = 0;
     }
 
     ss->snd_una = ack;
     ss->snd_wnd = wnd;
-
-    if (ss->rto == SSCP_RTO_MAX) {
+    if (ss->rto == SSCP_RTO_MAX)
         ss->rto_recovery++;
-    }
 
     sscp_snd_buf_free(ss, ack);
-
     rexmit_sent = sscp_handle_sack(ss, sb_ack);
 
     // New data ACKed
     if (SEQ_GT(ss->snd_una, old_una)) {
         ss->timeout_count = 0;
         ss->dup_acks = 0;
-
-        sscp_timer_delete(&ss->t_retrans);
-        if (ss->snd_una != ss->snd_nxt) {
-            sscp_timer_create(&ss->t_retrans,
-                             sscp_timer_retrans_cb,
-                             ss,
-                             ss->rto);
-        }
-
+        sscp_retrans_timer_reset(ss);
         goto out;
     }
 
     // No new ACK: dupACK path
-    if (SEQ_LT(ss->snd_una, ss->snd_nxt)) {
-        if (ss->dup_acks < UINT8_MAX)
-            ss->dup_acks++;
-
-        if (ss->dup_acks >= 3 && !ss->fr_active) {
-            sscp_enter_recovery(ss);
-            rexmit_sent += sscp_retransmit(ss);
-            ss->dup_acks = 0;
-        }
-    }
-
-    if (rexmit_sent > 0) {
-        sscp_timer_delete(&ss->t_retrans);
-
-        if (ss->snd_una != ss->snd_nxt) {
-            sscp_timer_create(&ss->t_retrans,
-                             sscp_timer_retrans_cb,
-                             ss,
-                             ss->rto);
-        }
-    }
+    rexmit_sent += sscp_handle_dupack(ss);
+    if (rexmit_sent > 0)
+        sscp_retrans_timer_reset(ss);
 
 out:
     if (!list_empty(&ss->snd_q))
