@@ -2086,7 +2086,11 @@ int sscp_input(void *ctx, void *buf, size_t len)
     struct sscp_hdr *sh;
     struct sscp_stream *ss;
     uint32_t total;
+    uint32_t ack;
+    uint32_t wnd;
+    uint16_t calc;
 
+    (void)ctx;
     if (!buf || len < sizeof(struct sscp_hdr) || len > MTU)
         return SSCP_ERR_GENERIC;
 
@@ -2096,11 +2100,12 @@ int sscp_input(void *ctx, void *buf, size_t len)
     if (ntohs(sh->len) != len - sizeof(struct sscp_hdr))
         return SSCP_ERR_GENERIC;
 
-    uint16_t calc = in_checksum(buf, len);
-    if (calc != 0) return -1;
+    calc = in_checksum(buf, len);
+    if (calc != 0)
+        return -1;
 
-    uint32_t ack = ntohl(sh->ack);
-    uint32_t wnd = ntohl(sh->wnd);
+    ack = ntohl(sh->ack);
+    wnd = ntohl(sh->wnd);
 
     ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)sh->fd);
     if (!ss) return -1;
