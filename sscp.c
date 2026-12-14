@@ -1678,16 +1678,20 @@ int sscp_connect(int fd, uint32_t cookie, const void *data, size_t len)
 int sscp_send(int fd, void *buf, size_t len)
 {
     struct sscp_stream *ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)fd);
+    uint32_t flight;
+    uint32_t win;
+    int rc;
+
     if (!ss) return -1;
     if (ss->state != SSCP_ESTABLISHED || ss->close_pending) return -1;
     if (!len) return 0;
     if (!buf) return -1;
 
-    uint32_t flight = ss->snd_nxt - ss->snd_una;
-    uint32_t win = ss->snd_wnd;
+    flight = ss->snd_nxt - ss->snd_una;
+    win = ss->snd_wnd;
     if (flight >= win) return SSCP_ERR_NOBUF;
 
-    int rc = sscp_enqueue(ss, buf, len, (uint32_t)MSS);
+    rc = sscp_enqueue(ss, buf, len, (uint32_t)MSS);
     if (rc != 0)
         return rc;
 
@@ -2176,55 +2180,57 @@ void sscp_close(int fd)
 */
 int sscp_recv(int fd, void *buf, size_t len)
 {
-    struct sscp_stream *s = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)fd);
-    if (!s) return -1;
-
+    struct sscp_stream *ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)fd);
+    struct list_node *node;
+    struct sscp_buf *sb;
     uint8_t *dst = buf;
+    uint8_t *payload;
     size_t copied = 0;
+    uint32_t total_payload;
+    uint32_t payload_len;
+    uint32_t take;
+    uint32_t old_wnd;
 
-    while (copied < len && !list_empty(&s->rcv_data_q)) {
+    if (!ss) return -1;
 
-        struct list_node *n = s->rcv_data_q.next;
-        struct sscp_buf *sb = container_of(n, struct sscp_buf, list);
+    while (copied < len && !list_empty(&ss->rcv_data_q)) {
+        node = ss->rcv_data_q.next;
+        sb = container_of(node, struct sscp_buf, list);
 
-        uint32_t total_payload = sb->len - sizeof(struct sscp_hdr);
-        uint32_t payload_len   = total_payload - sb->payload_off;
+        total_payload = (uint32_t)(sb->len - sizeof(struct sscp_hdr));
+        payload_len   = total_payload - sb->payload_off;
+        take          = payload_len;
+        if (len - copied < take)
+            take = (uint32_t)(len - copied);
 
-        uint32_t take = (uint32_t)min(len - copied, payload_len);
-        uint8_t *payload = sb->data + sizeof(struct sscp_hdr) + sb->payload_off;
-
+        payload = sb->data + sizeof(struct sscp_hdr) + sb->payload_off;
         memcpy(dst + copied, payload, take);
         copied += take;
 
         if (take == payload_len) {
-            list_remove(n);
-            sscp_buf_free(s, sb);
+            list_remove(node);
+            sscp_buf_free(ss, sb);
         } else {
             sb->payload_off += take;
         }
     }
 
-    if (copied > s->sb_cc) {
-        s->sb_cc = 0;
-    } else {
-        s->sb_cc -= copied;
-    }
+    if (copied > ss->sb_cc)
+        ss->sb_cc = 0;
+    else
+        ss->sb_cc -= (uint32_t)copied;
 
-    uint32_t old_wnd = s->rcv_wnd;
-    sscp_update_rcv_wnd(s);
+    old_wnd = ss->rcv_wnd;
+    sscp_update_rcv_wnd(ss);
+    if (old_wnd == 0 && ss->rcv_wnd > 0)
+        sscp_output_ack(ss, NULL);
 
-    if (old_wnd == 0 && s->rcv_wnd > 0) {
-        sscp_output_ack(s, NULL);
-    }
-
-    return copied;
+    return (int)copied;
 }
 
 int sscp_is_closed(int fd)
 {
-    struct sscp_stream *ss =
-        hashmap_get(&sscp_stream_map,
-                    (void *)(uintptr_t)fd);
+    struct sscp_stream *ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)fd);
 
     return ss == NULL || ss->state == SSCP_CLOSED;
 }
