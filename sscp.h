@@ -267,7 +267,16 @@ struct sscp_stream {
 #define SEQ_LEQ(a,b) ((int32_t)((a) - (b)) <= 0)
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
 #define imin(a, b) ((int)(a) < (int)(b) ? (int)(a) : (int)(b))
+
+/* Derived wire lengths and buffer payload helpers. */
+#define SSCP_HDR_LEN            sizeof(struct sscp_hdr)
+#define SSCP_SACK_LEN(words)    (sizeof(struct sscp_sack_ext) + (words) * sizeof(uint32_t))
+#define SSCP_SACK_MAX_BITS      (SSCP_SACK_MAX_WORDS * BITMAP_WORD_BITS)
+#define SSCP_ACK_PKT_MAX        (SSCP_HDR_LEN + SSCP_SACK_LEN(SSCP_SACK_MAX_WORDS))
+#define SSCP_BUF_PAYLOAD(sb)    ((sb)->data + SSCP_HDR_LEN)
+#define SSCP_BUF_PLEN(sb)       ((uint32_t)((sb)->len - SSCP_HDR_LEN))
 
 int sscp_init(size_t max_streams);
 struct sscp_stream *sscp_stream_alloc(struct sscp_transport_class *st_class, int src_fd, int dst_fd);
