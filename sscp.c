@@ -764,38 +764,57 @@ static void sscp_output_hs(struct sscp_stream *ss, uint16_t flags,
     sscp_free(hdr);
 }
 
+static void sscp_output_fin(struct sscp_stream *ss)
+{
+    struct sscp_hdr hdr;
+    struct sscp_hdr *sh = &hdr;
+
+    memset(sh, 0, sizeof(*sh));
+    sh->seq   = htonl(ss->snd_seq_q);
+    sh->ack   = htonl(ss->rcv_nxt);
+    sh->wnd   = htonl(ss->rcv_wnd);
+    sh->flags = SSCP_FLAG_FIN | SSCP_FLAG_ACK;
+    sh->fd    = ss->dst_fd;
+    sh->cksum = in_checksum(sh, sizeof(*sh));
+
+    sscp_debug_dump_tx("CTRL", sh, sizeof(*sh));
+    sscp_dump_hdr(ss, "CTRL", sh);
+    ss->st_class->send(ss->st_class->user, sh, sizeof(*sh));
+}
+
 static void sscp_output_ctrl(struct sscp_stream *ss)
 {
     uint32_t timeout;
-    struct sscp_hdr hdr = {
-        .seq = htonl(ss->snd_seq_q),
-        .ack = htonl(ss->rcv_nxt),
-        .wnd = htonl(ss->rcv_wnd),
-        .flags = SSCP_FLAG_FIN | SSCP_FLAG_ACK,
-        .fd = ss->dst_fd,
-    };
+    struct sscp_buf *sb;
 
     timeout = ss->rto << ss->retry;
     if (timeout > SSCP_RTO_MAX)
         timeout = SSCP_RTO_MAX;
     sscp_timer_create(&ss->t_retrans, sscp_timer_ctrl_cb, ss, timeout);
 
-    if (ss->state == SSCP_SYN_SENT) {
-        if(ss->cookie && !ss->retry && !list_empty(&ss->snd_q)) {
-            struct sscp_buf *sb = container_of(ss->snd_q.next, struct sscp_buf, list);
+    switch (ss->state) {
+    case SSCP_SYN_SENT:
+        if (ss->cookie && !ss->retry && !list_empty(&ss->snd_q)) {
+            sb = container_of(ss->snd_q.next, struct sscp_buf, list);
             sscp_output_hs(ss, SSCP_FLAG_CONNECT, sb->pkt_id,
-                       sb->data + sizeof(struct sscp_hdr),
-                       sb->len - sizeof(struct sscp_hdr));
-        } else {
-            sscp_output_hs(ss, SSCP_FLAG_CONNECT, 0, NULL, 0);
+                           sb->data + sizeof(struct sscp_hdr),
+                           sb->len - sizeof(struct sscp_hdr));
+            break;
         }
-    } else if (ss->state == SSCP_SYN_RECV) {
+        sscp_output_hs(ss, SSCP_FLAG_CONNECT, 0, NULL, 0);
+        break;
+
+    case SSCP_SYN_RECV:
         sscp_output_hs(ss, SSCP_FLAG_CONNECT_ACK, 0, NULL, 0);
-    } else {
-        hdr.cksum = in_checksum(&hdr, sizeof(hdr));
-        sscp_debug_dump_tx("CTRL", &hdr, sizeof(hdr));
-        sscp_dump_hdr(ss, "CTRL", &hdr);
-        ss->st_class->send(ss->st_class->user, &hdr, sizeof(hdr));
+        break;
+
+    case SSCP_FIN_WAIT:
+    case SSCP_LAST_ACK:
+        sscp_output_fin(ss);
+        break;
+
+    default:
+        break;
     }
 }
 
