@@ -697,7 +697,10 @@ static int sscp_retransmit(struct sscp_stream *ss)
     uint32_t total;
     uint32_t seg_end;
 
-    max_frags = 1U << ss->rto_recovery;
+    if (ss->rto_recovery >= 31U)
+        max_frags = RETRANS_RECO_MAX;
+    else
+        max_frags = 1U << ss->rto_recovery;
     if (max_frags > RETRANS_RECO_MAX)
         max_frags = RETRANS_RECO_MAX;
 
@@ -1366,7 +1369,7 @@ static void sscp_process_ack(struct sscp_stream *ss,
 
     ss->snd_una = ack;
     ss->snd_wnd = wnd;
-    if (ss->rto == SSCP_RTO_MAX)
+    if (ss->rto == SSCP_RTO_MAX && ss->rto_recovery < 31U)
         ss->rto_recovery++;
 
     sscp_snd_buf_free(ss, ack);
