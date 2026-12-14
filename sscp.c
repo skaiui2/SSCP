@@ -833,116 +833,136 @@ static void sscp_start_close(struct sscp_stream *ss, int state)
         sscp_send_fin(ss);
 }
 
+static void sscp_rcv_deliver(struct sscp_stream *ss, struct sscp_buf *sb,
+                             uint32_t payload_len)
+{
+    queue_enqueue(&ss->rcv_data_q, &sb->list);
+    ss->rcv_nxt += payload_len;
+    if (SEQ_GEQ(sb->pkt_id, ss->rcv_pkt_nxt))
+        ss->rcv_pkt_nxt = sb->pkt_id + 1U;
+    ss->sb_cc += payload_len;
+    sscp_update_rcv_wnd(ss);
+}
+
+/* Remove obsolete out-of-order segments already covered by rcv_nxt. */
+static void sscp_rcv_drop_obsolete(struct sscp_stream *ss)
+{
+    struct rb_node *node;
+    struct rb_node *next;
+    struct sscp_buf *buf;
+    uint32_t buf_end;
+
+    node = rb_first(&ss->rcv_buf_q);
+    while (node != NULL) {
+        buf = container_of(node, struct sscp_buf, rb);
+        next = rb_next(node);
+        buf_end = buf->seq + (uint32_t)(buf->len - sizeof(struct sscp_hdr));
+        if (!SEQ_LEQ(buf_end, ss->rcv_nxt))
+            break;
+
+        rb_remove_node(&ss->rcv_buf_q, &buf->rb);
+        sscp_buf_free(ss, buf);
+        node = next;
+    }
+}
+
+/* Consume any buffered contiguous out-of-order segments. */
+static int sscp_rcv_drain_ooo(struct sscp_stream *ss)
+{
+    struct rb_node *node;
+    struct sscp_buf *buf;
+    uint32_t payload_len;
+    int filled_hole = 0;
+
+    for (;;) {
+        node = rb_first(&ss->rcv_buf_q);
+        if (node == NULL)
+            break;
+
+        buf = container_of(node, struct sscp_buf, rb);
+        if (!SEQ_EQ(buf->seq, ss->rcv_nxt))
+            break;
+
+        payload_len = (uint32_t)(buf->len - sizeof(struct sscp_hdr));
+        rb_remove_node(&ss->rcv_buf_q, &buf->rb);
+        sscp_rcv_deliver(ss, buf, payload_len);
+        filled_hole = 1;
+    }
+    return filled_hole;
+}
+
+/* Out-of-order segment: check if already fully covered by a buffered segment. */
+static int sscp_rcv_ooo_covered(struct sscp_stream *ss, struct sscp_buf *sb,
+                                uint32_t end)
+{
+    struct rb_node *pos;
+    struct rb_node *prev;
+    struct sscp_buf *prev_buf;
+    uint32_t prev_end;
+
+    pos = rb_first_greater(&ss->rcv_buf_q, &sb->rb);
+    if (pos != NULL)
+        prev = rb_prev(pos);
+    else
+        prev = rb_last(&ss->rcv_buf_q);
+
+    if (prev == NULL)
+        return 0;
+
+    prev_buf = container_of(prev, struct sscp_buf, rb);
+    prev_end = prev_buf->seq + (uint32_t)(prev_buf->len - sizeof(struct sscp_hdr));
+    return SEQ_GT(prev_end, sb->seq) && SEQ_GEQ(prev_end, end);
+}
+
 /*
-* Now we are segment, don't need to trim or others.
-*/
-static void sscp_process_data(struct sscp_stream *s, struct sscp_buf *sb)
+ * Now we are segment, don't need to trim or others.
+ */
+static void sscp_process_data(struct sscp_stream *ss, struct sscp_buf *sb)
 {
     struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
     uint32_t seq         = ntohl(sh->seq);
     uint32_t payload_len = ntohs(sh->len);
+    uint32_t end         = seq + payload_len;
+    int immediate;
 
     // zero-length segment, nothing to deliver
     if (payload_len == 0) {
-        sscp_buf_free(s, sb);
+        sscp_buf_free(ss, sb);
         return;
     }
 
     sb->seq = seq;
     sb->pkt_id = ntohl(sh->pkt_id);
-    uint32_t end = seq + payload_len;
-
-    // remove obsolete out-of-order segments already covered by rcv_nxt
-    {
-        struct rb_node *n = rb_first(&s->rcv_buf_q);
-        while (n) {
-            struct sscp_buf *b = container_of(n, struct sscp_buf, rb);
-            struct rb_node *next = rb_next(n);
-
-            uint32_t b_end = b->seq + (b->len - sizeof(struct sscp_hdr));
-            if (SEQ_LEQ(b_end, s->rcv_nxt)) {
-                rb_remove_node(&s->rcv_buf_q, &b->rb);
-                sscp_buf_free(s, b);
-                n = next;
-                continue;
-            }
-            break;
-        }
-    }
+    sscp_rcv_drop_obsolete(ss);
 
     // fully duplicate segment (already consumed)
-    if (SEQ_LEQ(end, s->rcv_nxt)) {
-        sscp_output_ack(s, sh);
-        sscp_buf_free(s, sb);
+    if (SEQ_LEQ(end, ss->rcv_nxt)) {
+        sscp_output_ack(ss, sh);
+        sscp_buf_free(ss, sb);
         return;
     }
 
     // in-order segment
-    if (SEQ_EQ(seq, s->rcv_nxt)) {
-        s->rcv_nxt += payload_len;
-        if (SEQ_GEQ(sb->pkt_id, s->rcv_pkt_nxt))
-            s->rcv_pkt_nxt = sb->pkt_id + 1U;
-        queue_enqueue(&s->rcv_data_q, &sb->list);
-        s->sb_cc += payload_len;
-        sscp_update_rcv_wnd(s);
-
-        // consume any buffered contiguous out-of-order segments
-        int filled_hole = 0;
-        for (;;) {
-            struct rb_node *n = rb_first(&s->rcv_buf_q);
-            if (!n)
-                break;
-
-            struct sscp_buf *b = container_of(n, struct sscp_buf, rb);
-            uint32_t b_seq  = b->seq;
-            uint32_t b_plen = b->len - sizeof(struct sscp_hdr);
-
-            if (!SEQ_EQ(b_seq, s->rcv_nxt))
-                break;
-
-            rb_remove_node(&s->rcv_buf_q, &b->rb);
-            queue_enqueue(&s->rcv_data_q, &b->list);
-            s->rcv_nxt += b_plen;
-            if (SEQ_GEQ(b->pkt_id, s->rcv_pkt_nxt))
-                s->rcv_pkt_nxt = b->pkt_id + 1U;
-            s->sb_cc += b_plen;
-            sscp_update_rcv_wnd(s);
-            filled_hole = 1;
-        }
-
-        sscp_schedule_ack(s, sh, filled_hole || payload_len < MSS);
+    if (SEQ_EQ(seq, ss->rcv_nxt)) {
+        sscp_rcv_deliver(ss, sb, payload_len);
+        immediate = sscp_rcv_drain_ooo(ss);
+        if (payload_len < MSS)
+            immediate = 1;
+        sscp_schedule_ack(ss, sh, immediate);
         return;
     }
 
-    // out-of-order segment: check duplicate before inserting
-    {
-        struct rb_node *pos = rb_first_greater(&s->rcv_buf_q, &sb->rb);
-        struct rb_node *prev = NULL;
-
-        if (pos)
-            prev = rb_prev(pos);
-        else
-            prev = rb_last(&s->rcv_buf_q);
-
-        // duplicate out-of-order segment
-        if (prev) {
-            struct sscp_buf *pb = container_of(prev, struct sscp_buf, rb);
-            uint32_t p_seq = pb->seq;
-            uint32_t p_end = p_seq + (pb->len - sizeof(struct sscp_hdr));
-
-            // full coverage: drop
-            if (SEQ_GT(p_end, seq) && SEQ_GEQ(p_end, end)) {
-                sscp_output_ack(s, sh);
-                sscp_buf_free(s, sb);
-                return;
-            }
-        }
+    // duplicate out-of-order segment: full coverage, drop
+    if (sscp_rcv_ooo_covered(ss, sb, end)) {
+        sscp_output_ack(ss, sh);
+        sscp_buf_free(ss, sb);
+        return;
     }
 
     // new out-of-order segment
     rb_node_init(&sb->rb);
-    rb_insert_node(&s->rcv_buf_q, &sb->rb);
-    sscp_output_ack(s, sh);
+    rb_insert_node(&ss->rcv_buf_q, &sb->rb);
+    sscp_output_ack(ss, sh);
 }
 
 /*
