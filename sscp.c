@@ -1876,7 +1876,7 @@ int sscp_connect(int fd, uint32_t cookie, const void *data, size_t len)
     uint32_t first_mss;
     int rc;
 
-    if (!ss || ss->state != SSCP_CLOSED || (len && !data))
+    if (!ss || ss->state != SSCP_CLOSED || ss->close_pending || (len && !data))
         return -1;
 
     ss->cookie = cookie;
@@ -2225,6 +2225,33 @@ static void sscp_est_handle_ack(struct sscp_stream *ss, struct sscp_buf *sb,
     ss->rtt_echo_pkt_id = 0;
 }
 
+/*
+ * Complete connection close without discarding unread receive data.
+ * If rcv_data_q still holds bytes, stop all timers and keep the stream
+ * alive in SSCP_CLOSED until sscp_recv() drains it or sscp_close() frees it.
+ */
+static void sscp_finish_close(struct sscp_stream *ss)
+{
+    ss->state = SSCP_CLOSED;
+    if (list_empty(&ss->rcv_data_q)) {
+        sscp_stream_free(ss);
+        return;
+    }
+
+    ss->close_pending = 1;
+    sscp_timer_delete(&ss->t_retrans);
+    sscp_timer_delete(&ss->t_persist);
+    sscp_timer_delete(&ss->t_pacing);
+    sscp_timer_delete(&ss->t_ack);
+    sscp_timer_delete(&ss->t_rack);
+    while (ss->rcv_buf_q.rb_node) {
+        struct rb_node *node = rb_first(&ss->rcv_buf_q);
+        struct sscp_buf *sb = container_of(node, struct sscp_buf, rb);
+        rb_remove_node(&ss->rcv_buf_q, node);
+        sscp_buf_free(ss, sb);
+    }
+}
+
 /* Process ACK/PING first to update send state immediately.
  * FIN consumes one sequence number and must be acknowledged reliably.
  * DATA is delivered or buffered according to rcv_nxt.
@@ -2254,10 +2281,8 @@ static void sscp_est_process(struct sscp_stream *ss,
         sscp_process_fin(ss, sh);
 
     sscp_buf_free(ss, sb);
-    if (ss->state == SSCP_LAST_ACK && !ss->t_retrans.active) {
-        ss->state = SSCP_CLOSED;
-        sscp_stream_free(ss);
-    }
+    if (ss->state == SSCP_LAST_ACK && !ss->t_retrans.active)
+        sscp_finish_close(ss);
 }
 
 static int sscp_accept_early(struct sscp_stream *ss, struct sscp_hdr *sh,
@@ -2372,6 +2397,10 @@ int sscp_input(void *ctx, void *buf, size_t len)
 
     switch (ss->state) {
     case SSCP_CLOSED:
+        if (ss->close_pending) {
+            sscp_buf_free(ss, sb);
+            break;
+        }
         sscp_accept_connect(ss, sb);
         break;
     case SSCP_SYN_SENT:
@@ -2463,6 +2492,11 @@ int sscp_recv(int fd, void *buf, size_t len)
 
     old_wnd = ss->rcv_wnd;
     sscp_update_rcv_wnd(ss);
+    if (ss->state == SSCP_CLOSED && ss->close_pending) {
+        if (list_empty(&ss->rcv_data_q))
+            sscp_stream_free(ss);
+        return (int)copied;
+    }
     if (old_wnd == 0 && ss->rcv_wnd > 0)
         sscp_output_ack(ss, NULL);
 
@@ -2473,7 +2507,9 @@ int sscp_is_closed(int fd)
 {
     struct sscp_stream *ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)fd);
 
-    return ss == NULL || ss->state == SSCP_CLOSED;
+    if (!ss)
+        return 1;
+    return ss->state == SSCP_CLOSED && list_empty(&ss->rcv_data_q);
 }
 
 /* Shared pacing work helper: converts predicted (w, next_w) into Q32 work. */
@@ -3450,7 +3486,7 @@ int sscp_set_cc(int fd, enum sscp_cc_id cc_id)
 {
     struct sscp_stream *ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)fd);
 
-    if (!ss || ss->state != SSCP_CLOSED)
+    if (!ss || ss->state != SSCP_CLOSED || ss->close_pending)
         return SSCP_ERR_GENERIC;
 
     return sscp_install_cc(ss, cc_id);

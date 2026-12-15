@@ -18,6 +18,49 @@ static int send_packet(void *user, const void *buf, size_t len)
     }
     return vnet_send(user, buf, len);
 }
+static void test_slow_reader_close(const unsigned char *data)
+{
+    const size_t size = 65536;
+    unsigned char buf[4096];
+    size_t received = 0;
+    struct vnet_endpoint ea = {0}, eb = {1};
+    struct sscp_transport_class ta = {.send = vnet_send, .user = &ea};
+    struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
+    struct sscp_stream *s, *r;
+    uint32_t settle;
+    int n;
+
+    vnet_init(10, 100, 0, 11);
+    s = sscp_stream_alloc(&ta, 3, 4);
+    r = sscp_stream_alloc(&tb, 4, 3);
+    assert(s && r);
+    assert(!sscp_connect(3, 0, NULL, 0));
+    while (s->state != SSCP_ESTABLISHED || r->state != SSCP_ESTABLISHED)
+        assert(sscp_now_time() < 13000U * SSCP_TICK_SCALE && !vnet_step());
+
+    assert(!sscp_send(3, (void *)data, size));
+    sscp_close(3);
+
+    /* Never call sscp_recv(4) while peer finishes sending, closes, and ACKs FIN. */
+    while (!sscp_is_closed(3))
+        assert(sscp_now_time() < 100000U * SSCP_TICK_SCALE && !vnet_step());
+    settle = sscp_now_time() + 100U * SSCP_TICK_SCALE;
+    while (sscp_now_time() < settle)
+        assert(!vnet_step());
+
+    assert(!sscp_is_closed(4));
+    while ((n = sscp_recv(4, buf, sizeof(buf))) > 0) {
+        assert(received + (size_t)n <= size);
+        assert(!memcmp(buf, data + received, (size_t)n));
+        received += (size_t)n;
+    }
+    assert(received == size);
+    assert(sscp_is_closed(4));
+    assert(sscp_recv(4, buf, sizeof(buf)) == -1);
+    vnet_free();
+    puts("PASS: slow reader drains unread data after peer close");
+}
+
 int main(void)
 {
     const size_t size = 1048576;
@@ -60,7 +103,9 @@ int main(void)
         }
     }
     assert(received == size && received_a == size && fin_seen);
-    free(data); vnet_free();
+    vnet_free();
     puts("PASS: close immediately after enqueue; all data acknowledged before FIN");
+    test_slow_reader_close(data);
+    free(data);
     return 0;
 }
