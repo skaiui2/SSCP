@@ -3,23 +3,30 @@
 > [!NOTE]
 > **Scope & Branch Attribution:** These real-world trans-Pacific WAN traces were collected for and evaluated against our cross-continental WAN development branch (`feat/sscp-relay-wan-v2`). The baseline `SSCP_CC_PROB` (`prob`) algorithm currently on `main` was **not** designed for trans-continental high-loss wireless WAN links — its numbers in `baseline.json` serve strictly as an unmodified `main` reference baseline for CI comparison.
 
-Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`1.04 MB` total across 10 curated 130–180 s slices harvested Dec 3–10, 2026) plus 5 synthetic policer / shallow-buffer / mixed-FCT / multi-flow checks, wired into GitHub Actions (`.github/workflows/wan-baseline.yml`).
+Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`1.54 MB` total across 17 curated 130–180 s slices harvested Dec 3–15, 2026) plus 5 synthetic policer / shallow-buffer / mixed-FCT / multi-flow checks, wired into GitHub Actions (`.github/workflows/wan-baseline.yml`).
 
-## Suite Contents (15 Cases)
+## Suite Contents (22 Cases)
 
-### 10 Curated Real-WAN Slices (`traces/`, `1.04 MB` total)
+### 17 Curated Real-WAN Slices (`traces/`, `1.54 MB` total)
 | Trace | Access | Key Characteristics |
 |---|---|---|
 | `R01_clean_5g.csv` | USB 5G | Clean overnight baseline (`0.0%` loss, `195 ms` RTT) |
 | `R19_phone_morning.csv` | Phone Hotspot | Clean morning wireless (`0.2%` loss, `243 ms` RTT) |
 | `R14_home_wifi_ripple.csv` | Home Wi-Fi | `3.7%` loss + `50 ms` ambient ripple + `8.3 s` micro-blackout |
 | `R24_subpoisson_7pct.csv` | Phone Hotspot | Steady `7.5%` sub-Poisson periodic dropper (`0.34x i.i.d.`) |
+| `R32_usb_subpoisson_7pct.csv` | USB 5G | Extreme sub-Poisson `8.1%` periodic dropper (`max_burst = 2`) |
 | `R26_peak_9pct.csv` | Phone Hotspot | Evening-peak `9.4%` sub-Poisson fast lane (`0.54x i.i.d.`) |
 | `R08_office_wifi_peak.csv` | Office Wi-Fi | Bursty `9.6%` peak loss + `8.9%` reordering |
 | `R07_usb_peak.csv` | USB 5G | `22:00` peak-hour hard-slot loss (`~8.5%`) |
 | `R17_2000_step_onset.csv` | USB 5G | Exact `20:00:00 CST` carrier step-onset (`+89 ms`, `0.3% → 47%`) |
 | `R21_2300_step_off.csv` | Phone Hotspot | Exact `23:00:00 CST` carrier step-off (`-92 ms`, `47% → 0.0%`) |
+| `R38_home_wifi_stepoff.csv` | Home Wi-Fi | `23:00` Home Wi-Fi step-off (`-93 ms`, `48% → 3%`, `165 ms` min) |
+| `R39_overnight_tier2_to_1.csv` | Home Wi-Fi | Overnight slow-bucket partial step-down (`-86 ms`, `58% → 33%`) |
+| `R40_predawn_lowjitter_21pct.csv` | Home Wi-Fi | Pre-dawn pure high-loss (`26.0%`) with razor-flat jitter (`13 ms` p95) |
 | `R25_usb_1s_bloat.csv` | USB 5G | Pure-delay `1.0–2.4 s` cellular bufferbloat (`0.05%` loss) |
+| `R43_office_wifi_ul_burst.csv` | Office 5G Wi-Fi | Shared corporate AP UL burst stalls (`5.1%` loss, `1.75 s` UL p95) |
+| `R44_office_wifi_iid14pct.csv` | Office 5G Wi-Fi | Pure i.i.d. Bernoulli `13.5%` DL loss (`158 ms` min, `5 ms` UL p95) |
+| `R46_office_wifi_peak10pct.csv` | Office 5G Wi-Fi | Evening-peak low-jitter fast lane (`10.1%` loss, `2.7 ms` UL p95) |
 
 ### 5 Safety & Concurrency Torture Checks
 - `P1_policer_1F_30M` & `P2_policer_2F_30M`: Zero-buffer token-bucket policer (`30 Mbps`, `180 ms`, `32 KB` burst)

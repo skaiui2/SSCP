@@ -3,7 +3,7 @@
 run_wan_baseline.py — Real-WAN Golden Dataset Benchmark & CI Regression Runner
 
 Zero external dependencies (Python 3 stdlib only).
-Compiles wan_bench.c directly against repo ../../sscp.c, executes the 15-case
+Compiles wan_bench.c directly against repo ../../sscp.c, executes the 22-case
 real-WAN + Policer + Mixed-FCT + 16-Flow suite in parallel, writes JSON/CSV/MD
 reports, and optionally compares against a saved baseline JSON.
 """
@@ -26,24 +26,31 @@ REPO = HERE.parent.parent
 TRACES = HERE / 'traces'
 
 SCENARIOS = [
-    # 10 real-world trans-Pacific WAN traces (100 Mbps, 120s)
-    {'id': 'R01_clean_5g',         'kind': 'single',    'trace': 'R01_clean_5g.csv',         'dur': 120, 'cap': 100, 'desc': 'Clean 5G (0.0% loss, 195ms)'},
-    {'id': 'R19_phone_morning',    'kind': 'single',    'trace': 'R19_phone_morning.csv',    'dur': 120, 'cap': 100, 'desc': 'Phone Hotspot Morning (0.2% loss)'},
-    {'id': 'R14_home_wifi_ripple', 'kind': 'single',    'trace': 'R14_home_wifi_ripple.csv', 'dur': 120, 'cap': 100, 'desc': 'Home WiFi 50ms Ripple + Blackout (3.7%)'},
-    {'id': 'R24_subpoisson_7pct',  'kind': 'single',    'trace': 'R24_subpoisson_7pct.csv',  'dur': 120, 'cap': 100, 'desc': 'Sub-Poisson 7.5% Dropper (0.34x iid)'},
-    {'id': 'R26_peak_9pct',        'kind': 'single',    'trace': 'R26_peak_9pct.csv',        'dur': 120, 'cap': 100, 'desc': 'Evening Peak 9.4% Fast Lane'},
-    {'id': 'R08_office_wifi_peak', 'kind': 'single',    'trace': 'R08_office_wifi_peak.csv', 'dur': 120, 'cap': 100, 'desc': 'Office WiFi Peak (9.6% bursty)'},
-    {'id': 'R07_usb_peak',         'kind': 'single',    'trace': 'R07_usb_peak.csv',         'dur': 120, 'cap': 100, 'desc': 'Home USB 5G Peak (22:00)'},
-    {'id': 'R17_2000_step_onset',  'kind': 'single',    'trace': 'R17_2000_step_onset.csv',  'dur': 130, 'cap': 100, 'desc': '20:00 Exact Step-Onset (+89ms, 0->47%)'},
-    {'id': 'R21_2300_step_off',    'kind': 'single',    'trace': 'R21_2300_step_off.csv',    'dur': 170, 'cap': 100, 'desc': '23:00 Exact Step-Off (-92ms, 47->0%)'},
-    {'id': 'R25_usb_1s_bloat',     'kind': 'single',    'trace': 'R25_usb_1s_bloat.csv',     'dur': 120, 'cap': 100, 'desc': 'Extreme 1.0-2.4s Cellular Bufferbloat'},
+    # 17 real-world trans-Pacific WAN traces (100 Mbps, 120-170s)
+    {'id': 'R01_clean_5g',               'kind': 'single',    'trace': 'R01_clean_5g.csv',               'dur': 120, 'cap': 100, 'desc': 'Clean 5G (0.0% loss, 195ms)'},
+    {'id': 'R19_phone_morning',          'kind': 'single',    'trace': 'R19_phone_morning.csv',          'dur': 120, 'cap': 100, 'desc': 'Phone Hotspot Morning (0.2% loss)'},
+    {'id': 'R14_home_wifi_ripple',       'kind': 'single',    'trace': 'R14_home_wifi_ripple.csv',       'dur': 120, 'cap': 100, 'desc': 'Home WiFi 50ms Ripple + Blackout (3.7%)'},
+    {'id': 'R24_subpoisson_7pct',        'kind': 'single',    'trace': 'R24_subpoisson_7pct.csv',        'dur': 120, 'cap': 100, 'desc': 'Sub-Poisson 7.5% Dropper (0.34x iid)'},
+    {'id': 'R32_usb_subpoisson_7pct',    'kind': 'single',    'trace': 'R32_usb_subpoisson_7pct.csv',    'dur': 120, 'cap': 100, 'desc': 'USB 5G Extreme Sub-Poisson 8.1% (maxB=2)'},
+    {'id': 'R26_peak_9pct',              'kind': 'single',    'trace': 'R26_peak_9pct.csv',              'dur': 120, 'cap': 100, 'desc': 'Evening Peak 9.4% Fast Lane'},
+    {'id': 'R08_office_wifi_peak',       'kind': 'single',    'trace': 'R08_office_wifi_peak.csv',       'dur': 120, 'cap': 100, 'desc': 'Office WiFi Peak (9.6% bursty)'},
+    {'id': 'R07_usb_peak',               'kind': 'single',    'trace': 'R07_usb_peak.csv',               'dur': 120, 'cap': 100, 'desc': 'Home USB 5G Peak (22:00)'},
+    {'id': 'R17_2000_step_onset',        'kind': 'single',    'trace': 'R17_2000_step_onset.csv',        'dur': 130, 'cap': 100, 'desc': '20:00 Exact Step-Onset (+89ms, 0->47%)'},
+    {'id': 'R21_2300_step_off',          'kind': 'single',    'trace': 'R21_2300_step_off.csv',          'dur': 170, 'cap': 100, 'desc': '23:00 Exact Step-Off (-92ms, 47->0%)'},
+    {'id': 'R38_home_wifi_stepoff',      'kind': 'single',    'trace': 'R38_home_wifi_stepoff.csv',      'dur': 170, 'cap': 100, 'desc': 'Home WiFi 23:00 Step-Off (-93ms, 48->3%)'},
+    {'id': 'R39_overnight_tier2_to_1',   'kind': 'single',    'trace': 'R39_overnight_tier2_to_1.csv',   'dur': 170, 'cap': 100, 'desc': 'Overnight SlowBucket Step-Down (58->33%)'},
+    {'id': 'R40_predawn_lowjitter_21pct','kind': 'single',    'trace': 'R40_predawn_lowjitter_21pct.csv','dur': 120, 'cap': 100, 'desc': 'Pre-Dawn Low-Jitter Pure Loss (26.0%)'},
+    {'id': 'R25_usb_1s_bloat',           'kind': 'single',    'trace': 'R25_usb_1s_bloat.csv',           'dur': 120, 'cap': 100, 'desc': 'Extreme 1.0-2.4s Cellular Bufferbloat'},
+    {'id': 'R43_office_wifi_ul_burst',   'kind': 'single',    'trace': 'R43_office_wifi_ul_burst.csv',   'dur': 120, 'cap': 100, 'desc': 'Office 5G WiFi UL Burst Stalls (5.1%, 1.75s)'},
+    {'id': 'R44_office_wifi_iid14pct',   'kind': 'single',    'trace': 'R44_office_wifi_iid14pct.csv',   'dur': 120, 'cap': 100, 'desc': 'Office 5G WiFi Pure i.i.d. 13.5% DL'},
+    {'id': 'R46_office_wifi_peak10pct',  'kind': 'single',    'trace': 'R46_office_wifi_peak10pct.csv',  'dur': 120, 'cap': 100, 'desc': 'Office 5G WiFi Peak Low-Jitter (10.1%)'},
     # 3 synthetic policer / shallow-buffer safety checks
-    {'id': 'P1_policer_1F_30M',    'kind': 'policer',   'nflows': 1, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 1F 30M'},
-    {'id': 'P2_policer_2F_30M',    'kind': 'policer',   'nflows': 2, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 2F 30M'},
-    {'id': 'S1_shallow_8ms_2F',    'kind': 'shallow',   'nflows': 2, 'dur': 90, 'cap': 50, 'rtt': 180, 'maxq': 8,   'desc': 'Shallow 8ms Drop-Tail 2F 50M'},
+    {'id': 'P1_policer_1F_30M',          'kind': 'policer',   'nflows': 1, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 1F 30M'},
+    {'id': 'P2_policer_2F_30M',          'kind': 'policer',   'nflows': 2, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 2F 30M'},
+    {'id': 'S1_shallow_8ms_2F',          'kind': 'shallow',   'nflows': 2, 'dur': 90, 'cap': 50, 'rtt': 180, 'maxq': 8,   'desc': 'Shallow 8ms Drop-Tail 2F 50M'},
     # 2 multi-flow / mixed-FCT real-trace stress checks
-    {'id': 'M1_mixed_fct_R14',     'kind': 'mixed',     'trace': 'R14_home_wifi_ripple.csv', 'dur': 120, 'cap': 100, 'desc': 'Mixed 8 Long + 50x256KiB Short (R14)'},
-    {'id': 'M2_16f_conv_R14',      'kind': 'multiflow', 'trace': 'R14_home_wifi_ripple.csv', 'nflows': 16, 'dur': 110, 'cap': 150, 'desc': '16-Flow Staggered Convergence (R14)'},
+    {'id': 'M1_mixed_fct_R14',           'kind': 'mixed',     'trace': 'R14_home_wifi_ripple.csv', 'dur': 120, 'cap': 100, 'desc': 'Mixed 8 Long + 50x256KiB Short (R14)'},
+    {'id': 'M2_16f_conv_R14',            'kind': 'multiflow', 'trace': 'R14_home_wifi_ripple.csv', 'nflows': 16, 'dur': 110, 'cap': 150, 'desc': '16-Flow Staggered Convergence (R14)'},
 ]
 
 
