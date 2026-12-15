@@ -2801,12 +2801,9 @@ static void sscp_prob_on_sample(struct sscp_stream *ss, uint32_t tx_inflight)
 
     now = sscp_now_time();
     if (pc->adapt_next_ts == 0) {
-        uint32_t offset = ss->rtt_base * 15U;
-
         win_ticks = ss->rtt_base * SSCP_PROB_UPD_RTTS;
-        if (win_ticks > 0U)
-            offset += random32() % win_ticks;
-        pc->adapt_next_ts = now + offset;
+        win_ticks = max(win_ticks, SSCP_TICK_SCALE);
+        pc->adapt_next_ts = now + win_ticks;
     }
 
     f_mss = (double)tx_inflight / (double)MSS;
