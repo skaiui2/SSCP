@@ -45,6 +45,9 @@ struct sscp_timer {
 #ifndef SSCP_RTT_BASE_EXPIRE_MS
 #define SSCP_RTT_BASE_EXPIRE_MS (10000U * (SSCP_TICK_SCALE))
 #endif
+#ifndef SSCP_RTT_SAMPLE_MAX
+#define SSCP_RTT_SAMPLE_MAX (30000U * (SSCP_TICK_SCALE))
+#endif
 #define RETRANS_RECO_MAX 1
 #define RETRANS_GAP_MAX  4
 #define SSCP_SACK_MAX_WORDS 64U

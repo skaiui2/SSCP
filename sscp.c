@@ -2172,6 +2172,9 @@ static void sscp_ack_rtt_sample(struct sscp_stream *ss, const struct sscp_hdr *s
     sample = 1U;
     if (SEQ_GT(now, time_val))
         sample = now - time_val;
+    /* Discard absurd samples (e.g., OS sleep/suspend clock jumps). */
+    if (sample > SSCP_RTT_SAMPLE_MAX)
+        return;
 
     ss->rtt_sample = sample;
     ss->rtt_updated = 1;
