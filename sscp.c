@@ -1406,17 +1406,20 @@ static void sscp_rack_arm_timer(struct sscp_stream *ss, uint32_t delay)
         sscp_timer_create(&ss->t_rack, sscp_timer_rack_cb, ss, delay);
 }
 
+/* RFC 8985 Sec 7.3: PTO margin at least min_rtt/4 to avoid spurious retries. */
 static uint32_t sscp_rack_pto(const struct sscp_stream *ss)
 {
+    uint32_t min_rtt = ss->rtt_base ? ss->rtt_base : ss->srtt;
+    uint32_t margin;
+    uint32_t jit;
     uint32_t pto;
-    uint32_t lo;
     uint32_t hi = ss->rto + SSCP_ACK_DELAY_MS;
 
     if (ss->srtt == 0U)
         return hi;
-    lo = ss->srtt + SSCP_ACK_DELAY_MS;
-    pto = ss->srtt + (ss->rttvar << 1) + SSCP_ACK_DELAY_MS;
-    pto = max(pto, lo);
+    jit = (ss->rttvar << 1) + SSCP_ACK_DELAY_MS;
+    margin = max(min_rtt >> 2, jit);
+    pto = ss->srtt + margin;
     return min(pto, hi);
 }
 
