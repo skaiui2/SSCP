@@ -12,7 +12,7 @@ static int sscp_enqueue(struct sscp_stream *ss, const void *buf, size_t len, uin
 static void sscp_pacing_timer_cb(void *arg);
 static void sscp_pacing_send_due(struct sscp_stream *ss);
 static int sscp_install_cc(struct sscp_stream *ss,enum sscp_cc_id cc_id);
-static void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb);
+static int sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb);
 static void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh);
 
 extern uint32_t sscp_now_time(void);
@@ -719,10 +719,11 @@ static int sscp_retransmit(struct sscp_stream *ss)
         if (sb->sacked)
             continue;
 
+        if (sscp_output_data(ss, sb) < 0)
+            break;
         sb->retransmitted = 1;
         sb->tx_inflight = 0;
         ss->rtx_cnt++;
-        sscp_output_data(ss, sb);
         sent++;
 
         if (sent >= max_frags)
@@ -1486,11 +1487,14 @@ static int sscp_rack_detect_loss(struct sscp_stream *ss)
 
         if (SEQ_GEQ(now, expire)) {
             if (sent < RETRANS_GAP_MAX) {
+                if (sscp_output_data(ss, sb) < 0) {
+                    min_rem = SSCP_TICK_SCALE;
+                    break;
+                }
                 sscp_enter_recovery(ss);
                 sb->retransmitted = 1;
                 sb->tx_inflight = 0;
                 ss->rtx_cnt++;
-                sscp_output_data(ss, sb);
                 sent++;
             }
             continue;
@@ -1582,11 +1586,15 @@ static void sscp_tlp_probe(struct sscp_stream *ss)
         return;
     }
 
+    if (sscp_output_data(ss, tail) < 0) {
+        sscp_rack_arm_timer(ss, SSCP_TICK_SCALE);
+        return;
+    }
+
     ss->tlp_sent = 1;
     tail->retransmitted = 1;
     tail->tx_inflight = 0;
     ss->rtx_cnt++;
-    sscp_output_data(ss, tail);
 }
 
 static void sscp_timer_rack_cb(void *arg)
@@ -1753,20 +1761,12 @@ static void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh)
  * Fragments may start at any offset, so we must assemble [hdr][payload].
  * sb->data is persistent state and must not be modified in-place.
  */
-static void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
+static int sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
 {
     struct sscp_hdr *hdr = (struct sscp_hdr *)sb->data;
     uint32_t now = sscp_now_time();
     uint32_t flight;
-
-    if (!sb->retransmitted && sb->tx_inflight == 0U) {
-        flight = 0;
-        if (SEQ_GT(ss->snd_nxt, ss->snd_una))
-            flight = ss->snd_nxt - ss->snd_una;
-        sb->tx_inflight = flight + SSCP_BUF_PLEN(sb);
-    }
-
-    sb->last_tx_time = now;
+    int rc;
 
     hdr->seq    = htonl(sb->seq);
     hdr->ack    = htonl(ss->rcv_nxt);
@@ -1782,10 +1782,21 @@ static void sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
 
     sscp_debug_dump_tx("DATA", sb->data, sb->len);
     sscp_dump_hdr(ss, "DATA", hdr);
-    ss->st_class->send(ss->st_class->user, sb->data, sb->len);
+    rc = ss->st_class->send(ss->st_class->user, sb->data, sb->len);
+    if (rc < 0)
+        return -1;
 
+    if (!sb->retransmitted && sb->tx_inflight == 0U) {
+        flight = 0;
+        if (SEQ_GT(ss->snd_nxt, ss->snd_una))
+            flight = ss->snd_nxt - ss->snd_una;
+        sb->tx_inflight = flight + SSCP_BUF_PLEN(sb);
+    }
+
+    sb->last_tx_time = now;
     ss->packet_count++;
     ss->packet_bytes += SSCP_BUF_PLEN(sb);
+    return 0;
 }
 
 static uint64_t sscp_pacing_time(struct sscp_stream *ss, uint32_t frag_len)
@@ -1921,7 +1932,10 @@ static void sscp_pacing_send_due(struct sscp_stream *ss)
 
         frag_len = SSCP_BUF_PLEN(sb);
         end_seq = sb->seq + frag_len;
-        sscp_output_data(ss, sb);
+        if (sscp_output_data(ss, sb) < 0) {
+            sb->sent_time = (uint64_t)(now + SSCP_TICK_SCALE) << SSCP_PACING_SHIFT;
+            break;
+        }
 
         if (SEQ_GT(end_seq, ss->snd_nxt))
             ss->snd_nxt = end_seq;

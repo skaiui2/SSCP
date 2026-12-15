@@ -52,8 +52,9 @@ static int g_rexdrop_drops;
 static int g_rexdrop_target_tx;
 static int g_rexdrop_pre_rto_rexmits;
 
-/* Test C: unit test packet counter */
+/* Test C / G: unit test packet counter and transient send failures */
 static int g_unit_tx_count;
+static int g_unit_fail_left;
 
 /* Test D: scattered multi-hole SACK across > 128 packets */
 #define MULTI_DROP_COUNT 8
@@ -203,6 +204,10 @@ static int unit_send(void *user, const void *buf, size_t len)
 {
     const struct sscp_hdr *h = buf;
     (void)user;
+    if (g_unit_fail_left > 0) {
+        --g_unit_fail_left;
+        return -1;
+    }
     if (len >= sizeof(*h) && (h->flags & SSCP_FLAG_DATA))
         ++g_unit_tx_count;
     return (int)len;
@@ -226,6 +231,7 @@ static void reset_counters(int mode)
     g_rexdrop_target_tx = 0;
     g_rexdrop_pre_rto_rexmits = 0;
     g_unit_tx_count = 0;
+    g_unit_fail_left = 0;
     g_multi_tx_pkts = 0;
     g_multi_dropped = 0;
     memset(g_multi_drop_seqs, 0, sizeof(g_multi_drop_seqs));
@@ -413,6 +419,7 @@ static int run_unit_timer_guard_test(void)
     expire0 = ss->t_retrans.expire;
     una = ss->snd_una;
     g_unit_tx_count = 0;
+    g_unit_fail_left = 0;
 
     for (n = ss->snd_q.next; n != &ss->snd_q; n = n->next) {
         struct sscp_buf *sb = container_of(n, struct sscp_buf, list);
@@ -657,6 +664,55 @@ static int run_reorder_no_loss_test(void)
     return ok && check_clean_state("TestF");
 }
 
+static int run_send_failure_retry_test(void)
+{
+    struct sscp_transport_class tc = {.send = unit_send, .user = NULL};
+    struct sscp_stream *ss;
+    unsigned char payload[2 * MSS];
+    int i;
+    int ok;
+
+    reset_counters(7);
+    vnet_init(10, 100, 0, 7);
+    ss = sscp_stream_alloc(&tc, 13, 14);
+    assert(ss != NULL);
+    assert(sscp_set_cc(13, SSCP_CC_AIMD) == 0);
+
+    ss->state = SSCP_ESTABLISHED;
+    ss->cwnd = 16U * MSS;
+    ss->snd_wnd = 65535U;
+    ss->srtt = 20U * SSCP_TICK_SCALE;
+    ss->rto = 200U * SSCP_TICK_SCALE;
+
+    g_unit_fail_left = 2;
+    memset(payload, 0x3c, sizeof(payload));
+    assert(sscp_send(13, payload, sizeof(payload)) == 0);
+
+    /* First send failed: snd_nxt and counters must not advance, pacing timer armed. */
+    assert(g_unit_tx_count == 0);
+    assert(ss->packet_count == 0);
+    assert(ss->snd_nxt == ss->snd_una);
+    assert(ss->pacing_next != NULL);
+    assert(ss->t_pacing.active);
+
+    for (i = 0; i < 20 * (int)SSCP_TICK_SCALE; ++i)
+        assert(vnet_step() == 0);
+
+    /* After transient failures clear, pacing retries and sends both segments cleanly. */
+    assert(g_unit_fail_left == 0);
+    assert(g_unit_tx_count == 2);
+    assert(ss->packet_count == 2);
+    assert(ss->snd_nxt - ss->snd_una == 2U * MSS);
+    assert(ss->pacing_next == NULL);
+
+    sscp_stream_free(ss);
+    vnet_free();
+
+    ok = check_clean_state("TestG");
+    printf("TestG(send_failure_retry): ok=%d\n", ok);
+    return ok;
+}
+
 int main(void)
 {
     int ok = 1;
@@ -669,6 +725,7 @@ int main(void)
     if (!run_multi_hole_sack_test()) ok = 0;
     if (!run_tail_loss_probe_test()) ok = 0;
     if (!run_reorder_no_loss_test()) ok = 0;
+    if (!run_send_failure_retry_test()) ok = 0;
 
     printf("case_recovery: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
