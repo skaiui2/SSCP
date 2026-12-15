@@ -30,8 +30,10 @@ extern uint32_t sscp_now_time(void);
 static int g_test_mode;
 static struct transfer g_a, g_b;
 static void (*g_orig_timeout[2])(struct sscp_stream *);
+static void (*g_orig_loss[2])(struct sscp_stream *);
 static struct sscp_cc_ops g_wrap_ops[2];
 static uint64_t g_timeouts[2];
+static uint64_t g_loss_calls[2];
 static uint64_t g_retrans_packets;
 static uint32_t g_highest_seq[2];
 static int g_data_seen[2];
@@ -69,11 +71,29 @@ static uint64_t g_sack_ack_pkts;
 static uint32_t g_tlp_tx_pkts;
 static int g_tlp_dropped;
 
+/* Test F: transient packet reordering must not trigger loss or cwnd cut */
+static uint32_t g_reorder_tx_pkts;
+static int g_reorder_pending;
+static int g_reorder_delayed;
+static uint32_t g_reorder_due;
+static size_t g_reorder_len;
+static uint8_t g_reorder_pkt[MTU];
+
 static void count_timeout(struct sscp_stream *ss)
 {
-    unsigned idx = (ss->src_fd == 1 || ss->src_fd == 3 || ss->src_fd == 7 || ss->src_fd == 9) ? 0U : 1U;
+    unsigned idx = (ss->src_fd == 1 || ss->src_fd == 3 || ss->src_fd == 7 ||
+                    ss->src_fd == 9 || ss->src_fd == 11) ? 0U : 1U;
     ++g_timeouts[idx];
     g_orig_timeout[idx](ss);
+}
+
+static void count_loss(struct sscp_stream *ss)
+{
+    unsigned idx = (ss->src_fd == 1 || ss->src_fd == 3 || ss->src_fd == 7 ||
+                    ss->src_fd == 9 || ss->src_fd == 11) ? 0U : 1U;
+    ++g_loss_calls[idx];
+    if (g_orig_loss[idx])
+        g_orig_loss[idx](ss);
 }
 
 static void observe_recovery(unsigned direction, int event, const void *buf, size_t len, uint32_t now)
@@ -164,6 +184,16 @@ static int send_a_filtered(void *user, const void *buf, size_t len)
                 g_tlp_dropped = 1;
                 return (int)len;
             }
+        } else if (g_test_mode == 6) {
+            ++g_reorder_tx_pkts;
+            if (!g_reorder_delayed && g_reorder_tx_pkts == 20 && len <= sizeof(g_reorder_pkt)) {
+                g_reorder_delayed = 1;
+                g_reorder_pending = 1;
+                g_reorder_len = len;
+                g_reorder_due = sscp_now_time() + 6U * SSCP_TICK_SCALE;
+                memcpy(g_reorder_pkt, buf, len);
+                return (int)len;
+            }
         }
     }
     return vnet_send(user, buf, len);
@@ -182,6 +212,7 @@ static void reset_counters(int mode)
 {
     g_test_mode = mode;
     g_timeouts[0] = g_timeouts[1] = 0;
+    g_loss_calls[0] = g_loss_calls[1] = 0;
     g_retrans_packets = 0;
     g_highest_seq[0] = g_highest_seq[1] = 0;
     g_data_seen[0] = g_data_seen[1] = 0;
@@ -203,6 +234,11 @@ static void reset_counters(int mode)
     g_sack_ack_pkts = 0;
     g_tlp_tx_pkts = 0;
     g_tlp_dropped = 0;
+    g_reorder_tx_pkts = 0;
+    g_reorder_pending = 0;
+    g_reorder_delayed = 0;
+    g_reorder_due = 0;
+    g_reorder_len = 0;
 }
 
 static int check_clean_state(const char *tag)
@@ -391,15 +427,17 @@ static int run_unit_timer_guard_test(void)
     for (i = 0; i < 20 * (int)SSCP_TICK_SCALE; ++i)
         assert(vnet_step() == 0);
 
-    /* Case 1: SACK over hole where all segments are already retransmitted -> 0 sent, no timer reset. */
+    /* Case 1: SACK over hole where all segments are already retransmitted -> 0 sent, recovery deferred, no timer reset. */
     sscp_process_ack(ss, &sack_buf, una, 65535U);
     assert(g_unit_tx_count == 0);
-    assert(ss->fr_active == 1);
+    assert(ss->fr_active == 0);
+    assert(ss->t_rack.active);
     assert(ss->sacked_bytes == MSS);
     assert(ss->t_retrans.active);
     assert(ss->t_retrans.expire == expire0);
 
     /* Case 2: plain dupACK train while fr_active == 1 does not re-enter even with un-retransmitted segments. */
+    ss->fr_active = 1;
     for (n = ss->snd_q.next; n != &ss->snd_q; n = n->next) {
         struct sscp_buf *sb = container_of(n, struct sscp_buf, list);
         sb->retransmitted = 0;
@@ -554,6 +592,71 @@ static int run_tail_loss_probe_test(void)
     return ok && check_clean_state("TestE");
 }
 
+static int run_reorder_no_loss_test(void)
+{
+    const uint64_t total = 131072;
+    struct vnet_endpoint ea = {0}, eb = {1};
+    struct sscp_transport_class ta = {.send = send_a_filtered, .user = &ea};
+    struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
+    uint64_t steps = 0;
+    int saw_reord = 0;
+    int ok = 0;
+
+    reset_counters(6);
+    vnet_init(25, 100, 0, 6);
+    vnet_observe(observe_recovery);
+    if (transfer_init(&g_b, &tb, 12, 11, 0, total, SSCP_CC_AIMD) ||
+        transfer_init(&g_a, &ta, 11, 12, 1, total, SSCP_CC_AIMD))
+        return 0;
+    vnet_attach(&g_a, &g_b);
+
+    g_wrap_ops[0] = *g_a.stream->cc_ops;
+    g_wrap_ops[1] = *g_b.stream->cc_ops;
+    g_orig_timeout[0] = g_wrap_ops[0].on_timeout;
+    g_orig_timeout[1] = g_wrap_ops[1].on_timeout;
+    g_orig_loss[0] = g_wrap_ops[0].on_loss;
+    g_orig_loss[1] = g_wrap_ops[1].on_loss;
+    g_wrap_ops[0].on_timeout = count_timeout;
+    g_wrap_ops[1].on_timeout = count_timeout;
+    g_wrap_ops[0].on_loss = count_loss;
+    g_wrap_ops[1].on_loss = count_loss;
+    g_a.stream->cc_ops = &g_wrap_ops[0];
+    g_b.stream->cc_ops = &g_wrap_ops[1];
+
+    while (steps < (uint64_t)20000U * SSCP_TICK_SCALE) {
+        struct sscp_stream *live_a;
+        ++steps;
+        if (g_reorder_pending && SEQ_GEQ(sscp_now_time(), g_reorder_due)) {
+            g_reorder_pending = 0;
+            vnet_send(&ea, g_reorder_pkt, g_reorder_len);
+        }
+        if (vnet_step() || transfer_step(&g_a) || transfer_step(&g_b))
+            break;
+        live_a = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)11);
+        if (live_a && live_a->rack_reord)
+            saw_reord = 1;
+        if (g_a.done && g_b.done) {
+            ok = 1;
+            break;
+        }
+    }
+
+    ok = ok && g_a.sent == total && g_b.received == total &&
+         g_a.hash == g_b.hash && g_a.peer_hash == g_a.hash &&
+         g_reorder_delayed == 1 && g_sack_ack_pkts >= 1 &&
+         saw_reord == 1 && g_loss_calls[0] == 0 &&
+         g_timeouts[0] == 0 && g_timeouts[1] == 0;
+
+    printf("TestF(reorder_no_loss): ok=%d delayed=%d sack=%" PRIu64 " reord=%d on_loss=%" PRIu64 " timeouts=%" PRIu64 "/%" PRIu64 "\n",
+           ok, g_reorder_delayed, g_sack_ack_pkts, saw_reord, g_loss_calls[0],
+           g_timeouts[0], g_timeouts[1]);
+
+    transfer_cleanup(&g_a);
+    transfer_cleanup(&g_b);
+    vnet_free();
+    return ok && check_clean_state("TestF");
+}
+
 int main(void)
 {
     int ok = 1;
@@ -565,6 +668,7 @@ int main(void)
     if (!run_unit_timer_guard_test()) ok = 0;
     if (!run_multi_hole_sack_test()) ok = 0;
     if (!run_tail_loss_probe_test()) ok = 0;
+    if (!run_reorder_no_loss_test()) ok = 0;
 
     printf("case_recovery: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

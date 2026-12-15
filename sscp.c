@@ -1344,8 +1344,8 @@ static void sscp_sack_mark(struct sscp_stream *ss, uint32_t base_id,
     }
 }
 
-static void sscp_handle_sack(struct sscp_stream *ss,
-                             const struct sscp_buf *sb_ack)
+static int sscp_handle_sack(struct sscp_stream *ss,
+                            const struct sscp_buf *sb_ack)
 {
     uint32_t map[SSCP_SACK_MAX_WORDS];
     uint32_t base_id;
@@ -1355,20 +1355,20 @@ static void sscp_handle_sack(struct sscp_stream *ss,
     struct sscp_buf *head;
 
     if (list_empty(&ss->snd_q))
-        return;
+        return 0;
     if (!sscp_sack_decode(sb_ack, &base_id, &map_words, map))
-        return;
+        return 0;
 
     map_bits = map_words * BITMAP_WORD_BITS;
     if (!sscp_sack_highest_id(ss, base_id, map_bits, map, &highest_id))
-        return;
+        return 0;
 
     head = container_of(ss->snd_q.next, struct sscp_buf, list);
     if (SEQ_LT(highest_id, head->pkt_id))
-        return;
+        return 0;
 
-    sscp_enter_recovery(ss);
     sscp_sack_mark(ss, base_id, map_bits, map, highest_id);
+    return 1;
 }
 
 static void sscp_exit_recovery(struct sscp_stream *ss, uint32_t ack)
@@ -1657,6 +1657,7 @@ static void sscp_process_ack(struct sscp_stream *ss,
 {
     uint32_t old_una;
     uint32_t acked;
+    int has_sack;
     int rexmit_sent;
 
     if (SEQ_LT(ack, ss->snd_una) || SEQ_GT(ack, ss->snd_nxt))
@@ -1678,7 +1679,7 @@ static void sscp_process_ack(struct sscp_stream *ss,
         ss->rto_recovery++;
 
     sscp_snd_buf_free(ss, ack);
-    sscp_handle_sack(ss, sb_ack);
+    has_sack = sscp_handle_sack(ss, sb_ack);
     rexmit_sent = sscp_rack_detect_loss(ss);
 
     // New data ACKed
@@ -1690,8 +1691,9 @@ static void sscp_process_ack(struct sscp_stream *ss,
         goto out;
     }
 
-    // No new ACK: dupACK path
-    rexmit_sent += sscp_handle_dupack(ss);
+    // No new ACK: SACKed holes are owned by RACK; plain dupACK uses 3-dupACK.
+    if (!has_sack)
+        rexmit_sent += sscp_handle_dupack(ss);
     if (rexmit_sent > 0)
         sscp_retrans_timer_reset(ss);
 
