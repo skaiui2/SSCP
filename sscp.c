@@ -342,6 +342,7 @@ static void sscp_timer_retrans_cb(void *arg)
     sscp_timer_delete(&ss->t_rack);
     ss->dup_acks = 0;
     ss->fr_active = 0;
+    ss->tlp_sent = 0;
     ss->recover_seq = 0;
     ss->pacing_gain_q16 = SSCP_GAIN_ONE_Q16;
     ss->pacing_next_tick = sscp_now_time();
@@ -1504,6 +1505,90 @@ static int sscp_rack_detect_loss(struct sscp_stream *ss)
     return sent;
 }
 
+/* Highest-sequence already-transmitted unsacked segment for TLP. */
+static struct sscp_buf *sscp_tlp_tail(struct sscp_stream *ss)
+{
+    struct list_node *node;
+    struct sscp_buf *sb;
+
+    if (list_empty(&ss->snd_q))
+        return NULL;
+
+    node = ss->snd_q.prev;
+    if (ss->schedule_next != NULL)
+        node = ss->schedule_next->list.prev;
+
+    while (node != &ss->snd_q) {
+        sb = container_of(node, struct sscp_buf, list);
+        if (SEQ_LT(sb->seq, ss->snd_nxt) && !sb->sacked)
+            return sb;
+        node = node->prev;
+    }
+    return NULL;
+}
+
+/* RFC 8985 Sec 7.3: arm tail loss probe on t_rack when idle waiting for ACKs. */
+static void sscp_tlp_arm(struct sscp_stream *ss)
+{
+    struct sscp_buf *tail;
+    uint32_t now;
+    uint32_t pto;
+    uint32_t expire;
+    uint32_t delay;
+
+    if (ss->state != SSCP_ESTABLISHED || ss->t_rack.active ||
+        ss->fr_active || ss->tlp_sent || ss->timeout_count != 0U ||
+        ss->pacing_next != NULL)
+        return;
+    if (ss->snd_una == ss->snd_nxt || ss->srtt == 0U || !ss->t_retrans.active)
+        return;
+
+    tail = sscp_tlp_tail(ss);
+    if (!tail)
+        return;
+
+    now = sscp_now_time();
+    pto = max(sscp_rack_pto(ss), 10U * SSCP_TICK_SCALE);
+    expire = tail->last_tx_time + pto;
+    if (!SEQ_LT(expire, ss->t_retrans.expire))
+        return;
+
+    delay = SSCP_TICK_SCALE;
+    if (SEQ_GT(expire, now))
+        delay = expire - now;
+    sscp_rack_arm_timer(ss, delay);
+}
+
+static void sscp_tlp_probe(struct sscp_stream *ss)
+{
+    struct sscp_buf *tail;
+    uint32_t now;
+    uint32_t pto;
+    uint32_t expire;
+
+    if (ss->fr_active || ss->tlp_sent || ss->timeout_count != 0U ||
+        ss->pacing_next != NULL || ss->snd_una == ss->snd_nxt)
+        return;
+
+    tail = sscp_tlp_tail(ss);
+    if (!tail)
+        return;
+
+    now = sscp_now_time();
+    pto = max(sscp_rack_pto(ss), 10U * SSCP_TICK_SCALE);
+    expire = tail->last_tx_time + pto;
+    if (SEQ_LT(now, expire)) {
+        sscp_tlp_arm(ss);
+        return;
+    }
+
+    ss->tlp_sent = 1;
+    tail->retransmitted = 1;
+    tail->tx_inflight = 0;
+    ss->rtx_cnt++;
+    sscp_output_data(ss, tail);
+}
+
 static void sscp_timer_rack_cb(void *arg)
 {
     struct sscp_stream *ss = arg;
@@ -1513,8 +1598,12 @@ static void sscp_timer_rack_cb(void *arg)
         return;
 
     sent = sscp_rack_detect_loss(ss);
-    if (sent > 0)
+    if (sent > 0) {
         sscp_retrans_timer_reset(ss);
+        return;
+    }
+    if (!ss->t_rack.active)
+        sscp_tlp_probe(ss);
 }
 
 static void sscp_pacing_update_gain(struct sscp_stream *ss)
@@ -1596,6 +1685,7 @@ static void sscp_process_ack(struct sscp_stream *ss,
     if (SEQ_GT(ss->snd_una, old_una)) {
         ss->timeout_count = 0;
         ss->dup_acks = 0;
+        ss->tlp_sent = 0;
         sscp_retrans_timer_reset(ss);
         goto out;
     }
@@ -1606,10 +1696,12 @@ static void sscp_process_ack(struct sscp_stream *ss,
         sscp_retrans_timer_reset(ss);
 
 out:
-    if (!list_empty(&ss->snd_q))
+    if (!list_empty(&ss->snd_q)) {
         sscp_output(ss);
-    else if (ss->close_pending)
+        sscp_tlp_arm(ss);
+    } else if (ss->close_pending) {
         sscp_send_fin(ss);
+    }
 }
 
 /*
@@ -1842,8 +1934,12 @@ static void sscp_pacing_send_due(struct sscp_stream *ss)
         sent_any = 1;
     }
 
-    if (sent_any && !ss->t_retrans.active && ss->snd_una != ss->snd_nxt)
-        sscp_timer_create(&ss->t_retrans, sscp_timer_retrans_cb, ss, ss->rto);
+    if (sent_any) {
+        ss->tlp_sent = 0;
+        if (!ss->t_retrans.active && ss->snd_una != ss->snd_nxt)
+            sscp_timer_create(&ss->t_retrans, sscp_timer_retrans_cb, ss, ss->rto);
+        sscp_tlp_arm(ss);
+    }
 }
 
 static void sscp_pacing_timer_cb(void *arg)

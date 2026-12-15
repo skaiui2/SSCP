@@ -65,9 +65,13 @@ static uint64_t g_data_sack_flag;
 static uint64_t g_plain_ack_30b;
 static uint64_t g_sack_ack_pkts;
 
+/* Test E: first-transmission tail loss recovered by TLP without RTO */
+static uint32_t g_tlp_tx_pkts;
+static int g_tlp_dropped;
+
 static void count_timeout(struct sscp_stream *ss)
 {
-    unsigned idx = (ss->src_fd == 1 || ss->src_fd == 3 || ss->src_fd == 7) ? 0U : 1U;
+    unsigned idx = (ss->src_fd == 1 || ss->src_fd == 3 || ss->src_fd == 7 || ss->src_fd == 9) ? 0U : 1U;
     ++g_timeouts[idx];
     g_orig_timeout[idx](ss);
 }
@@ -154,6 +158,12 @@ static int send_a_filtered(void *user, const void *buf, size_t len)
                 g_multi_drop_seqs[g_multi_dropped++] = seq;
                 return (int)len;
             }
+        } else if (g_test_mode == 5) {
+            ++g_tlp_tx_pkts;
+            if (!g_tlp_dropped && g_tlp_tx_pkts == 4) {
+                g_tlp_dropped = 1;
+                return (int)len;
+            }
         }
     }
     return vnet_send(user, buf, len);
@@ -191,6 +201,8 @@ static void reset_counters(int mode)
     g_data_sack_flag = 0;
     g_plain_ack_30b = 0;
     g_sack_ack_pkts = 0;
+    g_tlp_tx_pkts = 0;
+    g_tlp_dropped = 0;
 }
 
 static int check_clean_state(const char *tag)
@@ -492,6 +504,56 @@ static int run_multi_hole_sack_test(void)
     return ok && check_clean_state("TestD");
 }
 
+static int run_tail_loss_probe_test(void)
+{
+    const uint64_t total = 4U * MSS;
+    struct vnet_endpoint ea = {0}, eb = {1};
+    struct sscp_transport_class ta = {.send = send_a_filtered, .user = &ea};
+    struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
+    uint64_t steps = 0;
+    int ok = 0;
+
+    reset_counters(5);
+    vnet_init(25, 100, 0, 5);
+    vnet_observe(observe_recovery);
+    if (transfer_init(&g_b, &tb, 10, 9, 0, total, SSCP_CC_AIMD) ||
+        transfer_init(&g_a, &ta, 9, 10, 1, total, SSCP_CC_AIMD))
+        return 0;
+    vnet_attach(&g_a, &g_b);
+
+    g_wrap_ops[0] = *g_a.stream->cc_ops;
+    g_wrap_ops[1] = *g_b.stream->cc_ops;
+    g_orig_timeout[0] = g_wrap_ops[0].on_timeout;
+    g_orig_timeout[1] = g_wrap_ops[1].on_timeout;
+    g_wrap_ops[0].on_timeout = count_timeout;
+    g_wrap_ops[1].on_timeout = count_timeout;
+    g_a.stream->cc_ops = &g_wrap_ops[0];
+    g_b.stream->cc_ops = &g_wrap_ops[1];
+
+    while (steps < (uint64_t)10000U * SSCP_TICK_SCALE) {
+        ++steps;
+        if (vnet_step() || transfer_step(&g_a) || transfer_step(&g_b))
+            break;
+        if (g_a.done && g_b.done) {
+            ok = 1;
+            break;
+        }
+    }
+
+    ok = ok && g_a.sent == total && g_b.received == total &&
+         g_a.hash == g_b.hash && g_a.peer_hash == g_a.hash &&
+         g_tlp_dropped == 1 && g_tlp_tx_pkts == 5 &&
+         g_timeouts[0] == 0 && g_timeouts[1] == 0;
+
+    printf("TestE(tail_loss_probe): ok=%d dropped=%d tx=%u timeouts=%" PRIu64 "/%" PRIu64 "\n",
+           ok, g_tlp_dropped, g_tlp_tx_pkts, g_timeouts[0], g_timeouts[1]);
+
+    transfer_cleanup(&g_a);
+    transfer_cleanup(&g_b);
+    vnet_free();
+    return ok && check_clean_state("TestE");
+}
+
 int main(void)
 {
     int ok = 1;
@@ -502,6 +564,7 @@ int main(void)
     if (!run_dropped_rexmit_test()) ok = 0;
     if (!run_unit_timer_guard_test()) ok = 0;
     if (!run_multi_hole_sack_test()) ok = 0;
+    if (!run_tail_loss_probe_test()) ok = 0;
 
     printf("case_recovery: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

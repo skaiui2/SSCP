@@ -268,6 +268,7 @@ struct sscp_stream {
     uint32_t rtx_cnt;                   // monotonic retransmitted segment counter
     uint8_t rack_active;                // RACK has a valid latest-acked packet
     uint8_t rack_reord;                 // packet reordering observed on path
+    uint8_t tlp_sent;                   // tail loss probe sent for current tail
     uint32_t rack_xmit_ts;              // RACK.xmit_ts (RFC 8985)
     uint32_t rack_end_seq;              // RACK.end_seq tie-breaker
     uint32_t rack_rtt;                  // RACK.rtt of latest-acked packet
