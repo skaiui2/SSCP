@@ -21,6 +21,7 @@ static struct rb_root sscp_timer_tree;
 static struct hashmap sscp_stream_map;
 static struct list_node sscp_stream_queue;
 static uint32_t sscp_cookie_key;
+static uint32_t sscp_rng_state = 0x9e3779b9U;
 
 static int sscp_receive_compare(struct rb_node *a, struct rb_node *b)
 {
@@ -469,13 +470,18 @@ static void sscp_timer_persist_cb(void *arg)
     );
 }
 
-/*
- *For safe, iss must random.
-*/
+/* Portable xorshift32 PRNG so behavior is identical across libcs and MCUs. */
 static uint32_t random32(void)
 {
-    uint32_t r = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
-    return r ? r : 1;  
+    uint32_t x = sscp_rng_state;
+
+    if (x == 0U)
+        x = 0x9e3779b9U;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    sscp_rng_state = x;
+    return x;
 }
 
 static inline uint32_t sscp_cookie_gen(uint32_t peer)
@@ -642,6 +648,9 @@ int sscp_init(size_t max_streams)
     rb_root_init(&sscp_timer_tree, sscp_timer_compare);
     list_node_init(&sscp_stream_queue);
     hashmap_init(&sscp_stream_map, max_streams, HASHMAP_KEY_INT);
+    sscp_rng_state = 0x9e3779b9U ^ sscp_now_time();
+    if (sscp_rng_state == 0U)
+        sscp_rng_state = 0x9e3779b9U;
     sscp_cookie_key = random32();
     return 0;
 }
