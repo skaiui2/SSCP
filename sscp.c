@@ -2209,7 +2209,8 @@ static void sscp_est_handle_ack(struct sscp_stream *ss, struct sscp_buf *sb,
 
     ss->rtt_updated = 0;
     ss->rtt_echo_pkt_id = 0;
-    sscp_ack_rtt_sample(ss, sh);
+    if (!SEQ_LT(ack, ss->snd_una) && !SEQ_GT(ack, ss->snd_nxt))
+        sscp_ack_rtt_sample(ss, sh);
     sscp_process_ack(ss, sb, ack, wnd);
     ss->rtt_updated = 0;
     ss->rtt_echo_pkt_id = 0;
