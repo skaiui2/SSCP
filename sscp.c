@@ -410,8 +410,7 @@ static void sscp_schedule_ack(struct sscp_stream *ss,
     }
     if (ss->ack_pending < UINT16_MAX)
         ss->ack_pending++;
-    if (immediate || ss->fr_active || ss->rcv_buf_q.rb_node != NULL ||
-        ss->ack_pending >= SSCP_ACK_BATCH_MAX) {
+    if (immediate || ss->fr_active || ss->ack_pending >= SSCP_ACK_BATCH_MAX) {
         sscp_output_ack(ss, data_sh);
         return;
     }
@@ -894,15 +893,20 @@ static int sscp_rcv_drain_ooo(struct sscp_stream *ss)
     return filled_hole;
 }
 
-/* Out-of-order segment: check if already fully covered by a buffered segment. */
-static int sscp_rcv_ooo_covered(struct sscp_stream *ss, struct sscp_buf *sb,
-                                uint32_t end)
+/*
+ * Out-of-order segment check against the preceding buffered segment:
+ * returns 1 if fully covered (duplicate), and clears *new_hole when
+ * this segment extends the previous buffered block contiguously.
+ */
+static int sscp_rcv_ooo_check(struct sscp_stream *ss, struct sscp_buf *sb,
+                              uint32_t end, int *new_hole)
 {
     struct rb_node *pos;
     struct rb_node *prev;
     struct sscp_buf *prev_buf;
     uint32_t prev_end;
 
+    *new_hole = 1;
     pos = rb_first_greater(&ss->rcv_buf_q, &sb->rb);
     if (pos != NULL)
         prev = rb_prev(pos);
@@ -914,7 +918,11 @@ static int sscp_rcv_ooo_covered(struct sscp_stream *ss, struct sscp_buf *sb,
 
     prev_buf = container_of(prev, struct sscp_buf, rb);
     prev_end = prev_buf->seq + SSCP_BUF_PLEN(prev_buf);
-    return SEQ_GT(prev_end, sb->seq) && SEQ_GEQ(prev_end, end);
+    if (SEQ_GT(prev_end, sb->seq) && SEQ_GEQ(prev_end, end))
+        return 1;
+    if (SEQ_EQ(sb->seq, prev_end))
+        *new_hole = 0;
+    return 0;
 }
 
 /*
@@ -956,16 +964,18 @@ static void sscp_process_data(struct sscp_stream *ss, struct sscp_buf *sb)
     }
 
     // duplicate out-of-order segment: full coverage, drop
-    if (sscp_rcv_ooo_covered(ss, sb, end)) {
+    if (sscp_rcv_ooo_check(ss, sb, end, &immediate)) {
         sscp_output_ack(ss, sh);
         sscp_buf_free(ss, sb);
         return;
     }
 
-    // new out-of-order segment
+    // new out-of-order segment: immediate SACK on new hole, batch contiguous OOO
     rb_node_init(&sb->rb);
     rb_insert_node(&ss->rcv_buf_q, &sb->rb);
-    sscp_output_ack(ss, sh);
+    if (payload_len < MSS)
+        immediate = 1;
+    sscp_schedule_ack(ss, sh, immediate);
 }
 
 /*
