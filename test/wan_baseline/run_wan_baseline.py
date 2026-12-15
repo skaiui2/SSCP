@@ -5,7 +5,7 @@ run_wan_baseline.py — Real-WAN Golden Dataset Benchmark & CI Regression Runner
 Zero external dependencies (Python 3 stdlib only).
 Compiles wan_bench.c directly against repo ../../sscp.c, executes the 22-case
 real-WAN + Policer + Mixed-FCT + 16-Flow suite in parallel, writes JSON/CSV/MD
-reports, and optionally compares against a saved baseline JSON.
+reports, and optionally compares against a previous run's results.json.
 """
 import argparse
 import concurrent.futures
@@ -70,7 +70,7 @@ def build_bench(out_dir: Path) -> Path:
     ext = '.exe' if platform.system() == 'Windows' else ''
     exe = out_dir / f'wan_bench{ext}'
     cmd = [
-        cc, '-std=gnu99', '-O2',
+        cc, '-std=gnu99', '-O3', '-DNDEBUG',
         f'-I{REPO}', f'-I{REPO / "lib" / "include"}',
         '-DMTU=1280', '-DCWND_WIN_MAX=2097152',
     ]
@@ -144,50 +144,53 @@ def render_markdown(results: dict, ccs: list, baseline: Optional[dict], base_lab
         '',
     ]
     if baseline:
-        lines.append(f'Baseline comparison against **{base_label}** (`Δ` shown for `{ccs[0]}`).\n')
+        lines.append(
+            f'Baseline comparison against **{base_label}** '
+            f'(inline `Δ` shown for all CCs; `--strict-gate` checks `{ccs[0]}` >15% drop).\n'
+        )
 
-    hdr = ['Scenario', 'Description']
-    for cc in ccs:
-        hdr.append(f'`{cc}`')
-    if baseline:
-        hdr.append(f'Δ `{ccs[0]}` vs Baseline')
+    hdr = ['Scenario', 'Description'] + [f'`{cc}`' for cc in ccs]
     lines.append('| ' + ' | '.join(hdr) + ' |')
     lines.append('|' + '|'.join(['---'] * len(hdr)) + '|')
 
-    regressions = []
+    all_regressions = []
+    primary_regressions = []
     for sc in SCENARIOS:
         sid = sc['id']
         row = [f'**{sid}**', sc['desc']]
+        k_m = 'long_mbps' if sc['kind'] == 'mixed' else 'goodput_mbps'
         for cc in ccs:
             d = results[sid][cc]
-            if sc['kind'] == 'mixed':
-                row.append(f"`{d['long_mbps']:.1f}M` J={d['long_jain']:.3f} p95=`{d['fct_p95_ms']:.0f}ms` ({d['short_comp']})")
-            elif sc['kind'] in ('policer', 'shallow', 'multiflow') and sc.get('nflows', 1) > 1:
-                row.append(f"`{d['goodput_mbps']:.1f}M` w={d['wire_amp']:.2f}x J={d['jain']:.3f} q95={d['q95_ms']:.0f}ms")
-            else:
-                row.append(f"`{d['goodput_mbps']:.1f}M` q95={d['q95_ms']:.0f}ms w={d['wire_amp']:.2f}x")
-        if baseline:
-            cc0 = ccs[0]
-            cur = results[sid][cc0]
-            prev = baseline.get('results', {}).get(sid, {}).get(cc0)
-            if prev:
-                k_m = 'long_mbps' if sc['kind'] == 'mixed' else 'goodput_mbps'
-                c_val, p_val = cur[k_m], prev[k_m]
-                if p_val >= 1.0:
-                    pct = (c_val / p_val - 1.0) * 100.0
-                    row.append(f'`{pct:+.1f}%` ({p_val:.1f}→{c_val:.1f}M)')
-                    if pct < -15.0:
-                        regressions.append(f'{sid} ({cc0}): {p_val:.1f}M -> {c_val:.1f}M ({pct:+.1f}%)')
+            delta = ''
+            if baseline:
+                prev = baseline.get('results', {}).get(sid, {}).get(cc)
+                if prev and k_m in prev:
+                    c_val, p_val = d[k_m], prev[k_m]
+                    if p_val >= 1.0:
+                        pct = (c_val / p_val - 1.0) * 100.0
+                        delta = f' ({pct:+.1f}%)'
+                        if pct < -15.0:
+                            msg = f'{sid} ({cc}): {p_val:.1f}M -> {c_val:.1f}M ({pct:+.1f}%)'
+                            all_regressions.append(msg)
+                            if cc == ccs[0]:
+                                primary_regressions.append(msg)
+                    else:
+                        delta = f' ({p_val:.1f}→{c_val:.1f}M)'
                 else:
-                    row.append(f'{p_val:.1f}→{c_val:.1f}M')
+                    delta = ' (new)'
+
+            if sc['kind'] == 'mixed':
+                row.append(f"`{d['long_mbps']:.1f}M`{delta} J={d['long_jain']:.3f} p95=`{d['fct_p95_ms']:.0f}ms` ({d['short_comp']})")
+            elif sc['kind'] in ('policer', 'shallow', 'multiflow') and sc.get('nflows', 1) > 1:
+                row.append(f"`{d['goodput_mbps']:.1f}M`{delta} w={d['wire_amp']:.2f}x J={d['jain']:.3f} q95={d['q95_ms']:.0f}ms")
             else:
-                row.append('—')
+                row.append(f"`{d['goodput_mbps']:.1f}M`{delta} q95={d['q95_ms']:.0f}ms w={d['wire_amp']:.2f}x")
         lines.append('| ' + ' | '.join(row) + ' |')
 
-    if regressions:
+    if all_regressions:
         lines.append('\n> [!WARNING]\n> Notable throughput drops (>15%) vs baseline:\n' +
-                     '\n'.join(f'> - {r}' for r in regressions))
-    return '\n'.join(lines) + '\n', regressions
+                     '\n'.join(f'> - {r}' for r in all_regressions))
+    return '\n'.join(lines) + '\n', primary_regressions
 
 
 def main():
@@ -195,9 +198,8 @@ def main():
     ap.add_argument('--cc', default='prob,cubic,aimd', help='Comma-separated CC modes (prob,cubic,aimd)')
     ap.add_argument('--jobs', type=int, default=min(8, os.cpu_count() or 4), help='Parallel workers')
     ap.add_argument('--out', default=str(HERE / 'out'), help='Output directory')
-    ap.add_argument('--baseline', default=str(HERE / 'baseline.json'), help='Baseline JSON path for diff')
-    ap.add_argument('--baseline-label', default='committed baseline.json', help='Baseline label')
-    ap.add_argument('--update-baseline', action='store_true', help='Write results to baseline.json')
+    ap.add_argument('--baseline', default='', help='Previous results.json path for regression diff')
+    ap.add_argument('--baseline-label', default='previous baseline', help='Baseline label')
     ap.add_argument('--strict-gate', action='store_true', help='Exit non-zero if primary CC regresses >15%% vs baseline')
     args = ap.parse_args()
 
@@ -244,12 +246,8 @@ def main():
                     d.get('short_comp', ''),
                 ])
 
-    if args.update_baseline:
-        Path(args.baseline).write_text(json.dumps(payload, indent=2), encoding='utf-8')
-        print(f'[wan-baseline] Updated baseline -> {args.baseline}', flush=True)
-
     baseline = None
-    if args.baseline and Path(args.baseline).exists() and not args.update_baseline:
+    if args.baseline and Path(args.baseline).exists():
         baseline = json.loads(Path(args.baseline).read_text(encoding='utf-8'))
 
     md, regs = render_markdown(results, ccs, baseline, args.baseline_label, rev)

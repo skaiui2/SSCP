@@ -26,6 +26,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Download previous main baseline for regression diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUR_RUN_ID: ${{ github.run_id }}
+        run: |
+          mkdir -p prev-baseline
+          RUNS=$(gh run list --workflow wan-baseline.yml --branch main --status completed --limit 15 --json databaseId,headSha,conclusion --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" || true)
+          while read -r PREV_ID PREV_SHA; do
+            if [ -z "$PREV_ID" ]; then
+              continue
+            fi
+            rm -rf prev-baseline/*
+            if gh run download "$PREV_ID" -n wan-baseline-report -D prev-baseline 2>/dev/null && [ -f prev-baseline/results.json ]; then
+              echo "BASELINE_ARGS=--baseline prev-baseline/results.json --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+              break
+            fi
+          done <<< "$RUNS"
+
       - name: Run 22-case Real-WAN dataset baseline suite
         env:
           CC_MODES: ${{ inputs.cc || 'prob,cubic,aimd' }}
@@ -39,20 +57,11 @@ jobs:
             --cc "$CC_MODES" \
             --jobs 4 \
             --out build-wan-baseline \
-            --baseline test/wan_baseline/baseline.json \
-            --baseline-label "committed main baseline.json" \
+            $BASELINE_ARGS \
             $EXTRA_ARGS
 
-      - name: Publish Real-WAN baseline summary
-        if: always()
-        run: |
-          if [ -f build-wan-baseline/report.md ]; then
-            cat build-wan-baseline/report.md >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "FAIL: build-wan-baseline/report.md was not generated." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - uses: actions/upload-artifact@v4
+        id: report
         if: always()
         with:
           name: wan-baseline-report
@@ -61,3 +70,20 @@ jobs:
             build-wan-baseline/results.csv
             build-wan-baseline/results.json
           retention-days: 30
+
+      - name: Publish Real-WAN baseline summary
+        if: always()
+        env:
+          REPORT_URL: ${{ steps.report.outputs.artifact-url }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          report = pathlib.Path('build-wan-baseline/report.md')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+              if os.environ.get('REPORT_URL'):
+                  output.write('[Download Real-WAN report, CSV, and JSON](' + os.environ['REPORT_URL'] + ')\n\n')
+              if report.exists():
+                  output.write(report.read_text(encoding='utf-8'))
+              else:
+                  output.write('FAIL: build-wan-baseline/report.md was not generated.\n')
+          PY

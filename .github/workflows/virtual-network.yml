@@ -108,14 +108,17 @@ jobs:
           CUR_RUN_ID: ${{ github.run_id }}
         run: |
           mkdir -p prev-baseline
-          PREV_INFO=$(gh run list --workflow virtual-network.yml --branch main --status completed --limit 15 --json databaseId,headSha,conclusion --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" | head -n 1 || true)
-          if [ -n "$PREV_INFO" ]; then
-            PREV_ID=$(echo "$PREV_INFO" | awk '{print $1}')
-            PREV_SHA=$(echo "$PREV_INFO" | awk '{print $2}')
+          RUNS=$(gh run list --workflow virtual-network.yml --branch main --status completed --limit 15 --json databaseId,headSha,conclusion --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" || true)
+          while read -r PREV_ID PREV_SHA; do
+            if [ -z "$PREV_ID" ]; then
+              continue
+            fi
+            rm -rf prev-baseline/*
             if gh run download "$PREV_ID" -n network-report -D prev-baseline 2>/dev/null && [ -f prev-baseline/sweep.csv ]; then
               echo "BASELINE_ARGS=--baseline prev-baseline/sweep.csv --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+              break
             fi
-          fi
+          done <<< "$RUNS"
       - name: Merge shards and compute regression report
         run: python3 test/virtual/sweep.py --merge results $BASELINE_ARGS
       - uses: actions/upload-artifact@v4
@@ -126,7 +129,7 @@ jobs:
           path: |
             results/report.md
             results/sweep.csv
-          retention-days: 14
+          retention-days: 30
       - name: Publish network diagnosis
         if: always()
         env:
