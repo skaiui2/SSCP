@@ -51,9 +51,8 @@ Allocates an SSCP stream and binds it to packet I/O callbacks (`send`, `recv`, `
 
 ```c
 int sscp_set_cc(int fd, enum sscp_cc_id cc_id);
-int sscp_prob_configure(struct sscp_stream *ss, uint32_t rtt_span_ms, uint32_t loss_q16);
 ```
-Selects `SSCP_CC_PROB` (default), `SSCP_CC_AIMD`, or `SSCP_CC_CUBIC` while the stream is in `SSCP_CLOSED`.
+Selects `SSCP_CC_PROB` (default, tuning-free), `SSCP_CC_AIMD`, or `SSCP_CC_CUBIC` while the stream is in `SSCP_CLOSED`.
 
 ### 4. Connection Establishment (1-RTT & 0-RTT Cookie Fast Handshake)
 

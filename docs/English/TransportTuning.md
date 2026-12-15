@@ -132,6 +132,6 @@ SSCP sends discrete packets enqueued in `sscp_send()` without ever re-segmenting
 
 | Controller | Best Suited For | Key Behavior |
 |---|---|---|
-| `SSCP_CC_PROB` (default) | General WAN links with mixed queueing & mild loss (trans-continental high-loss wireless optimizations live on `feat/sscp-relay-wan-v2`) | Maps `srtt - rtt_base` and `p_ema` into a continuous congestion probability `q`; probability-weighted exponential slow start, configurable via `sscp_prob_configure(ss, rtt_span_ms, loss_q16)`. |
+| `SSCP_CC_PROB` (default) | General WAN & high-loss wireless links (zero manual tuning) | Dual-window min-RTT envelope + asymmetric loss backstop + online Form B self-attribution span adaptation; Schmitt hysteresis with sublinear growth and exact multiplicative decay. |
 | `SSCP_CC_AIMD` | Conservative baseline / Reno-style fairness | Classic additive increase, multiplicative decrease. |
 | `SSCP_CC_CUBIC` | High-BDP / high-bandwidth links | RFC 9438 cubic growth with jitter-tolerant HyStart delay-based slow-start exit. |
