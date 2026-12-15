@@ -2884,9 +2884,10 @@ static void sscp_prob_update_cwnd(struct sscp_stream *ss, uint32_t acked)
         float denom_bytes;
         float rate = SSCP_PROB_BETA_DEC * (q / SSCP_Q_HIGH_F);
 
+        /* on_ack runs before snd_una advances, so snd_nxt - snd_una is pre-ACK pipe. */
         if (SEQ_GT(ss->snd_nxt, ss->snd_una))
             inflight = ss->snd_nxt - ss->snd_una;
-        pipe = (float)inflight + (float)acked;
+        pipe = (float)inflight;
         denom_bytes = max(pipe, w);
         if (denom_bytes > 1.0f)
             w -= rate * w * ((float)acked / denom_bytes);
