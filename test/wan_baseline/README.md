@@ -1,9 +1,8 @@
 # Real-WAN Golden Dataset Baseline (`test/wan_baseline/`)
 
-> [!NOTE]
-> **Scope & Branch Attribution:** These real-world trans-Pacific WAN traces were collected for and evaluated against our cross-continental WAN development branch (`feat/sscp-relay-wan-v2`). The baseline `SSCP_CC_PROB` (`prob`) algorithm currently on `main` was **not** designed for trans-continental high-loss wireless WAN links — its numbers in `baseline.json` serve strictly as an unmodified `main` reference baseline for CI comparison.
-
 Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`1.54 MB` total across 17 curated 130–180 s slices harvested Dec 3–15, 2026) plus 5 synthetic policer / shallow-buffer / mixed-FCT / multi-flow checks, wired into GitHub Actions (`.github/workflows/wan-baseline.yml`).
+
+On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 22 scenarios across `prob`, `cubic`, and `aimd`, automatically downloads the previous `main` run's `wan-baseline-report` artifact (`results.json`) for per-CC inline regression diffs, and publishes the Markdown scorecard plus CSV/JSON artifacts.
 
 ## Suite Contents (22 Cases)
 
@@ -37,9 +36,12 @@ Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`1.54
 ## Local Usage
 
 ```bash
-# Run full suite (prob, cubic, aimd) and compare against baseline.json
+# Run full 22-case suite (prob, cubic, aimd)
 python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
 
-# Update baseline.json after an intentional protocol change
-python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline --update-baseline
+# Compare against a previous local run's results.json
+python3 test/wan_baseline/run_wan_baseline.py \
+  --out build-wan-baseline-new \
+  --baseline build-wan-baseline/results.json \
+  --baseline-label "previous local run"
 ```
