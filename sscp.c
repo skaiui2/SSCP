@@ -434,20 +434,21 @@ static void sscp_timer_persist_cb(void *arg)
     uint32_t now = sscp_now_time();
     int need_probe = 0;
 
-    uint32_t idle = now - ss->last_active;
+    uint32_t idle = (now - ss->last_active) / (1000U * SSCP_TICK_SCALE);
 
     if ((ss->close_pending || (ss->state == SSCP_FIN_WAIT && !ss->t_retrans.active)) &&
-        idle >= IDLE_TIMEOUT) {
+        idle >= CLOSE_TIMEOUT) {
         ss->state = SSCP_CLOSED;
         sscp_stream_free(ss);
         return;
     }
 
-    if (idle >= IDLE_TIMEOUT * (ss->idle_failures + 1)) {
+    if (list_empty(&ss->snd_q) &&
+        idle >= KEEPALIVE_TIME + KEEPALIVE_INTVL * ss->idle_failures) {
         need_probe = 1;
         ss->idle_failures++;
 
-        if (ss->idle_failures > MAX_IDLE_FAIL) {
+        if (ss->idle_failures > KEEPALIVE_PROBES) {
             ss->state = SSCP_CLOSED;
             SSCP_PRINT("IDLE FAIL!\r\n");
             sscp_stream_free(ss);

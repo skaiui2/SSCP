@@ -38,7 +38,7 @@ struct sscp_timer {
 #define SSCP_DUMP_HDR  0
 
 #ifndef RETRANS_COUNT_MAX
-#define RETRANS_COUNT_MAX 30
+#define RETRANS_COUNT_MAX 15
 #endif
 #ifndef CTRL_RETRANS_COUNT_MAX
 #define CTRL_RETRANS_COUNT_MAX 5
@@ -50,7 +50,7 @@ struct sscp_timer {
 #define SSCP_RTO_MIN (200U * (SSCP_TICK_SCALE))
 #endif
 #ifndef SSCP_RTO_MAX
-#define SSCP_RTO_MAX (2000U * (SSCP_TICK_SCALE))
+#define SSCP_RTO_MAX (120000U * (SSCP_TICK_SCALE))
 #endif
 #ifndef SSCP_RTT_BASE_EXPIRE_MS
 #define SSCP_RTT_BASE_EXPIRE_MS (10000U * (SSCP_TICK_SCALE))
@@ -92,8 +92,10 @@ struct sscp_timer {
 #define PERSIST_INTERVAL (200U * (SSCP_TICK_SCALE))
 #define SSCP_PACING_SHIFT 32U
 #define SSCP_GAIN_ONE_Q16 (1U << 16)
-#define MAX_IDLE_FAIL  3
-#define IDLE_TIMEOUT (100000U * (SSCP_TICK_SCALE))
+#define CLOSE_TIMEOUT 100U
+#define KEEPALIVE_TIME 7200U
+#define KEEPALIVE_INTVL 75U
+#define KEEPALIVE_PROBES 9U
 #define MSS (MTU - sizeof(struct sscp_hdr))
 #define SEND_MEM_MAX  (1 << 30)
 #define RECV_MEM_MAX  (1 << 30)
