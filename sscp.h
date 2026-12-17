@@ -37,8 +37,12 @@ struct sscp_timer {
 #define SSCP_RUN_DEBUG 0
 #define SSCP_DUMP_HDR  0
 
-#define RETRANS_COUNT_MAX 1000
+#ifndef RETRANS_COUNT_MAX
+#define RETRANS_COUNT_MAX 30
+#endif
+#ifndef CTRL_RETRANS_COUNT_MAX
 #define CTRL_RETRANS_COUNT_MAX 5
+#endif
 #ifndef SSCP_RTO_INIT
 #define SSCP_RTO_INIT (500U * (SSCP_TICK_SCALE))
 #endif
