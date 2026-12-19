@@ -101,12 +101,14 @@ static void observe_recovery(unsigned direction, int event, const void *buf, siz
 {
     const struct sscp_hdr *h = buf;
     uint32_t seq, bytes;
+    uint16_t flags;
     (void)now;
     if (event != VNET_SEND || len < sizeof(*h))
         return;
 
-    if (h->flags & SSCP_FLAG_DATA) {
-        if (h->flags & SSCP_FLAG_SACK)
+    flags = ntohs(h->flags);
+    if (flags & SSCP_FLAG_DATA) {
+        if (flags & SSCP_FLAG_SACK)
             ++g_data_sack_flag;
         bytes = ntohs(h->len);
         seq = ntohl(h->seq);
@@ -123,8 +125,8 @@ static void observe_recovery(unsigned direction, int event, const void *buf, siz
         return;
     }
 
-    if ((h->flags & SSCP_FLAG_ACK) && !(h->flags & SSCP_FLAG_FIN)) {
-        if (h->flags & SSCP_FLAG_SACK) {
+    if ((flags & SSCP_FLAG_ACK) && !(flags & SSCP_FLAG_FIN)) {
+        if (flags & SSCP_FLAG_SACK) {
             if (len > sizeof(*h))
                 ++g_sack_ack_pkts;
         } else if (len == sizeof(*h)) {
@@ -136,7 +138,7 @@ static void observe_recovery(unsigned direction, int event, const void *buf, siz
 static int send_a_filtered(void *user, const void *buf, size_t len)
 {
     const struct sscp_hdr *h = buf;
-    if (len >= sizeof(*h) && (h->flags & SSCP_FLAG_DATA)) {
+    if (len >= sizeof(*h) && (ntohs(h->flags) & SSCP_FLAG_DATA)) {
         uint32_t seq = ntohl(h->seq);
         if (g_test_mode == 1) {
             int i;
@@ -208,7 +210,7 @@ static int unit_send(void *user, const void *buf, size_t len)
         --g_unit_fail_left;
         return -1;
     }
-    if (len >= sizeof(*h) && (h->flags & SSCP_FLAG_DATA))
+    if (len >= sizeof(*h) && (ntohs(h->flags) & SSCP_FLAG_DATA))
         ++g_unit_tx_count;
     return (int)len;
 }
@@ -371,7 +373,7 @@ static void build_unit_sack_ack(struct sscp_buf *sb,
 
     memset(sb, 0, sizeof(*sb));
     memset(sh, 0, sizeof(*sh));
-    sh->flags = SSCP_FLAG_ACK | SSCP_FLAG_SACK;
+    sh->flags = htons(SSCP_FLAG_ACK | SSCP_FLAG_SACK);
     sh->len = htons(ext_len);
     ext.base_id = htonl(base_id);
     ext.map_words = htons(1U);

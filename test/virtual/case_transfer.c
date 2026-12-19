@@ -43,11 +43,13 @@ static void observe(unsigned direction, int event, const void *buf, size_t len, 
     const struct sscp_hdr *h = buf;
     struct sscp_stream *s;
     uint32_t seq, bytes;
+    uint16_t flags;
     (void)now;
     if (len < sizeof(*h)) { sequence_ok = 0; return; }
+    flags = ntohs(h->flags);
     bytes = ntohs(h->len);
     seq = ntohl(h->seq);
-    if (event == VNET_SEND && (h->flags & SSCP_FLAG_DATA)) {
+    if (event == VNET_SEND && (flags & SSCP_FLAG_DATA)) {
         if (!data_seen[direction]) {
             highest_seq[direction] = seq;
             data_seen[direction] = 1;
@@ -60,7 +62,7 @@ static void observe(unsigned direction, int event, const void *buf, size_t len, 
             wire_bytes[direction] += bytes;
         }
     }
-    if (direction != 1 || event != VNET_INPUT_RETURNED || !(h->flags & SSCP_FLAG_ACK)) return;
+    if (direction != 1 || event != VNET_INPUT_RETURNED || !(flags & SSCP_FLAG_ACK)) return;
     s = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)1);
     if (!s) return;
     if (s->srtt) {

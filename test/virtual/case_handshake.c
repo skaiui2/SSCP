@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
 
 extern uint32_t sscp_now_time(void);
 static unsigned remaining, dropped;
@@ -13,7 +14,7 @@ static struct transfer a, b;
 static int send_a(void *user, const void *buf, size_t len)
 {
     const struct sscp_hdr *header = buf;
-    if (header->flags == SSCP_FLAG_ACK && remaining &&
+    if (ntohs(header->flags) == SSCP_FLAG_ACK && remaining &&
         b.stream->state == SSCP_SYN_RECV) {
         --remaining;
         ++dropped;
@@ -25,7 +26,7 @@ static int send_a(void *user, const void *buf, size_t len)
 static int send_fast(void *user, const void *buf, size_t len)
 {
     const struct sscp_hdr *hdr = buf;
-    if (fast_drop_flag && hdr->flags == fast_drop_flag) {
+    if (fast_drop_flag && ntohs(hdr->flags) == fast_drop_flag) {
         fast_drop_flag = 0;
         return (int)len;
     }

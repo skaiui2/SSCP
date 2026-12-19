@@ -197,7 +197,7 @@ static void sscp_dump_hdr(struct sscp_stream *ss,
            pkt_id,
            len,
            wnd,
-           h->flags
+           ntohs(h->flags)
     );
 
     sscp_dump_ss_fields(ss);
@@ -680,8 +680,8 @@ static void sscp_send_window_probe(struct sscp_stream *ss)
             .wnd   = htonl(ss->rcv_wnd),
             .len   = 0,
             .cksum = 0,
-            .flags = SSCP_FLAG_PING,
-            .fd    = ss->dst_fd,
+            .flags = htons(SSCP_FLAG_PING),
+            .fd    = htonl(ss->dst_fd),
     };
 
     hdr.cksum = in_checksum(&hdr, sizeof(hdr));
@@ -763,8 +763,8 @@ static void sscp_output_hs(struct sscp_stream *ss, uint16_t flags,
         .pkt_id = htonl(pkt_id),
         .wnd = htonl(ss->rcv_wnd),
         .len = htons((uint16_t)(sizeof(cookie) + len)),
-        .flags = flags,
-        .fd = ss->dst_fd,
+        .flags = htons(flags),
+        .fd = htonl(ss->dst_fd),
     };
     if (flags != SSCP_FLAG_CONNECT)
         hdr->ack = htonl(ss->rcv_nxt);
@@ -789,8 +789,8 @@ static void sscp_output_fin(struct sscp_stream *ss)
     sh->seq   = htonl(ss->snd_seq_q);
     sh->ack   = htonl(ss->rcv_nxt);
     sh->wnd   = htonl(ss->rcv_wnd);
-    sh->flags = SSCP_FLAG_FIN | SSCP_FLAG_ACK;
-    sh->fd    = ss->dst_fd;
+    sh->flags = htons(SSCP_FLAG_FIN | SSCP_FLAG_ACK);
+    sh->fd    = htonl(ss->dst_fd);
     sh->cksum = in_checksum(sh, sizeof(*sh));
 
     sscp_debug_dump_tx("CTRL", sh, sizeof(*sh));
@@ -1263,7 +1263,7 @@ static int sscp_sack_decode(const struct sscp_buf *sb_ack,
         return 0;
 
     sh = (const struct sscp_hdr *)sb_ack->data;
-    if (!(sh->flags & SSCP_FLAG_SACK))
+    if (!(ntohs(sh->flags) & SSCP_FLAG_SACK))
         return 0;
 
     ext_len = ntohs(sh->len);
@@ -1731,8 +1731,8 @@ static void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh)
     sh->seq = htonl(ss->snd_nxt);
     sh->ack = htonl(ss->rcv_nxt);
     sh->wnd = htonl(ss->rcv_wnd);
-    sh->flags = SSCP_FLAG_ACK;
-    sh->fd = ss->dst_fd;
+    sh->flags = htons(SSCP_FLAG_ACK);
+    sh->fd = htonl(ss->dst_fd);
     if (data_sh && data_sh->time_val) {
         sh->time_val = data_sh->time_val;
         sh->pkt_id = data_sh->pkt_id;
@@ -1745,7 +1745,7 @@ static void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh)
 
     ext_len = sscp_sack_build(ss, pkt + sizeof(*sh));
     if (ext_len > 0) {
-        sh->flags |= SSCP_FLAG_SACK;
+        sh->flags |= htons(SSCP_FLAG_SACK);
         sh->len = htons(ext_len);
     }
 
@@ -1774,8 +1774,8 @@ static int sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
     hdr->pkt_id = htonl(sb->pkt_id);
     hdr->wnd    = htonl(ss->rcv_wnd);
     hdr->len    = htons((uint16_t)SSCP_BUF_PLEN(sb));
-    hdr->flags  = SSCP_FLAG_DATA;
-    hdr->fd     = ss->dst_fd;
+    hdr->flags  = htons(SSCP_FLAG_DATA);
+    hdr->fd     = htonl(ss->dst_fd);
     hdr->time_val = htonl(now);
 
     hdr->cksum = 0;
@@ -2177,7 +2177,7 @@ static int sscp_syn_sent_validate(struct sscp_stream *ss, struct sscp_buf *sb, u
         early_end = sb0->seq + SSCP_BUF_PLEN(sb0);
     }
 
-    switch (sh->flags) {
+    switch (ntohs(sh->flags)) {
     case SSCP_FLAG_CONNECT_ACK:
         if (sb->len != sizeof(*sh) + sizeof(uint32_t))
             return 0;
@@ -2222,7 +2222,7 @@ static void sscp_syn_sent_process(struct sscp_stream *ss, struct sscp_buf *sb, u
         sscp_output(ss);
     }
 
-    if (sh->flags == SSCP_FLAG_DATA) {
+    if (ntohs(sh->flags) == SSCP_FLAG_DATA) {
         sscp_process_data(ss, sb);
         return;
     }
@@ -2235,26 +2235,27 @@ free:
 static void sscp_syn_recv_process(struct sscp_stream *ss, struct sscp_buf *sb, uint32_t ack)
 {
     struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
+    uint16_t flags = ntohs(sh->flags);
     uint16_t expected = SSCP_FLAG_ACK | SSCP_FLAG_DATA;
 
-    if (sh->flags == SSCP_FLAG_CONNECT && SEQ_EQ(ntohl(sh->seq), ss->irs)) {
+    if (flags == SSCP_FLAG_CONNECT && SEQ_EQ(ntohl(sh->seq), ss->irs)) {
         if (!ss->retry)
             ss->retry = 1;
         sscp_output_ctrl(ss);
         goto free;
     }
 
-    if (!(sh->flags & expected) || !SEQ_EQ(ack, ss->snd_nxt))
+    if (!(flags & expected) || !SEQ_EQ(ack, ss->snd_nxt))
         goto free;
 
     sscp_enter_established(ss, sh);
     ss->snd_una = ack;
 
-    if (sh->flags & SSCP_FLAG_DATA) {
+    if (flags & SSCP_FLAG_DATA) {
         sscp_process_data(ss, sb);
         return;
     }
-    if (sh->flags & SSCP_FLAG_FIN)
+    if (flags & SSCP_FLAG_FIN)
         sscp_process_fin(ss, sh);
 free:
     sscp_buf_free(ss, sb);
@@ -2262,7 +2263,7 @@ free:
 
 static int sscp_est_handle_hs(struct sscp_stream *ss, const struct sscp_hdr *sh)
 {
-    switch (sh->flags) {
+    switch (ntohs(sh->flags)) {
     case SSCP_FLAG_CONNECT:
         if (SEQ_EQ(ntohl(sh->seq), ss->irs))
             sscp_output_hs(ss, SSCP_FLAG_CONNECT_ACK, 0, NULL, 0);
@@ -2293,7 +2294,7 @@ static void sscp_ack_rtt_sample(struct sscp_stream *ss, const struct sscp_hdr *s
     uint32_t now;
     uint32_t sample;
 
-    if ((sh->flags & ~SSCP_FLAG_SACK) != SSCP_FLAG_ACK)
+    if ((ntohs(sh->flags) & ~SSCP_FLAG_SACK) != SSCP_FLAG_ACK)
         return;
 
     time_val = ntohl(sh->time_val);
@@ -2376,21 +2377,22 @@ static void sscp_est_process(struct sscp_stream *ss,
                              uint32_t wnd)
 {
     struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
+    uint16_t flags = ntohs(sh->flags);
 
     if (sscp_est_handle_hs(ss, sh)) {
         sscp_buf_free(ss, sb);
         return;
     }
 
-    if (sh->flags & SSCP_FLAG_ACK)
+    if (flags & SSCP_FLAG_ACK)
         sscp_est_handle_ack(ss, sb, ack, wnd);
-    if (sh->flags & SSCP_FLAG_DATA) {
+    if (flags & SSCP_FLAG_DATA) {
         sscp_process_data(ss, sb);
         return;
     }
-    if (sh->flags & SSCP_FLAG_PING)
+    if (flags & SSCP_FLAG_PING)
         sscp_output_ack(ss, NULL);
-    if (sh->flags & SSCP_FLAG_FIN)
+    if (flags & SSCP_FLAG_FIN)
         sscp_process_fin(ss, sh);
 
     sscp_buf_free(ss, sb);
@@ -2432,7 +2434,7 @@ static void sscp_accept_connect(struct sscp_stream *ss, struct sscp_buf *sb)
     size_t early_len;
     uint32_t cookie;
 
-    if (sb->len < hs_len || sh->flags != SSCP_FLAG_CONNECT)
+    if (sb->len < hs_len || ntohs(sh->flags) != SSCP_FLAG_CONNECT)
         goto free;
 
     ss->irs = ntohl(sh->seq);
@@ -2490,7 +2492,7 @@ int sscp_input(void *ctx, void *buf, size_t len)
     ack = ntohl(sh->ack);
     wnd = ntohl(sh->wnd);
 
-    ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)sh->fd);
+    ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)ntohl(sh->fd));
     if (!ss) return -1;
 
     total = sizeof(struct sscp_buf) + len;
