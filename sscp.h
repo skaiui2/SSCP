@@ -220,7 +220,6 @@ struct sscp_stream {
 
     uint32_t rcv_nxt;                   // next seq we expect
     uint32_t rcv_wnd;                   // our advertised window
-    uint32_t rcv_pkt_nxt;               // next in-order DATA packet id expected
 
     uint32_t snd_wmem;                  // send buffer watermark
     uint32_t rcv_wmem;                  // recv buffer watermark

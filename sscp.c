@@ -565,7 +565,6 @@ struct sscp_stream *sscp_stream_alloc(struct sscp_transport_class *st_class, int
             .state = SSCP_CLOSED,
             .iss = 0,
             .rcv_nxt = 0,
-            .rcv_pkt_nxt = 1U,
             .snd_seq_q = 0,
             .snd_nxt = 0,
             .snd_una = 0,
@@ -852,8 +851,6 @@ static void sscp_rcv_deliver(struct sscp_stream *ss, struct sscp_buf *sb,
 {
     queue_enqueue(&ss->rcv_data_q, &sb->list);
     ss->rcv_nxt += payload_len;
-    if (SEQ_GEQ(sb->pkt_id, ss->rcv_pkt_nxt))
-        ss->rcv_pkt_nxt = sb->pkt_id + 1U;
     ss->sb_cc += payload_len;
     sscp_update_rcv_wnd(ss);
 }
@@ -1209,13 +1206,14 @@ static uint16_t sscp_sack_build(struct sscp_stream *ss, uint8_t *out)
     uint8_t *p;
     int word_idx;
 
-    if (ss->rcv_buf_q.rb_node == NULL)
+    node = ss->rcv_buf_q.first_node;
+    if (!node)
         return 0;
 
     memset(map, 0, sizeof(map));
-    base_id = ss->rcv_pkt_nxt;
+    base_id = container_of(node, struct sscp_buf, rb)->pkt_id;
 
-    for (node = rb_first(&ss->rcv_buf_q); node != NULL; node = rb_next(node)) {
+    for (; node != NULL; node = rb_next(node)) {
         buf = container_of(node, struct sscp_buf, rb);
         if (SEQ_LT(buf->pkt_id, base_id))
             continue;
@@ -1228,9 +1226,6 @@ static uint16_t sscp_sack_build(struct sscp_stream *ss, uint8_t *out)
         word_end = (uint16_t)((bit_offset >> 5) + 1U);
         map_words = max(map_words, word_end);
     }
-
-    if (map_words == 0)
-        return 0;
 
     ext = (struct sscp_sack_ext *)out;
     ext->base_id   = htonl(base_id);
@@ -2420,8 +2415,6 @@ static int sscp_accept_early(struct sscp_stream *ss, struct sscp_hdr *sh,
 
     queue_enqueue(&ss->rcv_data_q, &sb->list);
     ss->rcv_nxt += (uint32_t)len;
-    if (SEQ_GEQ(sb->pkt_id, ss->rcv_pkt_nxt))
-        ss->rcv_pkt_nxt = sb->pkt_id + 1U;
     ss->sb_cc += (uint32_t)len;
     sscp_update_rcv_wnd(ss);
     return 0;
