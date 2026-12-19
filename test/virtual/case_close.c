@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
 extern uint32_t sscp_now_time(void);
 static struct sscp_stream *sender;
 static int fin_seen;
@@ -11,7 +12,7 @@ static int send_packet(void *user, const void *buf, size_t len)
 {
     struct vnet_endpoint *ep = user;
     const struct sscp_hdr *hdr = buf;
-    if (!ep->direction && (hdr->flags & SSCP_FLAG_FIN)) {
+    if (!ep->direction && (ntohs(hdr->flags) & SSCP_FLAG_FIN)) {
         assert(list_empty(&sender->snd_q));
         if (!fin_seen) assert(sender->snd_una == sender->snd_seq_q);
         ++fin_seen;

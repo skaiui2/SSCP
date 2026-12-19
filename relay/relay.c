@@ -451,6 +451,7 @@ static int should_dup_packet(const struct flow *f, const void *buf, size_t len) 
     if (dup_copies <= 1 || len < sizeof(struct sscp_hdr)) return 0;
     struct sscp_hdr hdr;
     memcpy(&hdr, buf, sizeof(hdr));
+    hdr.flags = ntohs(hdr.flags);
     if (hdr.flags & (SSCP_FLAG_CONNECT | SSCP_FLAG_CONNECT_ACK | SSCP_FLAG_FIN))
         return 1;
     if (hdr.flags & SSCP_FLAG_DATA) {
@@ -948,13 +949,14 @@ static void receive_datagrams(void) {
         }
         struct sscp_hdr hdr;
         memcpy(&hdr, payload, sizeof(hdr));
+        hdr.fd = ntohl(hdr.fd);
         if (!hdr.fd || hdr.fd > INT_MAX) continue;
         if (!server) {
             watchdog_tx_start_ms = 0U;
             watchdog_tx_at_last_rx = tx_packets;
         }
         struct flow *f = flow_for_fd(hdr.fd);
-        if (!f && server && hdr.flags == SSCP_FLAG_CONNECT
+        if (!f && server && ntohs(hdr.flags) == SSCP_FLAG_CONNECT
             && plen >= (int)(sizeof(hdr) + sizeof(uint32_t))
             && ntohs(hdr.len) == (uint16_t)(plen - (int)sizeof(hdr))
             && !in_checksum(payload, (size_t)plen))

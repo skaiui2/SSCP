@@ -5,6 +5,7 @@
 #include "../common/transfer.h"
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
 
 struct vnet_packet {
     struct list_node wire_node;
@@ -268,7 +269,7 @@ static int dispatch_packet(unsigned direction, struct vnet_packet *pkt)
     }
 
     hdr = (const struct sscp_hdr *)pkt->data;
-    fd = (int)hdr->fd;
+    fd = (int)ntohl(hdr->fd);
 
     if (g_vnet.apps[direction]) {
         result = transfer_input(g_vnet.apps[direction], pkt->data, pkt->length);

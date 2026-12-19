@@ -38,7 +38,7 @@ static int udp_send(void *user, const void *buf, size_t len)
     if (!link->peer_ready) return -1;
     n = (int)sendto(link->socket, (const char *)buf, (int)len, 0,
                    (struct sockaddr *)&link->peer, sizeof(link->peer));
-    if (n != (int)len || len < sizeof(*hdr) || !(hdr->flags & SSCP_FLAG_DATA)) return n;
+    if (n != (int)len || len < sizeof(*hdr) || !(ntohs(hdr->flags) & SSCP_FLAG_DATA)) return n;
     now = sscp_now_time();
     if (!link->packets) {
         link->first = now; link->min_gap = UINT32_MAX; link->tick_packets = 1;

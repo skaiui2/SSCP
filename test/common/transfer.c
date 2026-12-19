@@ -1,6 +1,7 @@
 #include "transfer.h"
 #include <stdio.h>
 #include <string.h>
+#include <arpa/inet.h>
 #include <inttypes.h>
 static unsigned char byte_at(uint64_t offset)
 {
@@ -38,7 +39,7 @@ int transfer_input(struct transfer *t, void *buf, size_t len)
     int result;
     if (t->started && sscp_is_closed(t->fd)) return 0;
     result = sscp_input(NULL, buf, len);
-    if (!result && len >= sizeof(*hdr) && (hdr->flags & SSCP_FLAG_CONNECT)) t->started = 1;
+    if (!result && len >= sizeof(*hdr) && (ntohs(hdr->flags) & SSCP_FLAG_CONNECT)) t->started = 1;
     if (result < 0 && t->started && sscp_is_closed(t->fd)) return 0;
     return result;
 }
