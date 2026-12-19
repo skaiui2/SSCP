@@ -72,7 +72,8 @@ def build_bench(out_dir: Path) -> Path:
     cmd = [
         cc, '-std=gnu99', '-O3', '-DNDEBUG',
         f'-I{REPO}', f'-I{REPO / "lib" / "include"}',
-        '-DMTU=1280', '-DCWND_WIN_MAX=2097152',
+        '-DMTU=1280', '-DCWND_WIN_MAX=67108864U', '-DSSCP_RECV_LIMIT=134217728U',
+        '-DSEND_WIN_INIT=SSCP_RECV_LIMIT', '-DRECV_WIN_INIT=SSCP_RECV_LIMIT',
     ]
     if platform.system() == 'Windows':
         cmd.append(f'-I{REPO / "test" / "virtual" / "compat"}')

@@ -110,7 +110,7 @@ static int fairness_step(struct transfer *app, uint64_t *count, int feed)
     if (app->stream->state != SSCP_ESTABLISHED) return 0;
     app->established = 1;
     if (app->sender) {
-        if (!feed || app->stream->snd_seq_q - app->stream->snd_una >= 4194304) return 0;
+        if (!feed || app->stream->snd_seq_q - app->stream->snd_nxt >= 4194304) return 0;
         memset(buf, app->fd, sizeof(buf));
         n = sscp_send(app->fd, buf, sizeof(buf));
         if (n == SSCP_ERR_NOBUF) return 0;

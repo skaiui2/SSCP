@@ -246,7 +246,7 @@ static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, int staggere
             struct sscp_stream *st = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)sid_tx[i]);
             if (st && st->state == SSCP_ESTABLISHED) {
                 for (int k = 0; k < 16; ++k) {
-                    if (st->snd_seq_q - st->snd_una >= 6 * 1024 * 1024) break;
+                    if (st->snd_seq_q - st->snd_nxt >= 6 * 1024 * 1024) break;
                     if (sscp_send(sid_tx[i], sbuf, sizeof(sbuf)) != 0) break;
                 }
             }
@@ -363,7 +363,7 @@ static int run_mixed(double dur_s, enum sscp_cc_id cc) {
             struct sscp_stream *st = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)sfd);
             if (st && st->state == SSCP_ESTABLISHED) {
                 for (int k = 0; k < 16; ++k) {
-                    if (st->snd_seq_q - st->snd_una >= 6 * 1024 * 1024) break;
+                    if (st->snd_seq_q - st->snd_nxt >= 6 * 1024 * 1024) break;
                     if (sscp_send(sfd, sbuf, sizeof(sbuf)) != 0) break;
                 }
             }

@@ -64,7 +64,7 @@ int transfer_step(struct transfer *t)
         printf("[%c][SSCP] established\n", t->sender ? 'A' : 'B');
     }
     if (t->sender) {
-        while (t->sent < t->total && t->stream->snd_seq_q - t->stream->snd_una < t->send_backlog_bytes) {
+        while (t->sent < t->total && t->stream->snd_seq_q - t->stream->snd_nxt < t->send_backlog_bytes) {
             size_t count = (size_t)min(t->total - t->sent, sizeof(buf));
             int result;
             if (t->file) {
@@ -75,7 +75,7 @@ int transfer_step(struct transfer *t)
                 memcpy(buf, t->pending, t->pending_size);
                 count = t->pending_size;
             } else {
-                size_t available = t->send_backlog_bytes - (t->stream->snd_seq_q - t->stream->snd_una);
+                size_t available = t->send_backlog_bytes - (t->stream->snd_seq_q - t->stream->snd_nxt);
                 count = (size_t)min(t->total - t->sent, sizeof(buf) / MSS * MSS);
                 if (count > available) count = available / MSS * MSS;
                 if (!count) break;
