@@ -344,8 +344,6 @@ static void sscp_timer_retrans_cb(void *arg)
     ss->fr_active = 0;
     ss->tlp_sent = 0;
     ss->recover_seq = 0;
-    ss->pacing_gain_q16 = SSCP_GAIN_ONE_Q16;
-    ss->pacing_next_tick = sscp_now_time();
 
     if (ss->cc_ops->on_timeout)
         ss->cc_ops->on_timeout(ss);
@@ -1079,7 +1077,8 @@ void sscp_snd_buf_free(struct sscp_stream *ss, uint32_t ack)
                 ss->sacked_bytes = 0;
             sb->sacked = 0;
         }
-        ss->pacing_work_sum_q32 -= sb->pacing_work_q32;
+        if (ss->cc_ops->on_pkt_free)
+            ss->cc_ops->on_pkt_free(ss, sb);
         list_remove(cur);
         sscp_buf_free(ss, sb);
         ss->snd_q_count--;
@@ -1185,8 +1184,6 @@ static inline void sscp_enter_recovery(struct sscp_stream *ss)
 
     ss->fr_active = 1;
     ss->recover_seq = ss->snd_nxt;
-    ss->pacing_gain_q16 = SSCP_GAIN_ONE_Q16;
-    ss->pacing_next_tick = sscp_now_time();
 
     if (ss->cc_ops->on_loss)
         ss->cc_ops->on_loss(ss);
@@ -1610,26 +1607,6 @@ static void sscp_timer_rack_cb(void *arg)
         sscp_tlp_probe(ss);
 }
 
-static void sscp_pacing_update_gain(struct sscp_stream *ss)
-{
-    uint32_t now;
-    uint64_t gain;
-
-    if (ss->fr_active || ss->timeout_count)
-        return;
-
-    now = sscp_now_time();
-    if (!SEQ_GEQ(now, ss->pacing_next_tick))
-        return;
-
-    gain = (ss->pacing_work_sum_q32 + (1ULL << 15)) >> 16;
-    if (ss->cc_ops->pacing_gain)
-        ss->pacing_gain_q16 = ss->cc_ops->pacing_gain(ss, gain);
-    else
-        ss->pacing_gain_q16 = (uint32_t)max(gain, SSCP_GAIN_ONE_Q16);
-    ss->pacing_next_tick = now + ss->srtt;
-}
-
 static int sscp_handle_dupack(struct sscp_stream *ss)
 {
     int sent = 0;
@@ -1670,7 +1647,6 @@ static void sscp_process_ack(struct sscp_stream *ss,
     old_una = ss->snd_una;
     if (SEQ_GT(ack, old_una)) {
         acked = ack - old_una;
-        sscp_pacing_update_gain(ss);
         sscp_exit_recovery(ss, ack);
         if (ss->cc_ops->on_ack)
             ss->cc_ops->on_ack(ss, acked);
@@ -1795,26 +1771,6 @@ static int sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
     return 0;
 }
 
-static uint64_t sscp_pacing_time(struct sscp_stream *ss, uint32_t frag_len)
-{
-    uint32_t rtt;
-    uint32_t gain_q16;
-    uint64_t pacing_time;
-    uint64_t reciprocal_q32;
-
-    if (!ss->srtt)
-        return (uint64_t)SSCP_TICK_SCALE << SSCP_PACING_SHIFT;
-
-    rtt = ss->srtt + min(ss->rtt_jitter >> 1, ss->srtt >> 2);
-    gain_q16 = ss->pacing_gain_q16;
-    reciprocal_q32 = (uint64_t)SSCP_GAIN_ONE_Q16 << SSCP_PACING_SHIFT;
-    reciprocal_q32 /= gain_q16;
-
-    pacing_time = ((uint64_t)frag_len * rtt * reciprocal_q32) / ss->cwnd;
-
-    return pacing_time;
-}
-
 /*
  * The packet preceding `schedule_next` is the last pacing scheduling packet, 
  * while `pacing_next` is the first pacing scheduling packet to be sent.
@@ -1846,11 +1802,9 @@ static void sscp_output_to_pacing(struct sscp_stream *ss, uint32_t available)
             ss->pacing_next = sb;
         }
 
-        sb->pacing_work_q32 = ss->cc_ops->pacing_work(ss, frag_len);
-        ss->pacing_work_sum_q32 += sb->pacing_work_q32;
-
         sb->sent_time = ss->pacing_next_time;
-        ss->pacing_next_time += sscp_pacing_time(ss, frag_len);
+        if (ss->cc_ops->pacing_time)
+            ss->pacing_next_time += ss->cc_ops->pacing_time(ss, sb, frag_len);
 
         if (next == &ss->snd_q) {
             ss->schedule_next = NULL;
@@ -2620,6 +2574,56 @@ int sscp_is_closed(int fd)
     return ss->state == SSCP_CLOSED && list_empty(&ss->rcv_data_q);
 }
 
+struct sscp_bp {
+    uint64_t work_sum_q32;
+    uint32_t gain_q16;
+    uint32_t next_tick;
+};
+
+static void sscp_bp_init(struct sscp_bp *bp)
+{
+    bp->work_sum_q32 = 0;
+    bp->gain_q16 = SSCP_GAIN_ONE_Q16;
+    bp->next_tick = sscp_now_time();
+}
+
+static void sscp_bp_reset(struct sscp_bp *bp)
+{
+    bp->gain_q16 = SSCP_GAIN_ONE_Q16;
+    bp->next_tick = sscp_now_time();
+}
+
+static void sscp_bp_update_gain(const struct sscp_stream *ss,
+                                struct sscp_bp *bp)
+{
+    uint32_t now;
+    uint64_t gain;
+
+    if (ss->fr_active || ss->timeout_count)
+        return;
+    now = sscp_now_time();
+    if (!SEQ_GEQ(now, bp->next_tick))
+        return;
+    gain = (bp->work_sum_q32 + (1ULL << 15)) >> 16;
+    bp->gain_q16 = (uint32_t)max(gain, (uint64_t)SSCP_GAIN_ONE_Q16);
+    bp->next_tick = now + ss->srtt;
+}
+
+static uint64_t sscp_bp_interval(const struct sscp_stream *ss,
+                                 const struct sscp_bp *bp,
+                                 uint32_t frag_len)
+{
+    uint32_t rtt;
+    uint64_t reciprocal_q32;
+
+    if (!ss->srtt)
+        return (uint64_t)SSCP_TICK_SCALE << SSCP_PACING_SHIFT;
+
+    rtt = ss->srtt + min(ss->rtt_jitter >> 1, ss->srtt >> 2);
+    reciprocal_q32 = ((uint64_t)SSCP_GAIN_ONE_Q16 << SSCP_PACING_SHIFT) / bp->gain_q16;
+    return ((uint64_t)frag_len * rtt * reciprocal_q32) / ss->cwnd;
+}
+
 /* Shared pacing work helper: converts predicted (w, next_w) into Q32 work. */
 static uint64_t sscp_pacing_work_from_window(const struct sscp_stream *ss,
                                              uint64_t w,
@@ -2725,6 +2729,8 @@ struct sscp_prob_ctx {
     double adapt_m2r;
     double adapt_cfr;
     double adapt_mr0;
+
+    struct sscp_bp bp;
 };
 
 static void sscp_prob_adapt_reset(struct sscp_prob_ctx *pc)
@@ -2985,15 +2991,15 @@ static void sscp_prob_update_phase(struct sscp_stream *ss, float q)
     if (pc->phase == prev_phase)
         return;
 
-    ss->pacing_next_tick = now;
+    pc->bp.next_tick = now;
     if (pc->phase == SSCP_PROB_PHASE_DEC) {
         float dec_gain = 1.0f - SSCP_PROB_BETA_DEC * (q / SSCP_Q_HIGH_F);
 
         dec_gain = max(dec_gain, 0.5f);
         dec_gain = min(dec_gain, 1.0f);
-        ss->pacing_gain_q16 = (uint32_t)(dec_gain * (float)SSCP_GAIN_ONE_Q16);
+        pc->bp.gain_q16 = (uint32_t)(dec_gain * (float)SSCP_GAIN_ONE_Q16);
     } else {
-        ss->pacing_gain_q16 = SSCP_GAIN_ONE_Q16;
+        pc->bp.gain_q16 = SSCP_GAIN_ONE_Q16;
     }
 }
 
@@ -3064,15 +3070,59 @@ static void sscp_prob_init(struct sscp_stream *ss)
     pc->phase = SSCP_PROB_PHASE_INC;
     pc->last_pkt_cnt = ss->packet_count;
     pc->last_rtx_cnt = ss->rtx_cnt;
+    sscp_bp_init(&pc->bp);
+}
+
+static void sscp_prob_update_gain(const struct sscp_stream *ss,
+                                  struct sscp_prob_ctx *pc)
+{
+    uint32_t now;
+    uint64_t gain;
+    uint64_t g_max;
+
+    if (ss->fr_active || ss->timeout_count)
+        return;
+    now = sscp_now_time();
+    if (!SEQ_GEQ(now, pc->bp.next_tick))
+        return;
+
+    gain = (pc->bp.work_sum_q32 + (1ULL << 15)) >> 16;
+    if (pc->phase == SSCP_PROB_PHASE_DEC) {
+        gain = max(gain, (uint64_t)(SSCP_GAIN_ONE_Q16 >> 1));
+        gain = min(gain, (uint64_t)SSCP_GAIN_ONE_Q16);
+        pc->bp.gain_q16 = (uint32_t)gain;
+        pc->bp.next_tick = now + ss->srtt;
+        return;
+    }
+
+    if (ss->cwnd >= pc->ssthresh)
+        g_max = ((uint64_t)SSCP_GAIN_ONE_Q16 * 5U) / 4U;
+    else
+        g_max = (uint64_t)SSCP_GAIN_ONE_Q16 << 1;
+
+    gain = max(gain, (uint64_t)SSCP_GAIN_ONE_Q16);
+    gain = min(gain, g_max);
+    pc->bp.gain_q16 = (uint32_t)gain;
+    pc->bp.next_tick = now + ss->srtt;
 }
 
 static void sscp_prob_on_ack(struct sscp_stream *ss, uint32_t acked)
 {
+    struct sscp_prob_ctx *pc = ss->cc_ctx;
+
     if (acked == 0)
         return;
+    sscp_prob_update_gain(ss, pc);
     sscp_prob_update_loss(ss);
     sscp_prob_eval(ss);
     sscp_prob_update_cwnd(ss, acked);
+}
+
+static void sscp_prob_on_loss(struct sscp_stream *ss)
+{
+    struct sscp_prob_ctx *pc = ss->cc_ctx;
+
+    sscp_bp_reset(&pc->bp);
 }
 
 static void sscp_prob_on_timeout(struct sscp_stream *ss)
@@ -3081,6 +3131,7 @@ static void sscp_prob_on_timeout(struct sscp_stream *ss)
 
     /* Sustained 100%-loss / blackout pushes fast loss estimate upward */
     pc->p = (pc->p * 7U + 65535U) >> 3;
+    sscp_bp_reset(&pc->bp);
 }
 
 static uint64_t sscp_prob_pacing_work_dec(float w, float w_min,
@@ -3146,11 +3197,12 @@ static uint64_t sscp_prob_pacing_work_inc(const struct sscp_stream *ss,
     return sscp_pacing_work_from_window(ss, w_u, next_w, frag_len);
 }
 
-static uint64_t sscp_prob_pacing_work(struct sscp_stream *ss,
+static uint64_t sscp_prob_pacing_time(struct sscp_stream *ss,
+                                      struct sscp_buf *sb,
                                       uint32_t frag_len)
 {
     struct sscp_prob_ctx *pc = ss->cc_ctx;
-    uint32_t flight = ss->schedule_next->seq - ss->snd_una;
+    uint32_t flight = sb->seq - ss->snd_una;
     float w_min = (float)(SSCP_PROB_CWND_MIN_SEGS * (uint32_t)MSS);
     float w = (float)ss->cwnd;
     float q;
@@ -3162,31 +3214,19 @@ static uint64_t sscp_prob_pacing_work(struct sscp_stream *ss,
         q = (float)logistic(pc->gamma_q16) / 65535.0f;
 
     if (pc->phase == SSCP_PROB_PHASE_DEC)
-        return sscp_prob_pacing_work_dec(w, w_min, flight, frag_len, q);
-    return sscp_prob_pacing_work_inc(ss, w, flight, frag_len, q);
+        sb->pacing_work_q32 = sscp_prob_pacing_work_dec(w, w_min, flight, frag_len, q);
+    else
+        sb->pacing_work_q32 = sscp_prob_pacing_work_inc(ss, w, flight, frag_len, q);
+
+    pc->bp.work_sum_q32 += sb->pacing_work_q32;
+    return sscp_bp_interval(ss, &pc->bp, frag_len);
 }
 
-static uint32_t sscp_prob_pacing_gain(struct sscp_stream *ss,
-                                      uint64_t raw_gain_q16)
+static void sscp_prob_on_pkt_free(struct sscp_stream *ss, struct sscp_buf *sb)
 {
     struct sscp_prob_ctx *pc = ss->cc_ctx;
-    uint64_t gain = raw_gain_q16;
-    uint64_t g_max;
 
-    if (pc->phase == SSCP_PROB_PHASE_DEC) {
-        gain = max(gain, (uint64_t)(SSCP_GAIN_ONE_Q16 >> 1));
-        gain = min(gain, (uint64_t)SSCP_GAIN_ONE_Q16);
-        return (uint32_t)gain;
-    }
-
-    if (ss->cwnd >= pc->ssthresh)
-        g_max = ((uint64_t)SSCP_GAIN_ONE_Q16 * 5U) / 4U;
-    else
-        g_max = (uint64_t)SSCP_GAIN_ONE_Q16 << 1;
-
-    gain = max(gain, (uint64_t)SSCP_GAIN_ONE_Q16);
-    gain = min(gain, g_max);
-    return (uint32_t)gain;
+    pc->bp.work_sum_q32 -= sb->pacing_work_q32;
 }
 
 static const struct sscp_cc_ops sscp_prob_ops = {
@@ -3195,16 +3235,17 @@ static const struct sscp_cc_ops sscp_prob_ops = {
     .on_ack      = sscp_prob_on_ack,
     .on_rtt      = sscp_prob_on_rtt,
     .on_sample   = sscp_prob_on_sample,
-    .on_loss     = NULL,
+    .on_loss     = sscp_prob_on_loss,
     .on_timeout  = sscp_prob_on_timeout,
     .on_tx_start = NULL,
-    .pacing_work = sscp_prob_pacing_work,
-    .pacing_gain = sscp_prob_pacing_gain
+    .pacing_time = sscp_prob_pacing_time,
+    .on_pkt_free = sscp_prob_on_pkt_free
 };
 
 struct sscp_aimd_ctx {
     uint32_t ssthresh;
     uint32_t cwnd_cnt;
+    struct sscp_bp bp;
 };
 
 static void sscp_aimd_init(struct sscp_stream *ss)
@@ -3214,6 +3255,7 @@ static void sscp_aimd_init(struct sscp_stream *ss)
     ss->cwnd = SSCP_IW_SEGS * MSS;
     ac->ssthresh = CWND_WIN_MAX;
     ac->cwnd_cnt = 0;
+    sscp_bp_init(&ac->bp);
 }
 
 static void sscp_aimd_on_ack(struct sscp_stream *ss, uint32_t acked)
@@ -3223,6 +3265,8 @@ static void sscp_aimd_on_ack(struct sscp_stream *ss, uint32_t acked)
 
     if (acked == 0 || ss->fr_active)
         return;
+
+    sscp_bp_update_gain(ss, &ac->bp);
 
     if (ss->cwnd < ac->ssthresh) {
         next_cwnd = (uint64_t)ss->cwnd + (uint64_t)acked;
@@ -3248,6 +3292,7 @@ static void sscp_aimd_on_loss(struct sscp_stream *ss)
     ac->ssthresh = half > minimum ? half : minimum;
     ss->cwnd = ac->ssthresh;
     ac->cwnd_cnt = 0;
+    sscp_bp_reset(&ac->bp);
 }
 
 static void sscp_aimd_on_timeout(struct sscp_stream *ss)
@@ -3259,13 +3304,15 @@ static void sscp_aimd_on_timeout(struct sscp_stream *ss)
     ac->ssthresh = half > minimum ? half : minimum;
     ss->cwnd = MSS;
     ac->cwnd_cnt = 0;
+    sscp_bp_reset(&ac->bp);
 }
 
-static uint64_t sscp_aimd_pacing_work(struct sscp_stream *ss,
+static uint64_t sscp_aimd_pacing_time(struct sscp_stream *ss,
+                                      struct sscp_buf *sb,
                                       uint32_t frag_len)
 {
     struct sscp_aimd_ctx *ac = ss->cc_ctx;
-    uint32_t flight = ss->schedule_next->seq - ss->snd_una;
+    uint32_t flight = sb->seq - ss->snd_una;
     uint64_t w = ss->cwnd;
     uint32_t dw;
 
@@ -3285,7 +3332,16 @@ static uint64_t sscp_aimd_pacing_work(struct sscp_stream *ss,
         dw = (uint32_t)(((uint64_t)MSS * frag_len) / w);
     }
 
-    return sscp_pacing_work_from_window(ss, w, w + dw, frag_len);
+    sb->pacing_work_q32 = sscp_pacing_work_from_window(ss, w, w + dw, frag_len);
+    ac->bp.work_sum_q32 += sb->pacing_work_q32;
+    return sscp_bp_interval(ss, &ac->bp, frag_len);
+}
+
+static void sscp_aimd_on_pkt_free(struct sscp_stream *ss, struct sscp_buf *sb)
+{
+    struct sscp_aimd_ctx *ac = ss->cc_ctx;
+
+    ac->bp.work_sum_q32 -= sb->pacing_work_q32;
 }
 
 static const struct sscp_cc_ops sscp_aimd_ops = {
@@ -3296,8 +3352,8 @@ static const struct sscp_cc_ops sscp_aimd_ops = {
     .on_loss     = sscp_aimd_on_loss,
     .on_timeout  = sscp_aimd_on_timeout,
     .on_tx_start = NULL,
-    .pacing_work = sscp_aimd_pacing_work,
-    .pacing_gain = NULL
+    .pacing_time = sscp_aimd_pacing_time,
+    .on_pkt_free = sscp_aimd_on_pkt_free
 };
 
 struct sscp_cubic_ctx {
@@ -3309,6 +3365,7 @@ struct sscp_cubic_ctx {
     uint32_t k;
     uint32_t tcp_cwnd;
     uint32_t ack_cnt;
+    struct sscp_bp bp;
 };
 
 /*
@@ -3376,6 +3433,7 @@ static void sscp_cubic_init(struct sscp_stream *ss)
 
     ss->cwnd = SSCP_IW_SEGS * MSS;
     cc->ssthresh = CWND_WIN_MAX;
+    sscp_bp_init(&cc->bp);
 }
 
 static void sscp_cubic_on_ack(struct sscp_stream *ss,
@@ -3392,6 +3450,8 @@ static void sscp_cubic_on_ack(struct sscp_stream *ss,
 
     if (acked == 0 || ss->fr_active)
         return;
+
+    sscp_bp_update_gain(ss, &cc->bp);
 
     if (ss->cwnd < cc->ssthresh) {
         uint32_t thresh = ss->rtt_jitter << 2;
@@ -3473,6 +3533,7 @@ static void sscp_cubic_on_loss(struct sscp_stream *ss)
     ss->cwnd = cc->ssthresh;
     cc->cwnd_cnt = 0;
     cc->epoch_start = 0;
+    sscp_bp_reset(&cc->bp);
 }
 
 static void sscp_cubic_on_timeout(struct sscp_stream *ss)
@@ -3488,13 +3549,15 @@ static void sscp_cubic_on_timeout(struct sscp_stream *ss)
     cc->cwnd_cnt = 0;
     cc->w_max = 0;
     cc->epoch_start = 0;
+    sscp_bp_reset(&cc->bp);
 }
 
-static uint64_t sscp_cubic_pacing_work(struct sscp_stream *ss,
+static uint64_t sscp_cubic_pacing_time(struct sscp_stream *ss,
+                                       struct sscp_buf *sb,
                                        uint32_t frag_len)
 {
     struct sscp_cubic_ctx *cc = ss->cc_ctx;
-    uint32_t flight = ss->schedule_next->seq - ss->snd_una;
+    uint32_t flight = sb->seq - ss->snd_una;
     uint64_t w = ss->cwnd;
     uint32_t dw;
     uint32_t dw_rtt;
@@ -3517,7 +3580,16 @@ static uint64_t sscp_cubic_pacing_work(struct sscp_stream *ss,
         dw = (uint32_t)(((uint64_t)dw_rtt * frag_len) / w);
     }
 
-    return sscp_pacing_work_from_window(ss, w, w + dw, frag_len);
+    sb->pacing_work_q32 = sscp_pacing_work_from_window(ss, w, w + dw, frag_len);
+    cc->bp.work_sum_q32 += sb->pacing_work_q32;
+    return sscp_bp_interval(ss, &cc->bp, frag_len);
+}
+
+static void sscp_cubic_on_pkt_free(struct sscp_stream *ss, struct sscp_buf *sb)
+{
+    struct sscp_cubic_ctx *cc = ss->cc_ctx;
+
+    cc->bp.work_sum_q32 -= sb->pacing_work_q32;
 }
 
 static void sscp_cubic_on_tx_start(struct sscp_stream *ss)
@@ -3535,8 +3607,8 @@ static const struct sscp_cc_ops sscp_cubic_ops = {
     .on_loss     = sscp_cubic_on_loss,
     .on_timeout  = sscp_cubic_on_timeout,
     .on_tx_start = sscp_cubic_on_tx_start,
-    .pacing_work = sscp_cubic_pacing_work,
-    .pacing_gain = NULL
+    .pacing_time = sscp_cubic_pacing_time,
+    .on_pkt_free = sscp_cubic_on_pkt_free
 };
 
 static int sscp_install_cc(struct sscp_stream *ss,
@@ -3576,9 +3648,6 @@ static int sscp_install_cc(struct sscp_stream *ss,
     ss->dup_acks = 0;
     ss->fr_active = 0;
     ss->recover_seq = 0;
-    ss->pacing_work_sum_q32 = 0;
-    ss->pacing_gain_q16 = SSCP_GAIN_ONE_Q16;
-    ss->pacing_next_tick = sscp_now_time();
 
     if (ss->cc_ops->init)
         ss->cc_ops->init(ss);

@@ -176,6 +176,7 @@ enum sscp_cc_id {
 };
 
 struct sscp_stream;
+struct sscp_buf;
 
 /*
  * Congestion control callback table.
@@ -191,8 +192,8 @@ struct sscp_cc_ops {
     void (*on_loss)(struct sscp_stream *ss);
     void (*on_timeout)(struct sscp_stream *ss);
     void (*on_tx_start)(struct sscp_stream *ss);
-    uint64_t (*pacing_work)(struct sscp_stream *ss, uint32_t frag_len);
-    uint32_t (*pacing_gain)(struct sscp_stream *ss, uint64_t raw_gain_q16);
+    uint64_t (*pacing_time)(struct sscp_stream *ss, struct sscp_buf *sb, uint32_t frag_len);
+    void (*on_pkt_free)(struct sscp_stream *ss, struct sscp_buf *sb);
 };
 
 struct sscp_stream {
@@ -282,10 +283,6 @@ struct sscp_stream {
     uint8_t cc_id;
     const struct sscp_cc_ops *cc_ops;
     void *cc_ctx;
-
-    uint64_t pacing_work_sum_q32; // sum of in-flight next-RTT pacing work, Q32.32
-    uint32_t pacing_gain_q16; // fixed pacing gain for current RTT round, Q16
-    uint32_t pacing_next_tick; // next timestamp to refresh pacing_gain_q16
 };
 
 /*
