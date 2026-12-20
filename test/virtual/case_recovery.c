@@ -436,12 +436,13 @@ static int run_unit_timer_guard_test(void)
     for (i = 0; i < 20 * (int)SSCP_TICK_SCALE; ++i)
         assert(vnet_step() == 0);
 
-    /* Case 1: SACK over hole where all segments are already retransmitted -> 0 sent, recovery deferred, no timer reset. */
+    /* Case 1: SACK over hole deletes #3 immediately; #1, #2, #4 stay in flight -> 0 sent, recovery deferred, no timer reset. */
     sscp_process_ack(ss, &sack_buf, una, 65535U);
     assert(g_unit_tx_count == 0);
     assert(ss->fr_active == 0);
     assert(ss->t_rack.active);
-    assert(ss->sacked_bytes == MSS);
+    assert(ss->snd_q_count == 3);
+    assert(ss->flight == 3U * MSS);
     assert(ss->t_retrans.active);
     assert(ss->t_retrans.expire == expire0);
 
@@ -492,8 +493,7 @@ static int run_multi_hole_sack_test(void)
     struct sscp_transport_class ta = {.send = send_a_filtered, .user = &ea};
     struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
     uint64_t steps = 0;
-    uint32_t max_sacked = 0;
-    uint32_t last_sacked = 0;
+    uint32_t last_flight = 0;
     int ok = 0;
 
     reset_counters(4);
@@ -519,11 +519,8 @@ static int run_multi_hole_sack_test(void)
         if (vnet_step() || transfer_step(&g_a) || transfer_step(&g_b))
             break;
         live_a = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)7);
-        if (live_a) {
-            last_sacked = live_a->sacked_bytes;
-            if (last_sacked > max_sacked)
-                max_sacked = last_sacked;
-        }
+        if (live_a)
+            last_flight = live_a->flight;
         if (g_a.done && g_b.done) {
             ok = 1;
             break;
@@ -535,15 +532,15 @@ static int run_multi_hole_sack_test(void)
          g_multi_dropped == MULTI_DROP_COUNT &&
          g_retrans_packets == MULTI_DROP_COUNT &&
          g_timeouts[0] == 0 && g_timeouts[1] == 0 &&
-         max_sacked > 0 && last_sacked == 0 &&
+         last_flight == 0 &&
          g_data_sack_flag == 0 &&
          g_plain_ack_30b > 0 &&
          g_sack_ack_pkts > 0;
 
     printf("TestD(multi_hole_sack): ok=%d dropped=%d retrans=%" PRIu64 " timeouts=%" PRIu64 "/%" PRIu64
-           " max_sacked=%u end_sacked=%u plain_ack=%" PRIu64 " sack_ack=%" PRIu64 "\n",
+           " end_flight=%u plain_ack=%" PRIu64 " sack_ack=%" PRIu64 "\n",
            ok, g_multi_dropped, g_retrans_packets, g_timeouts[0], g_timeouts[1],
-           max_sacked, last_sacked, g_plain_ack_30b, g_sack_ack_pkts);
+           last_flight, g_plain_ack_30b, g_sack_ack_pkts);
 
     transfer_cleanup(&g_a);
     transfer_cleanup(&g_b);
@@ -694,7 +691,7 @@ static int run_send_failure_retry_test(void)
     assert(g_unit_tx_count == 0);
     assert(ss->packet_count == 0);
     assert(ss->snd_nxt == ss->snd_una);
-    assert(ss->pacing_next != NULL);
+    assert(ss->tx_next != NULL);
     assert(ss->t_pacing.active);
 
     for (i = 0; i < 20 * (int)SSCP_TICK_SCALE; ++i)
@@ -705,7 +702,7 @@ static int run_send_failure_retry_test(void)
     assert(g_unit_tx_count == 2);
     assert(ss->packet_count == 2);
     assert(ss->snd_nxt - ss->snd_una == 2U * MSS);
-    assert(ss->pacing_next == NULL);
+    assert(ss->tx_next == NULL);
 
     sscp_stream_free(ss);
     vnet_free();

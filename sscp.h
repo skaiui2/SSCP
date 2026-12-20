@@ -58,12 +58,6 @@ struct sscp_timer {
 #ifndef SSCP_RTT_SAMPLE_MAX
 #define SSCP_RTT_SAMPLE_MAX (30000U * (SSCP_TICK_SCALE))
 #endif
-#ifndef RETRANS_RECO_MAX
-#define RETRANS_RECO_MAX 1
-#endif
-#ifndef RETRANS_GAP_MAX
-#define RETRANS_GAP_MAX  4
-#endif
 #define SSCP_SACK_MAX_WORDS 64U
 #ifndef SSCP_IW_SEGS
 #define SSCP_IW_SEGS     10U
@@ -115,13 +109,13 @@ struct sscp_buf {
     size_t len;
     uint32_t seq; // save it from hdr.
     uint32_t pkt_id;
-    uint64_t sent_time; // planned pacing send time, Q32.32 ticks
     uint64_t pacing_work_q32; // predicted next-RTT pacing work, Q32.32
     uint32_t tx_inflight; // bytes in flight on initial send; 0 once retransmitted
     uint32_t last_tx_time; // timestamp of most recent transmission
     uint8_t dir:1;
+    uint8_t in_flight:1;
+    uint8_t sent_once:1;
     uint8_t retransmitted:1;
-    uint8_t sacked:1;
     uint8_t *data;
     uint32_t payload_off;
 };
@@ -237,14 +231,13 @@ struct sscp_stream {
     uint32_t rttvar;                    // RTT variation (RFC 6298, for RTO)
     uint32_t rtt_jitter;                // smoothed |rtt_sample - srtt| for pacing
     uint32_t rto;                       // retransmission timeout
-    uint32_t rto_recovery;
 
     uint16_t timeout_count;             // consecutive timeout counter
 
-    struct list_node snd_q;             // send queue (in-order)
+    struct list_node snd_q;             // unconfirmed segments (in-order)
     uint32_t snd_q_count;
-    struct sscp_buf *pacing_next;        // next scheduled packet to send
-    struct sscp_buf *schedule_next;      // next packet not handed to pacing
+    struct sscp_buf *tx_next;           // earliest ready (!in_flight) segment
+    uint32_t flight;                    // total bytes of in_flight segments
     uint64_t pacing_next_time;
 
     struct rb_root rcv_buf_q;           // out-of-order receive tree
@@ -270,11 +263,13 @@ struct sscp_stream {
 
     uint8_t fr_active;
     uint32_t recover_seq;
-    uint32_t sacked_bytes;
     uint32_t rtx_cnt;                   // monotonic retransmitted segment counter
+    uint32_t delivered_cnt;             // monotonic confirmed segment counter
+    uint32_t lost_cnt;                  // monotonic loss-marked segment counter
     uint8_t rack_active;                // RACK has a valid latest-acked packet
     uint8_t rack_reord;                 // packet reordering observed on path
     uint8_t tlp_sent;                   // tail loss probe sent for current tail
+    uint8_t tlp_pending;                // pending tail loss probe for sscp_output
     uint32_t rack_xmit_ts;              // RACK.xmit_ts (RFC 8985)
     uint32_t rack_end_seq;              // RACK.end_seq tie-breaker
     uint32_t rack_rtt;                  // RACK.rtt of latest-acked packet
