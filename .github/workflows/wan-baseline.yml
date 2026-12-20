@@ -44,6 +44,9 @@ jobs:
             fi
           done <<< "$RUNS"
 
+      - name: Verify WAN link simulator invariants (T1-T8)
+        run: python3 test/wan_baseline/verify_netsim.py
+
       - name: Run 24-case Real-WAN dataset baseline suite
         env:
           CC_MODES: ${{ inputs.cc || 'prob,cubic,aimd' }}

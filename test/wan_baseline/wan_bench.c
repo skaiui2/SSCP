@@ -25,6 +25,7 @@
 #include <math.h>
 
 #include "sscp.h"
+#include "netsim.h"
 
 static uint64_t g_now_tick = 0;
 uint64_t sscp_now_time(void) { return g_now_tick; }
@@ -43,22 +44,8 @@ struct pkt_ev {
 static struct pkt_ev *g_pool = NULL, *g_free_head = NULL;
 static struct pkt_ev *g_wheel_head[WHEEL_SIZE], *g_wheel_tail[WHEEL_SIZE];
 
-static int g_link_mode = 0; /* 0=trace+fifo, 1=policer, 2=shallow */
-static double g_cap_mbps = 100.0;
-static double g_base_rtt_ms = 180.0;
-static double g_max_q_ms = 250.0;
-static double g_tb_tokens = 0.0;
-static double g_tb_burst = 32768.0;
-static double g_tb_last_ms = 0.0;
-
-static double g_next_tx_ms[2];
+static struct netsim_link g_link;
 static uint64_t g_last_deliv[2][MAX_F];
-static uint64_t g_tx_bytes_all = 0, g_q_drops = 0, g_p_drops = 0;
-
-struct tslot { uint8_t lost; float up_ms; float dn_ms; };
-static struct tslot *g_trace = NULL;
-static size_t g_trace_n = 0;
-static double g_trace_dt = 50.0;
 
 static void pool_reset(void) {
     memset(g_wheel_head, 0, sizeof(g_wheel_head));
@@ -68,41 +55,7 @@ static void pool_reset(void) {
         g_pool[i].next = g_free_head;
         g_free_head = &g_pool[i];
     }
-    g_next_tx_ms[0] = g_next_tx_ms[1] = 0.0;
     memset(g_last_deliv, 0, sizeof(g_last_deliv));
-    g_tx_bytes_all = 0;
-    g_q_drops = 0;
-    g_p_drops = 0;
-    g_tb_last_ms = 0.0;
-}
-
-static int load_trace(const char *path) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) return -1;
-    free(g_trace);
-    size_t cap = 4096;
-    g_trace = (struct tslot *)calloc(cap, sizeof(*g_trace));
-    g_trace_n = 0;
-    char line[256];
-    if (!fgets(line, sizeof(line), fp)) { fclose(fp); return -1; }
-    double prev_t = -1.0;
-    while (fgets(line, sizeof(line), fp)) {
-        long seq; double sm; int lost; float up, dn;
-        if (sscanf(line, "%ld,%lf,%d,%f,%f", &seq, &sm, &lost, &up, &dn) < 5) continue;
-        if (prev_t >= 0.0 && g_trace_n == 1 && (sm - prev_t) > 0.5)
-            g_trace_dt = sm - prev_t;
-        prev_t = sm;
-        if (g_trace_n == cap) {
-            cap *= 2;
-            g_trace = (struct tslot *)realloc(g_trace, cap * sizeof(*g_trace));
-        }
-        g_trace[g_trace_n].lost = (uint8_t)(lost ? 1 : 0);
-        g_trace[g_trace_n].up_ms = up > 0 ? up : 0;
-        g_trace[g_trace_n].dn_ms = dn > 0 ? dn : 0;
-        g_trace_n++;
-    }
-    fclose(fp);
-    return g_trace_n > 20 ? 0 : -1;
 }
 
 struct ep { int dir; int fid; };
@@ -113,47 +66,13 @@ static int link_send(void *user, const void *buf, size_t len) {
     int fid = e->fid & (MAX_F - 1);
     double now = (double)g_now_tick / (double)SSCP_TICK_SCALE;
     double wire_len = (double)len + 42.0;
-    if (dir == 0) g_tx_bytes_all += (uint64_t)wire_len;
+    double deliv_ms = 0.0, q_ms = 0.0;
+    int reason = 0;
 
-    double prop_ms = 0.5 * g_base_rtt_ms;
-    if (g_link_mode == 0 && g_trace_n > 0) {
-        size_t idx = (size_t)(now / g_trace_dt) % g_trace_n;
-        if (dir == 0) {
-            if (g_trace[idx].lost) { g_p_drops++; return (int)len; }
-            prop_ms += g_trace[idx].dn_ms;
-        } else {
-            prop_ms += g_trace[idx].up_ms;
-        }
-    }
+    if (!netsim_transmit(&g_link, dir, now, wire_len, &deliv_ms, &q_ms, &reason))
+        return (int)len;
 
-    double q_ms = 0.0;
-    if (dir == 0) {
-        if (g_link_mode == 1) {
-            double dt_ms = now - g_tb_last_ms;
-            if (dt_ms > 0.0) {
-                g_tb_tokens += (g_cap_mbps * 125.0) * dt_ms;
-                if (g_tb_tokens > g_tb_burst) g_tb_tokens = g_tb_burst;
-                g_tb_last_ms = now;
-            }
-            if (g_tb_tokens < wire_len) {
-                g_p_drops++;
-                return (int)len;
-            }
-            g_tb_tokens -= wire_len;
-            q_ms = 0.0;
-        } else {
-            double start = g_next_tx_ms[0] > now ? g_next_tx_ms[0] : now;
-            double ser_ms = (wire_len * 8.0) / (g_cap_mbps * 1000.0);
-            if (g_max_q_ms > 0.0 && (start - now) + ser_ms > g_max_q_ms) {
-                g_q_drops++;
-                return (int)len;
-            }
-            g_next_tx_ms[0] = start + ser_ms;
-            q_ms = g_next_tx_ms[0] - now;
-        }
-    }
-
-    uint64_t deliv = (uint64_t)((now + prop_ms + q_ms) * (double)SSCP_TICK_SCALE + 0.5);
+    uint64_t deliv = (uint64_t)(deliv_ms * (double)SSCP_TICK_SCALE + 0.5);
     if (deliv <= g_now_tick) deliv = g_now_tick + 1;
     if (deliv < g_last_deliv[dir][fid]) deliv = g_last_deliv[dir][fid];
     g_last_deliv[dir][fid] = deliv;
@@ -266,7 +185,8 @@ static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, int staggere
         }
         if ((t % (10ULL * tpm)) == 0ULL && t >= m_after) {
             double now_ms = (double)t / (double)tpm;
-            double qn = g_next_tx_ms[0] > now_ms ? (g_next_tx_ms[0] - now_ms) : 0.0;
+            double qn = (g_link.ch[0].bn_mode == NETSIM_BN_FIFO && g_link.ch[0].next_tx_ms > now_ms)
+                            ? (g_link.ch[0].next_tx_ms - now_ms) : 0.0;
             qs[nq++] = qn;
         }
     }
@@ -291,11 +211,11 @@ static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, int staggere
         if (sr) sscp_stream_free(sr);
     }
     double mbps = (double)tot_ss * 8.0 / (ss_s * 1e6);
-    double wire = tot_all ? (double)g_tx_bytes_all / (double)tot_all : 0.0;
+    double wire = tot_all ? (double)g_link.ch[0].tx_bytes / (double)tot_all : 0.0;
     double jain = (nflows > 1 && sum_r2 > 1e-12) ? (sum_r * sum_r) / ((double)nflows * sum_r2) : 1.0;
 
     printf("RESULT goodput_mbps=%.2f q50_ms=%.2f q95_ms=%.2f wire_amp=%.3f jain=%.4f min_flow_mbps=%.2f qdrops=%llu\n",
-           mbps, q50, q95, wire, jain, (nflows > 1 ? min_r : mbps), (unsigned long long)g_q_drops);
+           mbps, q50, q95, wire, jain, (nflows > 1 ? min_r : mbps), (unsigned long long)g_link.ch[0].q_drops);
     return 0;
 }
 
@@ -418,7 +338,8 @@ static int run_mixed(double dur_s, enum sscp_cc_id cc) {
         }
         if ((t % (10ULL * tpm)) == 0ULL && t >= m_after) {
             double now_ms = (double)t / (double)tpm;
-            double qn = g_next_tx_ms[0] > now_ms ? (g_next_tx_ms[0] - now_ms) : 0.0;
+            double qn = (g_link.ch[0].bn_mode == NETSIM_BN_FIFO && g_link.ch[0].next_tx_ms > now_ms)
+                            ? (g_link.ch[0].next_tx_ms - now_ms) : 0.0;
             qs[nq++] = qn;
         }
     }
@@ -457,45 +378,46 @@ int main(int argc, char **argv) {
 
     int rc = 0;
     if (strcmp(argv[1], "single") == 0 && argc >= 6) {
-        g_link_mode = 0;
-        g_base_rtt_ms = 180.0;
-        g_max_q_ms = 250.0;
-        if (load_trace(argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
-        g_cap_mbps = atof(argv[4]);
+        netsim_init(&g_link, 180.0, 0x9E3779B97F4A7C15ULL);
+        g_link.ch[0].enforce_fifo_order = 0;
+        g_link.ch[1].enforce_fifo_order = 0;
+        if (argc >= 7 && strcmp(argv[6], "--hard-slot") == 0)
+            g_link.hard_slot_legacy = 1;
+        if (netsim_load_trace(&g_link, argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
+        netsim_set_fifo(&g_link, 0, atof(argv[4]), 250.0);
         rc = run_nflows(1, atof(argv[3]), parse_cc(argv[5]), 0);
     } else if (strcmp(argv[1], "policer") == 0 && argc >= 8) {
-        g_link_mode = 1;
-        g_cap_mbps = atof(argv[4]);
-        g_base_rtt_ms = atof(argv[5]);
-        g_tb_burst = atof(argv[6]) * 1024.0;
-        g_tb_tokens = g_tb_burst;
+        netsim_init(&g_link, atof(argv[5]), 0x9E3779B97F4A7C15ULL);
+        g_link.ch[0].enforce_fifo_order = 0;
+        g_link.ch[1].enforce_fifo_order = 0;
+        netsim_set_policer(&g_link, 0, atof(argv[4]), atof(argv[6]));
         rc = run_nflows(atoi(argv[2]), atof(argv[3]), parse_cc(argv[7]), 0);
     } else if (strcmp(argv[1], "shallow") == 0 && argc >= 8) {
-        g_link_mode = 2;
-        g_cap_mbps = atof(argv[4]);
-        g_base_rtt_ms = atof(argv[5]);
-        g_max_q_ms = atof(argv[6]);
+        netsim_init(&g_link, atof(argv[5]), 0x9E3779B97F4A7C15ULL);
+        g_link.ch[0].enforce_fifo_order = 0;
+        g_link.ch[1].enforce_fifo_order = 0;
+        netsim_set_fifo(&g_link, 0, atof(argv[4]), atof(argv[6]));
         rc = run_nflows(atoi(argv[2]), atof(argv[3]), parse_cc(argv[7]), 0);
     } else if (strcmp(argv[1], "mixed") == 0 && argc >= 6) {
-        g_link_mode = 0;
-        g_base_rtt_ms = 180.0;
-        g_max_q_ms = 250.0;
-        if (load_trace(argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
-        g_cap_mbps = atof(argv[4]);
+        netsim_init(&g_link, 180.0, 0x9E3779B97F4A7C15ULL);
+        g_link.ch[0].enforce_fifo_order = 0;
+        g_link.ch[1].enforce_fifo_order = 0;
+        if (netsim_load_trace(&g_link, argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
+        netsim_set_fifo(&g_link, 0, atof(argv[4]), 250.0);
         rc = run_mixed(atof(argv[3]), parse_cc(argv[5]));
     } else if (strcmp(argv[1], "multiflow") == 0 && argc >= 7) {
-        g_link_mode = 0;
-        g_base_rtt_ms = 180.0;
-        g_max_q_ms = 250.0;
-        if (load_trace(argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
-        g_cap_mbps = atof(argv[5]);
+        netsim_init(&g_link, 180.0, 0x9E3779B97F4A7C15ULL);
+        g_link.ch[0].enforce_fifo_order = 0;
+        g_link.ch[1].enforce_fifo_order = 0;
+        if (netsim_load_trace(&g_link, argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
+        netsim_set_fifo(&g_link, 0, atof(argv[5]), 250.0);
         rc = run_nflows(atoi(argv[3]), atof(argv[4]), parse_cc(argv[6]), 1);
     } else {
         fprintf(stderr, "Invalid arguments\n");
         rc = 1;
     }
 
-    free(g_trace);
+    netsim_free(&g_link);
     free(g_pool);
     return rc;
 }
