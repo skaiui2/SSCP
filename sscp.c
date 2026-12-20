@@ -2742,7 +2742,7 @@ static void sscp_prob_adapt_reset(struct sscp_prob_ctx *pc)
 /*
  * Form B self-attribution span update:
  *   p_k   = r^2(tx_inflight, rtt) when cov > 0, else 0.
- *   S*    = alpha0 * r0 + 0.8 * (1 - p_k) * max(E[r] - r0, 0), in [0.1, 2*r0].
+ *   S*    = alpha0 * r0 + (1 - p_k) * max(E[r] - r0, 0), in [0.1, 2*r0].
  *   S_new = 0.5 * (S_old + S*), beta_d = 2*ln(1.5) / S_new, gamma fixed.
  */
 static void sscp_prob_adapt_commit(struct sscp_prob_ctx *pc)
@@ -2766,7 +2766,7 @@ static void sscp_prob_adapt_commit(struct sscp_prob_ctx *pc)
         excess = pc->adapt_mr - pc->adapt_mr0;
 
     s_max = 2.0 * pc->adapt_mr0;
-    s_star = SSCP_PROB_ALPHA0 * pc->adapt_mr0 + 0.8 * (1.0 - p_k) * excess;
+    s_star = SSCP_PROB_ALPHA0 * pc->adapt_mr0 + (1.0 - p_k) * excess;
     s_star = max(s_star, 0.1);
     s_star = min(s_star, s_max);
 
