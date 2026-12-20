@@ -2855,15 +2855,8 @@ static void sscp_prob_update_loss(struct sscp_stream *ss)
     p_sample = (uint32_t)min(p_raw, 65535ULL);
 
     /* Fast ~1 RTT EMA for prompt DEC release; slow ~4 RTT EMA for trigger */
-    if (pc->p == 0)
-        pc->p = p_sample;
-    else
-        pc->p = (pc->p * 3U + p_sample) >> 2;
-
-    if (pc->p_ema == 0)
-        pc->p_ema = p_sample;
-    else
-        pc->p_ema = (pc->p_ema * 15U + p_sample) >> 4;
+    pc->p = (pc->p * 3U + p_sample) >> 2;
+    pc->p_ema = (pc->p_ema * 15U + p_sample) >> 4;
 
     pc->last_deliv_cnt = ss->delivered_cnt;
     pc->last_lost_cnt = ss->lost_cnt;
