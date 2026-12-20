@@ -55,7 +55,7 @@ static void observe(unsigned direction, int event, const void *buf, size_t len, 
             data_seen[direction] = 1;
         }
         if (len != sizeof(*h) + bytes || !bytes) sequence_ok = 0;
-        if (SEQ_LT(seq, highest_seq[direction])) ++retrans_packets;
+        if (SEQ_LT_32(seq, highest_seq[direction])) ++retrans_packets;
         else {
             if (seq != highest_seq[direction]) sequence_ok = 0;
             highest_seq[direction] = seq + bytes;
@@ -81,10 +81,9 @@ static void check_sequences(void)
         s = container_of(node, struct sscp_stream, node);
         end = s->snd_seq_q;
         if (s->state == SSCP_FIN_WAIT || s->state == SSCP_LAST_ACK) ++end;
-        if (SEQ_GT(s->snd_una, s->snd_nxt) || SEQ_GT(s->snd_nxt, end)) sequence_ok = 0;
+        if (SEQ_GT_32(s->snd_una, s->snd_nxt) || SEQ_GT_32(s->snd_nxt, end)) sequence_ok = 0;
     }
 }
-extern uint32_t sscp_now_time(void);
 int main(int argc, char **argv)
 {
     uint64_t total = UINT64_C(1073741824), sent = 0, received = 0, steps = 0;

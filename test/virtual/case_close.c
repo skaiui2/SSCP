@@ -5,7 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <arpa/inet.h>
-extern uint32_t sscp_now_time(void);
 static struct sscp_stream *sender;
 static int fin_seen;
 static int send_packet(void *user, const void *buf, size_t len)
@@ -28,7 +27,7 @@ static void test_slow_reader_close(const unsigned char *data)
     struct sscp_transport_class ta = {.send = vnet_send, .user = &ea};
     struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
     struct sscp_stream *s, *r;
-    uint32_t settle;
+    uint64_t settle;
     int n;
 
     vnet_init(10, 100, 0, 11);

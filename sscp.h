@@ -16,7 +16,7 @@ typedef void *sscp_timer_handle_t;
 
 struct sscp_timer {
     struct rb_node node;
-    uint32_t expire;
+    uint64_t expire;
     uint32_t timeout;
     sscp_timer_cb_t cb;
     void *arg;
@@ -26,7 +26,7 @@ struct sscp_timer {
 //Set by yourself.
 #define SSCP_DEBUG 0
 #ifndef SSCP_TICK_SCALE
-#define SSCP_TICK_SCALE 1U
+#define SSCP_TICK_SCALE 1000U
 #endif
 #ifndef SSCP_DUMP_SS
 #define SSCP_DUMP_SS 0
@@ -111,7 +111,7 @@ struct sscp_buf {
     uint32_t pkt_id;
     uint64_t pacing_work_q32; // predicted next-RTT pacing work, Q32.32
     uint32_t tx_inflight; // bytes in flight on initial send; 0 once retransmitted
-    uint32_t last_tx_time; // timestamp of most recent transmission
+    uint64_t last_tx_time; // timestamp of most recent transmission
     uint8_t dir:1;
     uint8_t in_flight:1;
     uint8_t sent_once:1;
@@ -202,7 +202,7 @@ struct sscp_stream {
     uint16_t ack_pending;
     uint32_t ack_echo_time;
     uint32_t ack_echo_pkt_id;
-    uint32_t ack_recv_time;
+    uint64_t ack_recv_time;
 
     uint32_t dst_fd;                    // remote endpoint id
     uint32_t src_fd;                    // local endpoint id
@@ -227,7 +227,7 @@ struct sscp_stream {
     uint32_t rtt_sample;
     uint32_t srtt;                      // smoothed RTT
     uint32_t rtt_base;
-    uint32_t rtt_base_ts;
+    uint64_t rtt_base_ts;
     uint32_t rttvar;                    // RTT variation (RFC 6298, for RTO)
     uint32_t rtt_jitter;                // smoothed |rtt_sample - srtt| for pacing
     uint32_t rto;                       // retransmission timeout
@@ -238,7 +238,8 @@ struct sscp_stream {
     uint32_t snd_q_count;
     struct sscp_buf *tx_next;           // earliest ready (!in_flight) segment
     uint32_t flight;                    // total bytes of in_flight segments
-    uint64_t pacing_next_time;
+    uint64_t pacing_next_time;       // next allowed transmit tick
+    uint32_t pacing_frac_q32;           // sub-tick fractional accumulator, Q0.32
 
     struct rb_root rcv_buf_q;           // out-of-order receive tree
     struct list_node rcv_data_q;        // in-order delivered data
@@ -246,9 +247,9 @@ struct sscp_stream {
     uint32_t sb_cc;                     // current receive buffer usage
 
     uint32_t idle_failures;             // idle timeout counter
-    uint32_t last_active;               // last activity timestamp
+    uint64_t last_active;            // last activity timestamp
 
-    uint32_t hs_tx_time;                // initial handshake send timestamp
+    uint64_t hs_tx_time;             // initial handshake send timestamp
     int state;                          // connection state
     uint32_t iss;                       // initial send seq
     uint32_t irs;                       // initial recv seq
@@ -270,7 +271,7 @@ struct sscp_stream {
     uint8_t rack_reord;                 // packet reordering observed on path
     uint8_t tlp_sent;                   // tail loss probe sent for current tail
     uint8_t tlp_pending;                // pending tail loss probe for sscp_output
-    uint32_t rack_xmit_ts;              // RACK.xmit_ts (RFC 8985)
+    uint64_t rack_xmit_ts;           // RACK.xmit_ts (RFC 8985)
     uint32_t rack_end_seq;              // RACK.end_seq tie-breaker
     uint32_t rack_rtt;                  // RACK.rtt of latest-acked packet
     uint32_t rack_fack;                 // highest end_seq ACKed or SACKed
@@ -283,15 +284,17 @@ struct sscp_stream {
 /*
  * Greater than:
  */
-#define SEQ_GT(a,b)  ((int32_t)((a) - (b)) > 0)
-#define SEQ_GEQ(a,b) ((int32_t)((a) - (b)) >= 0)
+#define SEQ_GT_32(a,b)  ((int32_t)((a) - (b)) > 0)
+#define SEQ_GEQ_32(a,b) ((int32_t)((a) - (b)) >= 0)
+#define SEQ_LT_32(a,b)  ((int32_t)((a) - (b)) < 0)
+#define SEQ_LEQ_32(a,b) ((int32_t)((a) - (b)) <= 0)
 
-#define SEQ_EQ(a,b) ((int32_t)((a) == (b)))
-/*
- * less than:
-*/
-#define SEQ_LT(a,b)  ((int32_t)((a) - (b)) < 0)
-#define SEQ_LEQ(a,b) ((int32_t)((a) - (b)) <= 0)
+#define SEQ_GT_64(a,b)  ((int64_t)((a) - (b)) > 0)
+#define SEQ_GEQ_64(a,b) ((int64_t)((a) - (b)) >= 0)
+#define SEQ_LT_64(a,b)  ((int64_t)((a) - (b)) < 0)
+#define SEQ_LEQ_64(a,b) ((int64_t)((a) - (b)) <= 0)
+
+#define SEQ_EQ(a,b) ((a) == (b))
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define max(a, b) ((a) > (b) ? (a) : (b))
@@ -304,6 +307,8 @@ struct sscp_stream {
 #define SSCP_ACK_PKT_MAX        (SSCP_HDR_LEN + SSCP_SACK_LEN(SSCP_SACK_MAX_WORDS))
 #define SSCP_BUF_PAYLOAD(sb)    ((sb)->data + SSCP_HDR_LEN)
 #define SSCP_BUF_PLEN(sb)       ((uint32_t)((sb)->len - SSCP_HDR_LEN))
+
+extern uint64_t sscp_now_time(void);
 
 int sscp_init(size_t max_streams);
 struct sscp_stream *sscp_stream_alloc(struct sscp_transport_class *st_class, int src_fd, int dst_fd);

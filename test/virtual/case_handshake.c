@@ -6,7 +6,6 @@
 #include <string.h>
 #include <arpa/inet.h>
 
-extern uint32_t sscp_now_time(void);
 static unsigned remaining, dropped;
 static uint16_t fast_drop_flag;
 static struct transfer a, b;
@@ -44,7 +43,8 @@ static int run_0rtt_case(uint32_t peer, uint32_t cookie,
     unsigned char req[4096], rsp[14300], rbuf[2048];
     struct sscp_stream *cli, *srv;
     size_t i, s_rx = 0, c_rx = 0;
-    uint32_t t0, first_ms = 0, rsp_ms = 0;
+    uint64_t t0;
+    uint32_t first_ms = 0, rsp_ms = 0;
     int rsp_sent = 0, ok = 0;
 
     for (i = 0; i < req_len; ++i) req[i] = (unsigned char)(i * 31U + 7U);
@@ -69,7 +69,7 @@ static int run_0rtt_case(uint32_t peer, uint32_t cookie,
             break;
         }
         while ((n = sscp_recv(2, rbuf, sizeof(rbuf))) > 0) {
-            if (!first_ms) first_ms = sscp_now_time() - t0;
+            if (!first_ms) first_ms = (uint32_t)(sscp_now_time() - t0);
             if (s_rx + (size_t)n > req_len || memcmp(rbuf, req + s_rx, (size_t)n))
                 goto out;
             s_rx += (size_t)n;
@@ -83,7 +83,7 @@ static int run_0rtt_case(uint32_t peer, uint32_t cookie,
                 goto out;
             c_rx += (size_t)n;
             if (c_rx == rsp_len) {
-                rsp_ms = sscp_now_time() - t0;
+                rsp_ms = (uint32_t)(sscp_now_time() - t0);
                 break;
             }
         }
@@ -131,7 +131,8 @@ int main(int argc, char **argv)
     struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
     unsigned requested = 0;
     int rescue = 0, ok = 0, established = 0;
-    uint32_t est_time = 0, a_srtt = 0, b_srtt = 0;
+    uint64_t est_time = 0;
+    uint32_t a_srtt = 0, b_srtt = 0;
 
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "0rtt"))

@@ -25,8 +25,6 @@ static void count_free(void *p)
 #undef malloc
 #undef free
 
-extern uint32_t sscp_now_time(void);
-
 static int g_test_mode;
 static struct transfer g_a, g_b;
 static void (*g_orig_timeout[2])(struct sscp_stream *);
@@ -76,7 +74,7 @@ static int g_tlp_dropped;
 static uint32_t g_reorder_tx_pkts;
 static int g_reorder_pending;
 static int g_reorder_delayed;
-static uint32_t g_reorder_due;
+static uint64_t g_reorder_due;
 static size_t g_reorder_len;
 static uint8_t g_reorder_pkt[MTU];
 
@@ -117,7 +115,7 @@ static void observe_recovery(unsigned direction, int event, const void *buf, siz
             g_data_seen[direction] = 1;
             return;
         }
-        if (SEQ_LT(seq, g_highest_seq[direction])) {
+        if (SEQ_LT_32(seq, g_highest_seq[direction])) {
             ++g_retrans_packets;
         } else {
             g_highest_seq[direction] = seq + bytes;
@@ -391,7 +389,7 @@ static int run_unit_timer_guard_test(void)
     uint8_t sack_raw[sizeof(struct sscp_hdr) + sizeof(struct sscp_sack_ext) + 4];
     struct sscp_buf sack_buf;
     struct list_node *n;
-    uint32_t expire0;
+    uint64_t expire0;
     uint32_t una;
     int i, ok;
 
@@ -476,7 +474,7 @@ static int run_unit_timer_guard_test(void)
         sscp_process_ack(ss, NULL, una, 65535U);
     assert(g_unit_tx_count == 1);
     assert(ss->t_retrans.active);
-    assert(SEQ_GT(ss->t_retrans.expire, expire0));
+    assert(SEQ_GT_64(ss->t_retrans.expire, expire0));
 
     sscp_stream_free(ss);
     vnet_free();
@@ -632,7 +630,7 @@ static int run_reorder_no_loss_test(void)
     while (steps < (uint64_t)20000U * SSCP_TICK_SCALE) {
         struct sscp_stream *live_a;
         ++steps;
-        if (g_reorder_pending && SEQ_GEQ(sscp_now_time(), g_reorder_due)) {
+        if (g_reorder_pending && SEQ_GEQ_64(sscp_now_time(), g_reorder_due)) {
             g_reorder_pending = 0;
             vnet_send(&ea, g_reorder_pkt, g_reorder_len);
         }

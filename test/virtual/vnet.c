@@ -146,9 +146,9 @@ static void channel_clear(struct vnet_channel *ch)
     ch->queued_packets = 0;
 }
 
-uint32_t sscp_now_time(void)
+uint64_t sscp_now_time(void)
 {
-    return (uint32_t)g_vnet.clock_tick;
+    return (uint64_t)g_vnet.clock_tick;
 }
 
 void vnet_observe(vnet_observer callback)

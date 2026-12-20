@@ -25,25 +25,26 @@ struct udp_link {
     udp_socket socket;
     struct sockaddr_in peer;
     int peer_ready;
-    uint64_t packets, wire_bytes, gap_sum;
-    uint32_t first, last, min_gap, max_gap, tick_packets, max_tick;
+    uint64_t packets, wire_bytes, gap_sum, min_gap, max_gap;
+    uint64_t first, last;
+    uint32_t tick_packets, max_tick;
 };
-extern uint32_t sscp_now_time(void);
 static int udp_send(void *user, const void *buf, size_t len)
 {
     struct udp_link *link = user;
     const struct sscp_hdr *hdr = buf;
     int n;
-    uint32_t now, gap;
+    uint64_t now;
+    uint64_t gap;
     if (!link->peer_ready) return -1;
     n = (int)sendto(link->socket, (const char *)buf, (int)len, 0,
                    (struct sockaddr *)&link->peer, sizeof(link->peer));
     if (n != (int)len || len < sizeof(*hdr) || !(ntohs(hdr->flags) & SSCP_FLAG_DATA)) return n;
     now = sscp_now_time();
     if (!link->packets) {
-        link->first = now; link->min_gap = UINT32_MAX; link->tick_packets = 1;
+        link->first = now; link->min_gap = UINT64_MAX; link->tick_packets = 1;
     } else {
-        gap = now - link->last; link->gap_sum += gap;
+        gap = (uint64_t)(now - link->last); link->gap_sum += gap;
         if (gap < link->min_gap) link->min_gap = gap;
         if (gap > link->max_gap) link->max_gap = gap;
         link->tick_packets = gap ? 1 : link->tick_packets + 1;
@@ -129,7 +130,10 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
     struct transfer apps[2] = {0};
     struct sscp_transport_class transports[2];
     uint64_t counts[2] = {0};
-    uint32_t start, last_report, measurement = 0, round = 0, elapsed_ms = 0;
+    uint64_t start, last_report, measurement = 0;
+    uint64_t elapsed_ticks = 0;
+    uint64_t ticks_per_sec = 1000ULL * (uint64_t)SSCP_TICK_SCALE;
+    uint32_t round = 0;
     int result = 1, initialized = 0, measuring = 0, stopping = 0, stop_sent = 0, i;
     uint64_t measured[2] = {0};
 #ifdef _WIN32
@@ -152,8 +156,9 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
         }
     }
     start = last_report = sscp_now_time();
-    while (sscp_now_time() - start < (seconds ? (seconds + 120) * 1000 : 36000000)) {
-        uint32_t now;
+    while ((uint64_t)(sscp_now_time() - start) <
+           (seconds ? (uint64_t)(seconds + 120U) * ticks_per_sec : 36000ULL * ticks_per_sec)) {
+        uint64_t now;
         int done = 0;
         sscp_timer_process();
         for (i = 0; i < flows; ++i) {
@@ -172,7 +177,7 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
             if (!measuring && !closed && apps[0].stream->state == SSCP_ESTABLISHED &&
                 apps[1].stream->state == SSCP_ESTABLISHED) {
                 if (!measurement) measurement = now;
-                if (sender && now - measurement >= 1000) { measurement = now; measuring = 1; }
+                if (sender && (uint64_t)(now - measurement) >= ticks_per_sec) { measurement = now; measuring = 1; }
             }
             for (i = 0; i < flows; ++i) {
                 int index = (i + round) % flows;
@@ -185,8 +190,8 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
                 unsigned char stop;
                 int n = sender ? sscp_recv(apps[0].fd, &stop, 1) : 0;
                 if (n < 0) goto cleanup;
-                if ((sender && n == 1) || (!sender && now - measurement >= seconds * 1000)) {
-                    elapsed_ms = now - measurement;
+                if ((sender && n == 1) || (!sender && (uint64_t)(now - measurement) >= (uint64_t)seconds * ticks_per_sec)) {
+                    elapsed_ticks = (uint64_t)(now - measurement);
                     memcpy(measured, counts, sizeof(measured));
                     stopping = 1;
                     if (sender) for (i = 0; i < flows; ++i) sscp_close(apps[i].fd);
@@ -203,7 +208,7 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
             done = apps[0].done;
             if (done) { result = 0; break; }
         }
-        if (now - last_report >= 1000) {
+        if ((uint64_t)(now - last_report) >= ticks_per_sec) {
             if (seconds)
                 printf("[%c][SSCP] fairness bytes1=%" PRIu64 " bytes2=%" PRIu64 "\n",
                        sender ? 'A' : 'B', counts[0], counts[1]);
@@ -221,7 +226,7 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
 #endif
     }
     if (seconds && !result) {
-        double elapsed = elapsed_ms / 1000.0;
+        double elapsed = (double)elapsed_ticks / (double)ticks_per_sec;
         double a = (double)measured[0], b = (double)measured[1];
         if (!a || !b || !elapsed) { result = 1; goto cleanup; }
         printf("{\"type\":\"fairness\",\"role\":\"%c\",\"seconds\":%.3f,\"flow1_bytes\":%" PRIu64 ",\"flow2_bytes\":%" PRIu64 ",\"flow1_goodput_mbps\":%.6f,\"flow2_goodput_mbps\":%.6f,\"jain\":%.9f,\"status\":\"success\"}\n",
@@ -231,9 +236,15 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
     }
     if (!seconds && !result && sender) {
         struct udp_link *s = &links[0];
-        printf("{\"type\":\"pacing_observation\",\"data_datagrams\":%" PRIu64 ",\"wire_bytes\":%" PRIu64 ",\"first_ms\":%u,\"last_ms\":%u,\"min_gap_ms\":%u,\"max_gap_ms\":%u,\"avg_gap_ms\":%.6f,\"max_packets_same_tick\":%u}\n",
-               s->packets, s->wire_bytes, s->first, s->last, s->packets > 1 ? s->min_gap : 0,
-               s->max_gap, s->packets > 1 ? (double)s->gap_sum / (s->packets - 1) : 0, s->max_tick);
+        double scale = (double)SSCP_TICK_SCALE;
+        printf("{\"type\":\"pacing_observation\",\"data_datagrams\":%" PRIu64 ",\"wire_bytes\":%" PRIu64 ",\"first_ms\":%" PRIu64 ",\"last_ms\":%" PRIu64 ",\"min_gap_ms\":%.6f,\"max_gap_ms\":%.6f,\"avg_gap_ms\":%.6f,\"max_packets_same_tick\":%u}\n",
+               s->packets, s->wire_bytes,
+               (uint64_t)s->first / (uint64_t)SSCP_TICK_SCALE,
+               (uint64_t)s->last / (uint64_t)SSCP_TICK_SCALE,
+               s->packets > 1 ? (double)s->min_gap / scale : 0.0,
+               (double)s->max_gap / scale,
+               s->packets > 1 ? (double)s->gap_sum / ((double)(s->packets - 1) * scale) : 0.0,
+               s->max_tick);
     }
 cleanup:
     for (i = 0; i < initialized; ++i) transfer_cleanup(&apps[i]);
