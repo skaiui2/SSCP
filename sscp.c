@@ -1183,12 +1183,17 @@ static inline void sscp_enter_recovery(struct sscp_stream *ss)
         ss->cc_ops->on_loss(ss);
 }
 
-static uint16_t sscp_sack_build(struct sscp_stream *ss, uint8_t *out)
+static uint16_t sscp_sack_build(struct sscp_stream *ss, uint8_t *out,
+                                const struct sscp_hdr *data_sh)
 {
     uint32_t map[SSCP_SACK_MAX_WORDS];
     struct sscp_sack_ext *ext;
+    struct sscp_buf key;
     struct rb_node *node;
+    struct rb_node *found;
     struct sscp_buf *buf;
+    uint32_t first_id;
+    uint32_t end_id;
     uint32_t base_id;
     uint32_t bit_offset;
     uint32_t net_word;
@@ -1197,21 +1202,33 @@ static uint16_t sscp_sack_build(struct sscp_stream *ss, uint8_t *out)
     uint8_t *p;
     int word_idx;
 
-    node = ss->rcv_buf_q.first_node;
-    if (!node)
+    if (!ss->rcv_buf_q.first_node || !ss->rcv_buf_q.last_node)
         return 0;
 
     memset(map, 0, sizeof(map));
-    base_id = container_of(node, struct sscp_buf, rb)->pkt_id;
+    first_id = container_of(ss->rcv_buf_q.first_node, struct sscp_buf, rb)->pkt_id;
+    node = ss->rcv_buf_q.last_node;
+    end_id = container_of(node, struct sscp_buf, rb)->pkt_id;
+    if (end_id - first_id >= SSCP_SACK_MAX_BITS && data_sh && data_sh->pkt_id) {
+        key.seq = ntohl(data_sh->seq);
+        found = search_node(&ss->rcv_buf_q, &key.rb);
+        if (found && container_of(found, struct sscp_buf, rb)->pkt_id == ntohl(data_sh->pkt_id)) {
+            node = found;
+            end_id = ntohl(data_sh->pkt_id);
+        }
+    }
+    base_id = first_id;
+    if (end_id - first_id >= SSCP_SACK_MAX_BITS)
+        base_id = end_id - (SSCP_SACK_MAX_BITS - 1U);
 
-    for (; node != NULL; node = rb_next(node)) {
+    for (; node != NULL; node = rb_prev(node)) {
         buf = container_of(node, struct sscp_buf, rb);
         if (SEQ_LT_32(buf->pkt_id, base_id))
-            continue;
+            break;
 
         bit_offset = buf->pkt_id - base_id;
         if (bit_offset >= SSCP_SACK_MAX_BITS)
-            break;
+            continue;
 
         bitmap_set(map, bit_offset);
         word_end = (uint16_t)((bit_offset >> 5) + 1U);
@@ -1693,7 +1710,7 @@ static void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh)
     ss->ack_recv_time = 0;
     sscp_timer_delete(&ss->t_ack);
 
-    ext_len = sscp_sack_build(ss, pkt + sizeof(*sh));
+    ext_len = sscp_sack_build(ss, pkt + sizeof(*sh), data_sh);
     if (ext_len > 0) {
         sh->flags |= htons(SSCP_FLAG_SACK);
         sh->len = htons(ext_len);
