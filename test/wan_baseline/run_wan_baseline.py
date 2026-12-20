@@ -3,7 +3,7 @@
 run_wan_baseline.py — Real-WAN Golden Dataset Benchmark & CI Regression Runner
 
 Zero external dependencies (Python 3 stdlib only).
-Compiles wan_bench.c directly against repo ../../sscp.c, executes the 22-case
+Compiles wan_bench.c directly against repo ../../sscp.c, executes the 24-case
 real-WAN + Policer + Mixed-FCT + 16-Flow suite in parallel, writes JSON/CSV/MD
 reports, and optionally compares against a previous run's results.json.
 """
@@ -26,7 +26,7 @@ REPO = HERE.parent.parent
 TRACES = HERE / 'traces'
 
 SCENARIOS = [
-    # 17 real-world trans-Pacific WAN traces (100 Mbps, 120-170s)
+    # 19 real-world trans-Pacific WAN traces (100 Mbps, 120-170s)
     {'id': 'R01_clean_5g',               'kind': 'single',    'trace': 'R01_clean_5g.csv',               'dur': 120, 'cap': 100, 'desc': 'Clean 5G (0.0% loss, 195ms)'},
     {'id': 'R19_phone_morning',          'kind': 'single',    'trace': 'R19_phone_morning.csv',          'dur': 120, 'cap': 100, 'desc': 'Phone Hotspot Morning (0.2% loss)'},
     {'id': 'R14_home_wifi_ripple',       'kind': 'single',    'trace': 'R14_home_wifi_ripple.csv',       'dur': 120, 'cap': 100, 'desc': 'Home WiFi 50ms Ripple + Blackout (3.7%)'},
@@ -39,6 +39,8 @@ SCENARIOS = [
     {'id': 'R21_2300_step_off',          'kind': 'single',    'trace': 'R21_2300_step_off.csv',          'dur': 170, 'cap': 100, 'desc': '23:00 Exact Step-Off (-92ms, 47->0%)'},
     {'id': 'R38_home_wifi_stepoff',      'kind': 'single',    'trace': 'R38_home_wifi_stepoff.csv',      'dur': 170, 'cap': 100, 'desc': 'Home WiFi 23:00 Step-Off (-93ms, 48->3%)'},
     {'id': 'R39_overnight_tier2_to_1',   'kind': 'single',    'trace': 'R39_overnight_tier2_to_1.csv',   'dur': 170, 'cap': 100, 'desc': 'Overnight SlowBucket Step-Down (58->33%)'},
+    {'id': 'R55_inverse_step_onset',     'kind': 'single',    'trace': 'R55_inverse_step_onset.csv',     'dur': 170, 'cap': 100, 'desc': 'Post-23:00 Inverse Step-Onset (+119ms, 2->38%)'},
+    {'id': 'R57_tier1_to_tier2_61pct',   'kind': 'single',    'trace': 'R57_tier1_to_tier2_61pct.csv',   'dur': 170, 'cap': 100, 'desc': '20:00 Tier-1->Tier-2 Step-Onset (+80ms, 37->61%)'},
     {'id': 'R40_predawn_lowjitter_21pct','kind': 'single',    'trace': 'R40_predawn_lowjitter_21pct.csv','dur': 120, 'cap': 100, 'desc': 'Pre-Dawn Low-Jitter Pure Loss (26.0%)'},
     {'id': 'R25_usb_1s_bloat',           'kind': 'single',    'trace': 'R25_usb_1s_bloat.csv',           'dur': 120, 'cap': 100, 'desc': 'Extreme 1.0-2.4s Cellular Bufferbloat'},
     {'id': 'R43_office_wifi_ul_burst',   'kind': 'single',    'trace': 'R43_office_wifi_ul_burst.csv',   'dur': 120, 'cap': 100, 'desc': 'Office 5G WiFi UL Burst Stalls (5.1%, 1.75s)'},

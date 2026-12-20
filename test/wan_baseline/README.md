@@ -1,12 +1,12 @@
 # Real-WAN Golden Dataset Baseline (`test/wan_baseline/`)
 
-Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`1.54 MB` total across 17 curated 130–180 s slices harvested Dec 3–15, 2026) plus 5 synthetic policer / shallow-buffer / mixed-FCT / multi-flow checks, wired into GitHub Actions (`.github/workflows/wan-baseline.yml`).
+Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`1.79 MB` total across 19 curated 130–180 s slices harvested Dec 3–20, 2026) plus 5 synthetic policer / shallow-buffer / mixed-FCT / multi-flow checks, wired into GitHub Actions (`.github/workflows/wan-baseline.yml`).
 
-On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 22 scenarios across `prob`, `cubic`, and `aimd`, automatically downloads the previous `main` run's `wan-baseline-report` artifact (`results.json`) for per-CC inline regression diffs, and publishes the Markdown scorecard plus CSV/JSON artifacts.
+On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 24 scenarios across `prob`, `cubic`, and `aimd`, automatically downloads the previous `main` run's `wan-baseline-report` artifact (`results.json`) for per-CC inline regression diffs, and publishes the Markdown scorecard plus CSV/JSON artifacts.
 
-## Suite Contents (22 Cases)
+## Suite Contents (24 Cases)
 
-### 17 Curated Real-WAN Slices (`traces/`, `1.54 MB` total)
+### 19 Curated Real-WAN Slices (`traces/`, `1.79 MB` total)
 | Trace | Access | Key Characteristics |
 |---|---|---|
 | `R01_clean_5g.csv` | USB 5G | Clean overnight baseline (`0.0%` loss, `195 ms` RTT) |
@@ -21,6 +21,8 @@ On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 
 | `R21_2300_step_off.csv` | Phone Hotspot | Exact `23:00:00 CST` carrier step-off (`-92 ms`, `47% → 0.0%`) |
 | `R38_home_wifi_stepoff.csv` | Home Wi-Fi | `23:00` Home Wi-Fi step-off (`-93 ms`, `48% → 3%`, `165 ms` min) |
 | `R39_overnight_tier2_to_1.csv` | Home Wi-Fi | Overnight slow-bucket partial step-down (`-86 ms`, `58% → 33%`) |
+| `R55_inverse_step_onset.csv` | Home Wi-Fi | Post-`23:00` inverse step-onset (`2%` clean dip → `+119 ms`, `38%` loss) |
+| `R57_tier1_to_tier2_61pct.csv` | Home Wi-Fi | `20:00` Tier-1 → Tier-2 secondary step-onset (`+80 ms`, `37% → 61%`) |
 | `R40_predawn_lowjitter_21pct.csv` | Home Wi-Fi | Pre-dawn pure high-loss (`26.0%`) with razor-flat jitter (`13 ms` p95) |
 | `R25_usb_1s_bloat.csv` | USB 5G | Pure-delay `1.0–2.4 s` cellular bufferbloat (`0.05%` loss) |
 | `R43_office_wifi_ul_burst.csv` | Office 5G Wi-Fi | Shared corporate AP UL burst stalls (`5.1%` loss, `1.75 s` UL p95) |
@@ -36,7 +38,7 @@ On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 
 ## Local Usage
 
 ```bash
-# Run full 22-case suite (prob, cubic, aimd)
+# Run full 24-case suite (prob, cubic, aimd)
 python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
 
 # Compare against a previous local run's results.json

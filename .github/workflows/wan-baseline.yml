@@ -44,7 +44,7 @@ jobs:
             fi
           done <<< "$RUNS"
 
-      - name: Run 22-case Real-WAN dataset baseline suite
+      - name: Run 24-case Real-WAN dataset baseline suite
         env:
           CC_MODES: ${{ inputs.cc || 'prob,cubic,aimd' }}
           STRICT_GATE: ${{ inputs.strict_gate || 'false' }}
