@@ -1849,7 +1849,7 @@ static int sscp_output_tlp(struct sscp_stream *ss, uint64_t now)
     return 0;
 }
 
-static int sscp_output(struct sscp_stream *ss)
+static int sscp_output_run(struct sscp_stream *ss, int from_timer)
 {
     struct sscp_buf *sb;
     uint64_t now;
@@ -1858,7 +1858,8 @@ static int sscp_output(struct sscp_stream *ss)
     int sent_any = 0;
 
     now = sscp_now_time();
-    if (SEQ_LT_64(ss->pacing_next_time, now)) {
+    if (!from_timer && !ss->t_pacing.active &&
+        SEQ_LT_64(ss->pacing_next_time, now)) {
         ss->pacing_next_time = now;
         ss->pacing_frac_q32 = 0;
         if (ss->flight == 0U && ss->cc_ops->on_tx_start)
@@ -1914,11 +1915,16 @@ static int sscp_output(struct sscp_stream *ss)
     return 0;
 }
 
+static int sscp_output(struct sscp_stream *ss)
+{
+    return sscp_output_run(ss, 0);
+}
+
 static void sscp_pacing_timer_cb(void *arg)
 {
     struct sscp_stream *ss = arg;
 
-    sscp_output(ss);
+    sscp_output_run(ss, 1);
     sscp_tlp_arm(ss);
 }
 
