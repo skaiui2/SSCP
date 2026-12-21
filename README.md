@@ -53,7 +53,7 @@ stateDiagram-v2
 
 ## Congestion Control and Pacing
 
-- **SSCP-PROB**: Combines smoothed loss rate with RTT inflation to produce a continuous congestion signal, driving nonlinear window adjustments.
+- **SSCP-PROB**: Combines Form B self-attributed RTT inflation with a noise-gated marginal loss derivative `K = (W/(1-p))*(dp/dW)` and a fixed 35% extreme-loss backstop, staying immune to exogenous random loss while degrading cleanly to fair AIMD-like pacing on shallow-buffer and zero-buffer policers.
 - **CUBIC**: RFC 9438 cubic window growth with jitter-tolerant HyStart delay-based slow-start exit for high-BDP paths.
 - **AIMD**: Standard additive-increase, multiplicative-decrease controller used as a baseline.
 - **Pacing**: Dispatches packets admitted by `cwnd` using per-packet intervals derived from RTT and `cwnd`. Batches start at `max(next_slot, now)` and preserve pacing intervals across empty queue states.

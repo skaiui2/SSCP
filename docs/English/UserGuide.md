@@ -6,16 +6,16 @@ SSCP is a lightweight, stream-oriented reliable transport protocol implemented o
 
 ## Clock Requirements
 
-SSCP requires a monotonically increasing `uint32_t` clock in ticks. `SSCP_TICK_SCALE` defines ticks per millisecond:
-- Real UDP / standard transports default to `1U` (1 ms per tick).
-- Deterministic virtual network simulation defaults to `1000U` (1 μs per tick).
+SSCP requires a monotonically increasing `uint64_t` clock in ticks. `SSCP_TICK_SCALE` defines ticks per millisecond:
+- Default is `1000U` (1 μs per tick).
+- Override at compile time via `-DSSCP_TICK_SCALE=<N>` (e.g., `1U` for 1 ms clocks on constrained targets, `10U` for 100 μs WAN benchmarks).
 
 ```c
-extern uint32_t sscp_now_time(void);
+extern uint64_t sscp_now_time(void);
 ```
 
 Physical timeout constants scale with the clock:
-- Default initial RTO is 500 ms, dynamically clamped within `[200 ms, 2000 ms]` once RTT samples arrive (all tunable in `sscp.h`).
+- Default initial RTO is 500 ms, dynamically clamped within `[200 ms, 120000 ms]` once RTT samples arrive (all tunable in `sscp.h`).
 - Initial RTT is measured during the handshake (both endpoints on 1-RTT; client side on 0-RTT). Before an SRTT sample exists, pacing falls back to a 1 ms interval.
 
 ## Pacing Policy

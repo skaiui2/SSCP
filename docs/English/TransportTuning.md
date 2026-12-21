@@ -16,10 +16,10 @@ All macros below are guarded by `#ifndef` and can be overridden via `-D<NAME>=<V
 | `SSCP_ACK_DELAY_MS` | `4U * SSCP_TICK_SCALE` | Upper bound for delayed ACK timer (`4 ms`); effective delay is `min(srtt >> 2, SSCP_ACK_DELAY_MS)` with a `1 ms` floor. |
 | `MTU` | `1460` | Max SSCP packet size on wire; `MSS = MTU - sizeof(struct sscp_hdr)` (`30 B` header, default `MSS = 1430`). |
 | `SSCP_IW_SEGS` | `10U` | Initial congestion window in segments (RFC 6928 IW10, initial `cwnd = 10 * MSS`). |
-| `SSCP_RTO_INIT` | `500U * SSCP_TICK_SCALE` | Initial RTO (`500 ms`); dynamically clamped to `[SSCP_RTO_MIN, SSCP_RTO_MAX]` (`200 ms .. 2000 ms`) once RTT samples arrive. |
+| `SSCP_RTO_INIT` | `500U * SSCP_TICK_SCALE` | Initial RTO (`500 ms`); dynamically clamped to `[SSCP_RTO_MIN, SSCP_RTO_MAX]` (`200 ms .. 120000 ms`) once RTT samples arrive. |
 | `CWND_WIN_MAX` | `1 << 20` (1 MiB) | Maximum congestion window. Raise for high-BDP long fat pipes. |
 | `SEND_WIN_INIT` / `RECV_WIN_INIT` / `SSCP_RECV_LIMIT` | `1 << 24` (16 MiB) | Initial flow-control windows and receive buffer ceiling. |
-| `SSCP_TICK_SCALE` | `1U` | Ticks per millisecond (`1U` = 1 ms for real UDP; `1000U` = 1 μs for virtual simulation). |
+| `SSCP_TICK_SCALE` | `1000U` | Ticks per millisecond (default `1000U` = 1 μs with `uint64_t sscp_now_time()`; override with e.g. `1U` for 1 ms or `10U` for 100 μs). |
 
 ---
 
@@ -103,17 +103,17 @@ SSCP sends discrete packets enqueued in `sscp_send()` without ever re-segmenting
 - Bit `i` represents packet `base_id + i` (bit `0` is the first missing packet, always `0`; received OOO packets are `1`).
 - Trimmed to the highest non-zero 32-bit word: only **`10 B`** for 1–32 OOO packets, scaling up to `64` words (`2048` packets ≈ `2.8 MiB` span).
 
-### 4.2 Sender Recovery & Pipe Accounting
+### 4.2 Sender Recovery, Unified Pacing & Pipe Accounting
 
-1. **Single-pass `snd_q` scan** (`sscp_sack_mark_and_retransmit`):
-   - Bit `1`: marks `sb->sacked = 1` and adds payload length to `ss->sacked_bytes`.
-   - Bit `0` (not `sacked`, not `retransmitted`): retransmits the head hole (`pkt_id == base_id`) immediately and non-head holes once `highest_id >= pkt_id + 3` (RFC 6675 `dupthresh = 3`), capped at `RETRANS_GAP_MAX` (`4`) segments per ACK.
-2. **Single fast-retransmit & RTO interplay**:
-   - Each lost packet is fast-retransmitted at most once (`sb->retransmitted`); dropped retransmissions are recovered by RTO without spurious timer resets.
-   - First RTO (`timeout_count == 0`) keeps `sb->sacked` and clears `retransmitted` on un-SACKed segments; a second consecutive RTO clears all `sacked` state and `sacked_bytes` (RFC 2018 reneging safety).
-3. **Window gating (`sscp_output`)**:
-   - Flow control (`snd_wnd`) bounds total unacked flight `raw_flight = schedule_next->seq - snd_una`.
-   - Congestion control (`cwnd`) bounds network pipe `pipe = raw_flight - sacked_bytes`.
+1. **Immediate SACK deletion (`sscp_sack_delete`)**:
+   - The receiver anchors `base_id` so the trimmed bitmap always covers the triggering (or latest) OOO packet.
+   - Confirmed SACK bits immediately update RACK delivery state and delete/free the corresponding buffer from `snd_q`, eliminating reneging-induced re-marking and shrinking subsequent queue scans.
+2. **Decoupled loss detection and unified paced output**:
+   - RACK loss detection, TLP tail probes, and RTO all mark unacknowledged segments ready (`in_flight = 0`) instead of bypassing pacing with ad-hoc sends.
+   - `sscp_output()` is the single transmission path for both new data and retransmissions, advancing `tx_next` and scheduling every packet through the unified pacer.
+3. **Explicit flight accounting**:
+   - Actual bytes in flight are tracked explicitly in `ss->flight` (incremented on transmit, decremented on ACK/SACK deletion or loss marking).
+   - New transmissions are gated by both `snd_wnd` and `cwnd`; previously transmitted packets marked for retransmission remain paced without being deadlocked by `cwnd`.
 4. **RTT echo & portable checksum**:
    - Pure ACKs with `SSCP_FLAG_SACK` continue to echo DATA timestamps for RTT/RTO estimation.
    - Checksumming uses the portable, strict-aliasing-safe `in_checksum()` (`lib/include/in_cksum.h`) with byte-wise 16-bit accumulation, avoiding unaligned accesses and `-O3` packed-header reordering issues.
@@ -132,6 +132,6 @@ SSCP sends discrete packets enqueued in `sscp_send()` without ever re-segmenting
 
 | Controller | Best Suited For | Key Behavior |
 |---|---|---|
-| `SSCP_CC_PROB` (default) | General WAN & high-loss wireless links (zero manual tuning) | Dual-window min-RTT envelope + asymmetric loss backstop + online Form B self-attribution span adaptation; Schmitt hysteresis with sublinear growth and exact multiplicative decay. |
+| `SSCP_CC_PROB` (default) | General WAN, high-loss wireless, shallow-buffer & zero-buffer policers (zero manual tuning) | Dual-window min-RTT envelope + online Form B delay-span self-attribution + symmetric marginal loss derivative `K = (W/(1-p))*(dp/dW)` gated by `max(i.i.d. binomial, von Neumann successive-diff)` noise + fixed 35% extreme-loss backstop (`SSCP_PROB_BETA_P = 5.38`); Schmitt hysteresis with decoupled loss-DEC exit, sublinear growth, and exact multiplicative decay. |
 | `SSCP_CC_AIMD` | Conservative baseline / Reno-style fairness | Classic additive increase, multiplicative decrease. |
 | `SSCP_CC_CUBIC` | High-BDP / high-bandwidth links | RFC 9438 cubic growth with jitter-tolerant HyStart delay-based slow-start exit. |

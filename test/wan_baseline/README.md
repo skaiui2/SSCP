@@ -4,6 +4,8 @@ Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`1.79
 
 On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 24 scenarios across `prob`, `cubic`, and `aimd`, automatically downloads the previous `main` run's `wan-baseline-report` artifact (`results.json`) for per-CC inline regression diffs, and publishes the Markdown scorecard plus CSV/JSON artifacts.
 
+The simulator (`netsim.h`) models per-packet stochastic loss, continuous-time Gilbert-Elliott bursts, explicit long outages, and separate uplink/downlink loss rather than hard-slot replay (calibrated by `verify_netsim.py` and the RFC 6534 bi-packet probe under `tools/wan-probe/`).
+
 ## Suite Contents (24 Cases)
 
 ### 19 Curated Real-WAN Slices (`traces/`, `1.79 MB` total)
