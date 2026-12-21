@@ -2682,7 +2682,9 @@ static uint64_t sscp_pacing_work_from_window(const struct sscp_stream *ss,
 #define SSCP_PROB_CWND_MIN_SEGS       2U
 #define SSCP_PROB_C_INC               1.0f
 #define SSCP_PROB_BETA_DEC            0.30f
-#define SSCP_PROB_BETA_P              10.14f
+#define SSCP_PROB_BETA_P              5.38f
+#define SSCP_PROB_DP_VAR_INV          14.316f
+#define SSCP_PROB_DP_SIGMA_K          3.0f
 #define SSCP_PROB_JITTER_K            1.5f
 
 #define SSCP_LOGIT_46_SPAN_Q16        53145U
@@ -2725,7 +2727,15 @@ struct sscp_prob_ctx {
     uint16_t cong_q_ema;
     uint16_t cong_q_delay;
     uint8_t phase;
+    uint8_t dec_by_loss;
     uint64_t dec_until;
+    uint32_t w_fast;
+    uint32_t w_slow;
+    uint32_t loss_wnd;
+    uint32_t last_p_sample;
+    float p_diff2_ema;
+    uint64_t win_f_sum;
+    uint32_t win_f_cnt;
 
     /* Dual-window min-RTT envelope (suppresses link-layer jitter spikes) */
     uint64_t rtt_env_win_ts;
@@ -2821,6 +2831,8 @@ static void sscp_prob_on_sample(struct sscp_stream *ss, uint32_t tx_inflight)
     }
 
     f_mss = (double)tx_inflight / (double)MSS;
+    pc->win_f_sum += tx_inflight;
+    pc->win_f_cnt++;
     r_ms  = (double)ss->rtt_sample / scale;
     r0_ms = (double)ss->rtt_base / scale;
 
@@ -2884,6 +2896,7 @@ static void sscp_prob_update_loss(struct sscp_stream *ss)
     uint32_t wnd;
     uint64_t p_raw;
     uint32_t p_sample;
+    uint32_t w_sample;
 
     /* Scale-invariant ~1/4 RTT outcome window (4 updates per RTT) */
     wnd = (ss->cwnd / (uint32_t)MSS) >> 2;
@@ -2894,11 +2907,34 @@ static void sscp_prob_update_loss(struct sscp_stream *ss)
 
     p_raw = ((uint64_t)lost << 16) / total;
     p_sample = (uint32_t)min(p_raw, 65535ULL);
+    pc->loss_wnd = total;
 
-    /* Fast ~1 RTT EMA for prompt DEC release; slow ~4 RTT EMA for trigger */
+    w_sample = ss->cwnd;
+    if (pc->win_f_cnt > 0U)
+        w_sample = (uint32_t)(pc->win_f_sum / pc->win_f_cnt);
+    w_sample = max(w_sample, (uint32_t)MSS);
+    pc->win_f_sum = 0ULL;
+    pc->win_f_cnt = 0U;
+
+    if (pc->w_fast == 0U) {
+        pc->w_fast = w_sample;
+        pc->w_slow = w_sample;
+    } else {
+        float dp_s = ((float)p_sample - (float)pc->last_p_sample) / 65536.0f;
+        float half_d2 = 0.5f * dp_s * dp_s;
+
+        if (pc->p_diff2_ema <= 0.0f && half_d2 > 0.0f)
+            pc->p_diff2_ema = half_d2;
+        else
+            pc->p_diff2_ema = (pc->p_diff2_ema * 15.0f + half_d2) * (1.0f / 16.0f);
+
+        pc->w_fast = (pc->w_fast * 3U + w_sample) >> 2;
+        pc->w_slow = (pc->w_slow * 15U + w_sample) >> 4;
+    }
+
+    pc->last_p_sample = p_sample;
     pc->p = (pc->p * 3U + p_sample) >> 2;
     pc->p_ema = (pc->p_ema * 15U + p_sample) >> 4;
-
     pc->last_deliv_cnt = ss->delivered_cnt;
     pc->last_lost_cnt = ss->lost_cnt;
 }
@@ -2923,9 +2959,50 @@ static uint32_t sscp_prob_rtt_est(const struct sscp_stream *ss)
 }
 
 /*
- * Decoupled asymmetric extreme-loss backstop + delay logit:
- *   p_eff = min(p_fast, p_ema)
- *   z     = max(gamma + beta_d * d_q, gamma + beta_p * p_eff^2 / (1 - p_eff))
+ * Symmetric marginal loss derivative K = (W_f / (1 - p_s)) * (dp / dW),
+ * gated by max(i.i.d. binomial noise, von Neumann successive-diff noise).
+ */
+static uint16_t sscp_prob_loss_deriv(const struct sscp_prob_ctx *pc)
+{
+    float pf;
+    float ps;
+    float var_iid;
+    float gate;
+    float dp;
+    float dw_rel;
+    float q;
+
+    if (pc->w_fast == 0U || pc->w_slow == 0U)
+        return 0U;
+
+    pf = (float)pc->p / 65536.0f;
+    ps = (float)pc->p_ema / 65536.0f;
+    var_iid = (ps * (1.0f - ps)) / (float)max(pc->loss_wnd, 8U);
+    gate = SSCP_PROB_DP_SIGMA_K *
+           sqrtf(max(var_iid, pc->p_diff2_ema) / SSCP_PROB_DP_VAR_INV);
+
+    if (pc->w_fast > pc->w_slow && pc->p > pc->p_ema) {
+        dp = pf - ps;
+        dw_rel = (float)(pc->w_fast - pc->w_slow) / (float)pc->w_fast;
+    } else if (pc->dec_by_loss && pc->last_p_sample > 0U &&
+               pc->w_fast < pc->w_slow && pc->p < pc->p_ema) {
+        dp = ps - pf;
+        dw_rel = (float)(pc->w_slow - pc->w_fast) / (float)pc->w_fast;
+    } else {
+        return 0U;
+    }
+
+    if (dp <= gate)
+        return 0U;
+
+    q = (dp / max(1.0f - ps, 0.02f)) / max(dw_rel, 1e-4f);
+    q = min(q, 1.0f);
+    return (uint16_t)(q * 65535.0f);
+}
+
+/*
+ * Delay logit + marginal loss derivative K + fixed extreme-loss backstop:
+ *   q = max(logistic(gamma + beta_d * d_q), logistic(gamma + beta_p * p^2/(1-p)), K)
  */
 static void sscp_prob_eval(struct sscp_stream *ss)
 {
@@ -2939,6 +3016,8 @@ static void sscp_prob_eval(struct sscp_stream *ss)
     float z_delay;
     float z_loss;
     float z_total;
+    uint16_t q_cap;
+    uint16_t q_deriv;
 
     if (ss->rtt_base > 0 && rtt_filt > ss->rtt_base) {
         float jitter_ms = (float)ss->rtt_jitter / (float)SSCP_TICK_SCALE;
@@ -2964,7 +3043,9 @@ static void sscp_prob_eval(struct sscp_stream *ss)
     z_total = min(z_total, 20.0f);
 
     pc->cong_q_delay = logistic((int32_t)(z_delay * 65536.0f));
-    pc->cong_q = logistic((int32_t)(z_total * 65536.0f));
+    q_cap = logistic((int32_t)(z_total * 65536.0f));
+    q_deriv = sscp_prob_loss_deriv(pc);
+    pc->cong_q = max(q_cap, q_deriv);
 
     if (pc->cong_q_ema == 0)
         pc->cong_q_ema = pc->cong_q;
@@ -2982,11 +3063,19 @@ static void sscp_prob_update_phase(struct sscp_stream *ss, float q)
         if (pc->cong_q >= SSCP_Q_HIGH_U16) {
             pc->phase = SSCP_PROB_PHASE_DEC;
             /* 1-RTT DEC hold only on loss-triggered entry to stop edge chatter */
-            if (pc->cong_q_delay < SSCP_Q_HIGH_U16)
+            if (pc->cong_q_delay < SSCP_Q_HIGH_U16) {
+                pc->dec_by_loss = 1U;
                 pc->dec_until = now + sscp_prob_rtt_est(ss);
-            else
+            } else {
+                pc->dec_by_loss = 0U;
                 pc->dec_until = now;
+            }
             pc->ssthresh = 0;
+        }
+    } else if (pc->dec_by_loss) {
+        if (SEQ_GEQ_64(now, pc->dec_until) && pc->cong_q < SSCP_Q_HIGH_U16) {
+            pc->dec_by_loss = 0U;
+            pc->phase = SSCP_PROB_PHASE_INC;
         }
     } else if (pc->cong_q_delay <= SSCP_Q_LOW_U16 &&
                pc->cong_q < SSCP_Q_HIGH_U16 &&
@@ -3051,6 +3140,11 @@ static void sscp_prob_update_cwnd(struct sscp_stream *ss, uint32_t acked)
         inflight = ss->flight + acked;
         pipe = (float)inflight;
         denom_bytes = max(pipe, w);
+        if (pc->dec_by_loss) {
+            float pf = (float)pc->p / 65536.0f;
+
+            denom_bytes *= max(1.0f - pf, 0.25f);
+        }
         if (denom_bytes > 1.0f)
             w -= rate * w * ((float)acked / denom_bytes);
     }
