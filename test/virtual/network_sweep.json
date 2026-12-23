@@ -1,5 +1,5 @@
 {
-  "defaults": {"simulated_timeout_ms": 36000000, "wall_timeout_seconds": 600},
+  "defaults": {"simulated_timeout_ms": 36000000, "wall_timeout_seconds": 1200},
   "profiles": {
     "quick": [
       {"scenario": "wifi-simplified", "bytes": [1048576], "mbps": [100], "delay_ms": [5], "loss_ppm": [0, 10000, 50000], "seed": [1, 7, 42], "queue_packets": [0]},

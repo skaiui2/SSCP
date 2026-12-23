@@ -1,14 +1,14 @@
 # Real-WAN Golden Dataset Baseline (`test/wan_baseline/`)
 
-Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`1.79 MB` total across 19 curated 130–180 s slices harvested Dec 3–20, 2026) plus 5 synthetic policer / shallow-buffer / mixed-FCT / multi-flow checks, wired into GitHub Actions (`.github/workflows/wan-baseline.yml`).
+Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`2.31 MB` total across 22 curated 130–315 s slices harvested Dec 3–22, 2026) plus 5 synthetic policer / shallow-buffer / mixed-FCT / multi-flow checks, wired into GitHub Actions (`.github/workflows/wan-baseline.yml`).
 
-On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 24 scenarios across `prob`, `cubic`, and `aimd`, automatically downloads the previous `main` run's `wan-baseline-report` artifact (`results.json`) for per-CC inline regression diffs, and publishes the Markdown scorecard plus CSV/JSON artifacts.
+On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 27 scenarios across `prob`, `cubic`, and `aimd`, automatically downloads the previous `main` run's `wan-baseline-report` artifact (`results.json`) for per-CC inline regression diffs, and publishes the Markdown scorecard plus CSV/JSON artifacts.
 
 The simulator (`netsim.h`) models per-packet stochastic loss, continuous-time Gilbert-Elliott bursts, explicit long outages, and separate uplink/downlink loss rather than hard-slot replay (calibrated by `verify_netsim.py` and the RFC 6534 bi-packet probe under `tools/wan-probe/`).
 
-## Suite Contents (24 Cases)
+## Suite Contents (27 Cases)
 
-### 19 Curated Real-WAN Slices (`traces/`, `1.79 MB` total)
+### 22 Curated Real-WAN Slices (`traces/`, `2.31 MB` total)
 | Trace | Access | Key Characteristics |
 |---|---|---|
 | `R01_clean_5g.csv` | USB 5G | Clean overnight baseline (`0.0%` loss, `195 ms` RTT) |
@@ -30,6 +30,9 @@ The simulator (`netsim.h`) models per-packet stochastic loss, continuous-time Gi
 | `R43_office_wifi_ul_burst.csv` | Office 5G Wi-Fi | Shared corporate AP UL burst stalls (`5.1%` loss, `1.75 s` UL p95) |
 | `R44_office_wifi_iid14pct.csv` | Office 5G Wi-Fi | Pure i.i.d. Bernoulli `13.5%` DL loss (`158 ms` min, `5 ms` UL p95) |
 | `R46_office_wifi_peak10pct.csv` | Office 5G Wi-Fi | Evening-peak low-jitter fast lane (`10.1%` loss, `2.7 ms` UL p95) |
+| `R61_bipkt_overnight_blk9s.csv` | Home Wi-Fi | RFC 6534 bi-packet `1 ms`-verified i.i.d. (`~20%` loss) + real `9.5 s` macroscopic blackout |
+| `R63_bipkt_peak_ge24ms.csv` | Home Wi-Fi | First RFC 6534 bi-packet calibrated CTMC-GE peak micro-burst (`8.6%` DL, `tau_b=24 ms, p_b=0.92, p_g=0.01`) |
+| `R64_bipkt_tier1_to_2_excursion.csv` | Home Wi-Fi | RFC 6534 bi-packet `1 ms`-verified i.i.d. (`36%` DL) with full `+/-84 ms` round-trip route excursion |
 
 ### 5 Safety & Concurrency Torture Checks
 - `P1_policer_1F_30M` & `P2_policer_2F_30M`: Zero-buffer token-bucket policer (`30 Mbps`, `180 ms`, `32 KB` burst)
@@ -40,7 +43,7 @@ The simulator (`netsim.h`) models per-packet stochastic loss, continuous-time Gi
 ## Local Usage
 
 ```bash
-# Run full 24-case suite (prob, cubic, aimd)
+# Run full 27-case suite (prob, cubic, aimd)
 python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
 
 # Compare against a previous local run's results.json
