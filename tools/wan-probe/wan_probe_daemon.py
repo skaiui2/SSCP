@@ -283,6 +283,8 @@ def main():
     last_growth_t = 0.0
     last_size = 0
     last_census_t = 0.0
+    stall_streak = 0
+    next_connect_t = 0.0
 
     def stop_probe(reason):
         nonlocal proc, cur_ping_csv
@@ -303,6 +305,9 @@ def main():
             nic_tag = get_nic_tag(active_ip) if active_ip else "net"
 
             if proc is None:
+                if time.time() < next_connect_t:
+                    time.sleep(5.0)
+                    continue
                 if active_ip and probe_reachable(args.wan_probe, args.host, args.port, args.obfs):
                     ts = time.strftime("%Y%m%d_%H%M%S")
                     pref = os.path.join(args.out_dir, f"auto_{ts}_{nic_tag}")
@@ -322,7 +327,8 @@ def main():
                     session_start = last_growth_t = time.time()
                     last_size = 0
                     log_msg(log_file, max_log_bytes, f"CONNECTED ({nic_tag}) -> {os.path.basename(pref)} (pid={proc.pid})")
-                    if args.census_port > 0 and time.time() - last_census_t >= args.census_interval:
+                    # Skip multi-socket ECMP census while recovering from rapid stalls.
+                    if stall_streak == 0 and args.census_port > 0 and time.time() - last_census_t >= args.census_interval:
                         run_ecmp_census(args.host, args.census_port, nic_tag, active_ip,
                                         census_file, log_file, max_log_bytes)
                         last_census_t = time.time()
@@ -336,6 +342,8 @@ def main():
                     proc = None
                     continue
                 if active_ip != cur_ip:
+                    stall_streak = 0
+                    next_connect_t = 0.0
                     stop_probe(f"NIC/IP changed ({cur_nic} -> {nic_tag})")
                     continue
                 if now - session_start >= rotate_s:
@@ -345,8 +353,17 @@ def main():
                 if sz > last_size:
                     last_size = sz
                     last_growth_t = now
+                    if stall_streak > 0 and now - session_start >= 60.0:
+                        stall_streak = 0
                 elif now - last_growth_t >= args.stall_timeout:
+                    quick_stall = (now - session_start) < 60.0
                     stop_probe(f"stalled {args.stall_timeout:.0f}s")
+                    if quick_stall:
+                        stall_streak += 1
+                        wait_s = min(300.0, 15.0 * (2 ** min(stall_streak - 1, 5)))
+                        next_connect_t = now + wait_s
+                        log_msg(log_file, max_log_bytes,
+                                f"Quick stall (streak={stall_streak}), backing off {wait_s:.0f}s")
                     continue
                 if args.census_port > 0 and now - last_census_t >= args.census_interval:
                     run_ecmp_census(args.host, args.census_port, cur_nic, cur_ip,
