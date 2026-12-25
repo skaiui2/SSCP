@@ -1774,10 +1774,6 @@ static int sscp_can_send_next(const struct sscp_stream *ss)
     if (!sb)
         return 0;
 
-    /* Already-sent holes stay paced even while flight drains after cwnd drop. */
-    if (sb->sent_once)
-        return 1;
-
     if (ss->flight >= ss->cwnd)
         return 0;
 
