@@ -81,7 +81,7 @@ def get_nic_tag(ip):
             alias = r.stdout.strip().lower()
             if "wi-fi" in alias or "wlan" in alias or "wireless" in alias:
                 tag = "wifi"
-            elif "singbox" in alias or "tun" in alias:
+            elif "tun" in alias:
                 tag = "tun"
             elif alias:
                 tag = "usb"

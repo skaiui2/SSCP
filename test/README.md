@@ -51,7 +51,7 @@ python3 test/virtual/sweep.py test/build/sscp_virtual \
 python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
 ```
 
-> **Note:** The 10 trans-Pacific traces in [`test/wan_baseline/`](wan_baseline/README.md) were harvested for the cross-continental WAN branch (`feat/sscp-relay-wan-v2`). The baseline `prob` controller on `main` was not designed for trans-continental high-loss wireless links; its `main` results serve purely as a neutral CI reference baseline.
+> **Note:** The 22 curated intercontinental traces plus 5 synthetic policer/concurrency checks (27 scenarios total) in [`test/wan_baseline/`](wan_baseline/README.md) serve as a deterministic real-WAN CI reference benchmark across `prob`, `cubic`, and `aimd`.
 
 ### 5. Linux Netem Impairment Experiments
 

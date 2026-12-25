@@ -37,9 +37,9 @@ cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
 
 - `SSCP_ACK_BATCH_MAX=2U` and `<= 4 ms` dynamic delay (`min(srtt >> 2, 4 ms)`) keep short-RTT ACK clocking responsive and prevent HyStart slow-start overshoot.
 
-### 2.2 Intercontinental / Encrypted Tunnel / Asymmetric Uplink (150–250 ms RTT)
+### 2.2 Intercontinental / Encapsulated UDP / Asymmetric Uplink (150–250 ms RTT)
 
-When running over outer encapsulation (UDP tunnel, AEAD/DTLS obfuscation, PPPoE/IPv6) or high-BDP intercontinental links:
+When running over outer encapsulation (UDP overlay, AEAD/DTLS framing, PPPoE/IPv6) or high-BDP intercontinental links:
 
 ```sh
 cmake -S test -B build -DCMAKE_BUILD_TYPE=Release \
