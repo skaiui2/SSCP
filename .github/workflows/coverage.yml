@@ -1,0 +1,73 @@
+name: SSCP and lib coverage
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['lib/**', 'sscp.c', 'sscp.h', 'test/**', '.github/workflows/coverage.yml']
+  pull_request:
+    branches: [main]
+    paths: ['lib/**', 'sscp.c', 'sscp.h', 'test/**', '.github/workflows/coverage.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instrument existing test targets
+        id: build
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gcovr"
+          "$RUNNER_TEMP/gcovr/bin/pip" install gcovr==8.3
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_C_FLAGS=--coverage
+          cmake --build build -j2
+          cmake -S test -B build-ms -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_C_FLAGS=--coverage -DSSCP_TEST_TICK_SCALE=1
+          cmake --build build-ms --target sscp_virtual -j2
+      - name: Run CTest including lib
+        run: ctest --test-dir build --output-on-failure
+      - name: Collect quick sweep coverage
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 test/virtual/sweep.py build/sscp_virtual --profile quick --cc all --jobs 1 --out quick
+      - name: Replay timeout and send queue rollback cases at 1 ms
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          for cc in aimd cubic; do
+            python3 test/run.py build-ms/sscp_virtual --backend virtual --mode "$cc" \
+              --bytes 8388608 --mbps 100 --delay-ms 1 --loss-ppm 30000 --seed 7 --out "replay/$cc"
+          done
+          python3 test/run.py build-ms/sscp_virtual --backend virtual --mode prob \
+            --bytes 1073741824 --mbps 1000 --send-backlog-bytes 1073741824 --out replay/backlog
+      - name: Report executable lines, functions and branches
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          mkdir -p coverage
+          "$RUNNER_TEMP/gcovr/bin/gcovr" --root . --filter 'lib/' --filter 'sscp\.c$' \
+            --html-details coverage/index.html --json-summary coverage/summary.json \
+            --txt coverage/lines.txt --print-summary build build-ms
+          python3 - >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          from pathlib import Path
+          print('## SSCP and lib coverage')
+          print('CTest, quick sweep and 1 ms replays. Failed tests also contribute to coverage.\n')
+          print('| Source | Lines | Functions | Branches |')
+          print('|---|---:|---:|---:|')
+          report = json.loads(Path('coverage/summary.json').read_text())
+          for row in report['files'] + [dict(report, filename='Total')]:
+              cells = [f"{row[k+'_covered']}/{row[k+'_total']} ({row[k+'_percent']}%)"
+                       for k in ('line', 'function', 'branch')]
+              print('|', row['filename'], '|', ' | '.join(cells), '|')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sscp-coverage
+          path: |
+            coverage/
+            build/Testing/Temporary/LastTest.log
+            quick/report.md
+            replay/
+          retention-days: 14
