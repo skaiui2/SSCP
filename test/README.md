@@ -2,16 +2,16 @@
 
 [测试说明 (中文)](../docs/中文/测试说明.md) · [User Guide](../docs/English/UserGuide.md) · [Transport Tuning](../docs/English/TransportTuning.md) · [README](../README.md)
 
-This guide covers SSCP's automated tests, network impairment benchmarks, real-WAN dataset suite, GitHub Actions CI/CD pipelines, and jPlot trace visualization.
+This guide covers SSCP's unit tests, unified deterministic virtual network experiments, real UDP / Linux `netns` cross-protocol coexistence, real-WAN dataset benchmarks, raw trace analysis, and GitHub Actions CI/CD pipelines.
 
-## Test Environments
+## Test Layers & Environments
 
-| Environment | Purpose | Harness & Backend |
+| Layer / Environment | Purpose | Harness & Backend |
 |---|---|---|
-| **Deterministic Virtual Network** | Fast functional checks, recovery, pacing, and multi-environment sweeps without wall-clock wait | `sscp_virtual` + `vnet.c` + `sweep.py` |
-| **Real Localhost UDP** | OS socket I/O, real-time scheduling, and bulk file integrity | `sscp_udp` + `run.py` |
-| **Linux Network Namespaces** | Real kernel stack under `netem` rate/delay/loss impairments | `setup_sscp_netns.sh` + `ip netns` |
-| **Real-WAN Trace Replay** | Replay of 10 curated trans-Pacific WAN traces + policer / FCT / 16-flow stress | `test/wan_baseline/` (`wan_bench.c`) |
+| **Data-Structure & Protocol Unit Tests (`Unit`)** | Directly verify `lib/` primitives and core protocol mechanisms (RTO head retransmit under `flight > cwnd`, RFC 8985 RACK scaling/ceiling/decay, 16/RTT timestamp sampling, SACK omission, zero-window persist, send rollback, overlap drop, lifecycle & 32-bit wrap) | `test/lib.c` + `test/virtual/case_protocol.c` + `case_recovery.c` + `case_handshake.c` + `case_close.c` |
+| **Unified Deterministic Virtual Network (`Virtual`)** | Single real transfer driver supporting single/multi-flow, byte/duration modes, loss, reordering, token-bucket policer, blackout, and opt-in raw CSV traces | `test/virtual/case_transfer.c` (`sscp_virtual`) + `vnet.c` + `sweep.py` + `sscptrace.py` |
+| **Real UDP & Linux `netns` Arena (`UDP`)** | Real OS socket I/O, bulk file integrity, and 4-namespace pure leaf-qdisc coexistence against Linux TCP CUBIC / BBR | `test/common/udp_main.c` (`sscp_udp`) + `run.py` + `test/netns/run_arena.py` |
+| **Real-WAN Trace Replay (`WAN`)** | 29 curated trans-Pacific traces + 5 synthetic policer / mixed-FCT / 16-flow stress scenarios (34 total), with side-by-side historical version diff | `test/wan_baseline/` (`wan_bench.c` + `run_wan_baseline.py`) |
 
 ## Building and Running Tests
 
@@ -22,74 +22,79 @@ cmake -S test -B test/build -DCMAKE_BUILD_TYPE=Release
 cmake --build test/build -j
 ```
 
-### 2. Run CTest Suites
+Pass `-DSSCP_TEST_TICK_SCALE=1` to build with a 1 ms clock tick (default `1000`, i.e., 1 µs resolution).
 
-19 registered CTest cases cover `virtual` (12) and `real` localhost UDP (7) tests across `AIMD`, `PROB`, and `CUBIC` (handshake loss/rescue, 0-RTT cookie fast handshake, lifecycle/close, OOO wrap, recovery, pacing, and integrity):
+### 2. Run CTest Suites (37 Registered Tests)
+
+CTest registers **37 tests**: `lib` (6) + `virtual` (24: 9 `proto_*` unit tests, 4 handshake tests, close, recovery, and 9 transfer scenarios) + `real` localhost UDP (7):
 
 ```sh
-# Fast deterministic virtual suite (12 cases)
-ctest --test-dir test/build -L virtual --output-on-failure
+# Data-structure & protocol unit tests (15 cases)
+ctest --test-dir test/build -L "lib|protocol" --output-on-failure
 
-# Full suite including real UDP transfers (19 cases)
+# All deterministic suites (lib + virtual, 30 cases)
+ctest --test-dir test/build -L "lib|virtual" --output-on-failure
+
+# Full suite including real UDP transfers (37 cases)
 ctest --test-dir test/build --output-on-failure
 ```
 
-### 3. Run Real UDP Transfers & Multi-Scenario Sweeps
+### 3. Unified Virtual Network Experiments & Sweeps
+
+```sh
+# Deduplicated network sweep (quick = 39 unique cases, scenarios = 552 unique cases)
+python3 test/virtual/sweep.py test/build/sscp_virtual \
+  --config test/virtual/network_sweep.json --profile quick --cc all --out test/results/sweep
+
+# Heterogeneous multi-flow + zero-buffer policer + opt-in raw CSV trace
+./test/build/sscp_virtual --flows 2 --cc-list prob,cubic --seconds 5 \
+  --mbps 50 --delay-ms 20 --policer-burst 32768 --trace-dir test/results/trace
+```
+
+### 4. Run Real-WAN Dataset Baseline & Cross-Version Comparison
+
+```sh
+# Default 34 scenarios x 3 CCs (102 runs) on current checkout
+python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
+
+# Side-by-side comparison against a historical ref (e.g. v4.0) using the same harness
+git worktree add baseline-src v4.0
+python3 test/wan_baseline/run_wan_baseline.py --sscp-dir baseline-src --out build-wan-base
+python3 test/wan_baseline/run_wan_baseline.py --baseline build-wan-base/results.json --baseline-label v4.0 --out build-wan-cur
+```
+
+> **Note:** The 29 curated intercontinental traces plus 5 synthetic policer/concurrency checks (34 scenarios total) in [`test/wan_baseline/`](wan_baseline/README.md) serve as a deterministic real-WAN CI reference benchmark across `prob`, `cubic`, and `aimd`.
+
+### 5. Real UDP & Linux `netns` Coexistence Arena
 
 ```sh
 # Paired 8 MiB localhost UDP transfer with checksum verification
 python3 test/run.py test/build/sscp_udp --bytes 8388608 --out test/results/udp-test
 
-# Virtual network scenario sweep (see test/virtual/network_sweep.json)
-python3 test/virtual/sweep.py test/build/sscp_virtual \
-  --config test/virtual/network_sweep.json --profile quick --cc both --out test/results/sweep
+# 4-namespace pure leaf-qdisc (fq / tbf|police / netem) coexistence reusing sscp_udp vs Linux TCP CUBIC & BBR
+sudo python3 test/netns/run_arena.py test/build/sscp_udp --out test/results/arena
 ```
 
-### 4. Run Real-WAN Dataset Baseline
+## Raw Trace Analysis & jPlot Visualization
+
+When `--trace-dir` is enabled on `sscp_virtual`, it emits three raw fact tables (`packets.csv`, `state.csv`, `delivery.csv`). `sscptrace.py` computes unified metrics matching C output and exports per-flow sender-perspective `.xpl` traces (DATA tx + ACK rx):
 
 ```sh
-python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
+# Compute Goodput, Jain, Wire Amplification, SRTT percentiles, and Max Stall
+python3 test/sscptrace.py test/results/trace --analyze
+
+# Export per-flow .xpl trace and inspect interactively in jPlot
+python3 test/sscptrace.py test/results/trace --flow 0 -o test/results/trace/flow0.xpl
+java -jar jPlot.jar test/results/trace/flow0.xpl
 ```
-
-> **Note:** The 29 curated intercontinental traces plus 5 synthetic policer/concurrency checks (34 scenarios total) in [`test/wan_baseline/`](wan_baseline/README.md) serve as a deterministic real-WAN CI reference benchmark across `prob`, `cubic`, and `aimd`.
-
-### 5. Linux Netem Impairment Experiments
-
-Set up client (`sscp-c`), router (`sscp-r`), and server (`sscp-s`) network namespaces:
-
-```sh
-# Configure: 5 Mbps rate, 50 ms one-way delay (100 ms RTT), 10% loss, 1000-packet queue limit
-sudo bash setup_sscp_netns.sh setup 5mbit 50ms 10% 1000
-
-# Terminal 1: Receiver (B)
-sudo ip netns exec sscp-s test/build/sscp_udp B 10.0.2.1 104857600 aimd
-
-# Terminal 2: Sender (A)
-sudo ip netns exec sscp-c test/build/sscp_udp A 10.0.2.1 104857600 aimd
-
-# Clean up topology
-sudo bash setup_sscp_netns.sh teardown
-```
-
-## Trace Visualization with jPlot
-
-SSCP transfers produce runtime event logs. Convert them into `.xpl` / `.tsg` files for interactive analysis:
-
-```sh
-python3 test/sscptrace.py test/results/udp-test -o test/results/udp-test/trace.xpl
-java -jar jPlot.jar test/results/udp-test/trace.xpl
-```
-
-jPlot provides:
-- Seamless timeline zooming and panning
-- Visual separation of original sends and retransmissions
-- Real-time tracking of `cwnd` growth and SRTT evolution
 
 ## Automated CI/CD Pipelines (GitHub Actions)
 
-Two workflows run automatically on pushes and pull requests to `main` (and support manual `workflow_dispatch`):
+Every **`push` to `main`** automatically runs all **4 independent workflows in parallel** without cancelling prior commits. Performance changes are strictly observational; only protocol correctness, memory safety, or invalid test environments fail CI:
 
-| Workflow | Trigger / Scope | What It Verifies & Publishes |
+| Workflow | Trigger | What It Verifies & Publishes |
 |---|---|---|
-| **SSCP transfer curves and network sweep** ([`.github/workflows/virtual-network.yml`](../.github/workflows/virtual-network.yml)) | `push` / `PR` (`main`), manual profile & CC selection | 1. Full CTest suite + **AddressSanitizer** virtual leak/memory checks.<br>2. **1 GiB** virtual & real Linux UDP transfers (`PROB`, `AIMD` & `CUBIC`).<br>3. 8-shard parallel `sweep.py` network matrix (`PROB`, `AIMD`, `CUBIC`) with automatic regression diff against the previous `main` workflow artifact (`network-report/sweep.csv`), published to Job Summary & downloadable artifacts (30-day retention). |
-| **Real-WAN Dataset Baseline** ([`.github/workflows/wan-baseline.yml`](../.github/workflows/wan-baseline.yml)) | `push` / `PR` (`main`), manual CC / `strict_gate` | Builds at `-O3 -DNDEBUG`, runs the 24-case real trans-Pacific WAN + zero-buffer policer + mixed FCT + 16-flow convergence suite (`prob`, `cubic`, `aimd`) in `< 1 min`, automatically diffs all CCs against the previous `main` workflow artifact (`wan-baseline-report/results.json`), and publishes the Markdown scorecard & CSV/JSON artifacts (30-day retention). |
+| **SSCP per-commit verification and quick sweep** ([`.github/workflows/virtual-network.yml`](../.github/workflows/virtual-network.yml)) | Every `push` / `PR` (`main`) & manual | 1. GCC 1 µs full CTest (37) and 1 ms clock suite (30).<br>2. **ASan + UBSan** across `lib`, `virtual`, and real UDP (`udp_transfer`, `udp_prob`, `udp_prob-prob`).<br>3. **Clang** compatibility build & protocol suite (21).<br>4. Deduplicated 39-case Quick sweep with previous-run diff. |
+| **SSCP and lib coverage** ([`.github/workflows/coverage.yml`](../.github/workflows/coverage.yml)) | Every `push` / `PR` (`main`) & manual | Full CTest + Quick sweep + 1 ms replays reporting line, function, and branch coverage for `sscp.c` and `lib/` (≥90% core line target; currently 94.9% line / 100% function / 81.4% branch). |
+| **Real-WAN Dataset Baseline** ([`.github/workflows/wan-baseline.yml`](../.github/workflows/wan-baseline.yml)) | Every `push` / `PR` (`main`) & manual | 8 simulator invariant checks (T1–T8) + 34-scenario × 3-CC (102 runs) WAN benchmark with automatic diff; manual `baseline_ref` (e.g. `v4.0`) runs same-harness side-by-side version comparison. |
+| **SSCP full sweep, scale, and cross-protocol arena** ([`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)) | Every `push` (`main`), daily 02:00 UTC & manual | 1. 8-shard parallel 552-case full virtual network sweep with regression diff.<br>2. **1 GiB** virtual & real Linux UDP transfers (`PROB`, `AIMD`, `CUBIC`).<br>3. Multi-flow fairness, policer, high reorder/loss, and 3 s blackout checks.<br>4. 4-ns Linux `netns` coexistence against kernel TCP CUBIC & BBR. |
