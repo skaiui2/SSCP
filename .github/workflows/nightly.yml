@@ -1,0 +1,226 @@
+name: SSCP full sweep, scale, and cross-protocol arena
+on:
+  push:
+    branches: ['main']
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Network sweep profile
+        type: choice
+        default: scenarios
+        options: [scenarios, scenarios-1g, broad, large, stress, shallow-stress]
+      cc:
+        description: Congestion control algorithm(s)
+        type: choice
+        default: all
+        options: [all, both, aimd, cubic, prob]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  large-and-stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build virtual and UDP drivers
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target sscp_virtual sscp_udp -j2
+      - name: Virtual 1 GiB transfer (PROB, AIMD, CUBIC)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for cc in prob aimd cubic; do
+            python3 test/run.py build/sscp_virtual --backend virtual --mode "$cc" --bytes 1073741824 --mbps 1000 --out "results/transfers/virtual-1g-$cc"
+          done
+      - name: Linux UDP 1 GiB file transfer (PROB, AIMD, CUBIC)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for cc in prob aimd cubic; do
+            python3 test/run.py build/sscp_udp --file-test --mode "$cc" --bytes 1073741824 --out "results/transfers/linux-udp-1g-$cc"
+          done
+      - name: Multi-flow fairness, reorder, policer, and blackout checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results/stress
+          (cd results/stress && ../../build/sscp_virtual --flows 8 --cc 0 --seconds 10 --mbps 100 --delay-ms 25 --queue-packets 100)
+          mv results/stress/summary.json results/stress/prob_8f_fifo.json
+          (cd results/stress && ../../build/sscp_virtual --flows 4 --cc-list prob,prob,cubic,cubic --seconds 10 --mbps 100 --delay-ms 25 --queue-packets 100)
+          mv results/stress/summary.json results/stress/prob_cubic_4f.json
+          (cd results/stress && ../../build/sscp_virtual --flows 4 --cc 0 --seconds 10 --mbps 100 --delay-ms 25 --policer-burst 32768)
+          mv results/stress/summary.json results/stress/prob_4f_policer.json
+          (cd results/stress && ../../build/sscp_virtual --bytes 8388608 --cc 0 --mbps 100 --delay-ms 25 --reorder-ppm 300000 --reorder-delay-ms 15 --loss-ppm 50000 --seed 7)
+          mv results/stress/summary.json results/stress/prob_reorder_loss.json
+          (cd results/stress && ../../build/sscp_virtual --bytes 4194304 --cc 0 --mbps 100 --delay-ms 50 --blackout-start-ms 500 --blackout-ms 3000)
+          mv results/stress/summary.json results/stress/prob_blackout_3s.json
+      - name: Publish nightly stress summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          out_path = os.environ['GITHUB_STEP_SUMMARY']
+          lines = ['## Nightly stress and multi-flow summary', '', '| Case | OK | Flows | Received (MiB) | Jain | Wire | RTOs |', '|:---|:---:|---:|---:|---:|---:|---:|']
+          for p in sorted(pathlib.Path('results/stress').glob('*.json')):
+              d = json.loads(p.read_text(encoding='utf-8'))
+              j = d.get('jain_index')
+              j_str = 'N/A' if j is None else f"{j:.3f}"
+              lines.append(f"| {p.stem} | {'PASS' if d.get('success') else 'FAIL'} | {d.get('flows', 1)} | {d.get('received_bytes', 0)/2**20:.2f} | {j_str} | {d.get('wire_amplification', 1.0):.3f}x | {d.get('timeouts', 0)} |")
+          with open(out_path, 'a', encoding='utf-8') as f:
+              f.write('\n'.join(lines) + '\n\n')
+              for r in sorted(pathlib.Path('results/transfers').glob('*/report.md')):
+                  f.write(r.read_text(encoding='utf-8') + '\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-stress-results
+          path: |
+            results/stress/
+            results/transfers/
+            !results/transfers/**/*.bin
+            !results/transfers/**/*.log
+          retention-days: 14
+
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build virtual driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target sscp_virtual -j2
+      - name: Sweep configured network environments
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile || 'scenarios' }}
+          CC: ${{ inputs.cc || 'all' }}
+        run: |
+          set -euo pipefail
+          python3 test/virtual/sweep.py build/sscp_virtual \
+            --config test/virtual/network_sweep.json \
+            --profile "$PROFILE" --cc "$CC" \
+            --shard-index ${{ matrix.shard }} --shard-count 8 \
+            --jobs 2 --out results/shard-${{ matrix.shard }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: network-shard-${{ matrix.shard }}
+          path: |
+            results/**/*.json
+            results/**/*.csv
+            results/**/*.md
+            results/**/failure.log
+          retention-days: 14
+
+  report:
+    needs: sweep
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: network-shard-*
+          merge-multiple: true
+          path: results
+      - name: Download previous main sweep baseline
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUR_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p prev-baseline
+          RUNS=$(gh run list --workflow nightly.yml --branch main --status completed --limit 15 --json databaseId,headSha,conclusion --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" || true)
+          while read -r PREV_ID PREV_SHA; do
+            if [ -z "$PREV_ID" ]; then
+              continue
+            fi
+            rm -rf prev-baseline/*
+            if gh run download "$PREV_ID" -n network-report -D prev-baseline 2>/dev/null && [ -f prev-baseline/sweep.csv ]; then
+              echo "BASELINE_ARGS=--baseline prev-baseline/sweep.csv --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+              break
+            fi
+          done <<< "$RUNS"
+      - name: Merge shards and compute regression report
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 test/virtual/sweep.py --merge results ${BASELINE_ARGS:-}
+      - uses: actions/upload-artifact@v4
+        id: figures
+        if: always()
+        with:
+          name: network-report
+          path: |
+            results/report.md
+            results/sweep.csv
+          retention-days: 30
+      - name: Publish network diagnosis
+        if: always()
+        env:
+          REPORT_URL: ${{ steps.figures.outputs.artifact-url }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          report = pathlib.Path('results/report.md')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as output:
+              output.write('## Nightly network sweep report\n\n')
+              if os.environ.get('REPORT_URL'):
+                  output.write('[Download sweep report and CSV](' + os.environ['REPORT_URL'] + ')\n\n')
+              if report.exists():
+                  output.write(report.read_text(encoding='utf-8'))
+              else:
+                  output.write('FAIL: merged report was not produced; inspect shard jobs.\n')
+          PY
+
+  netns-arena:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sscp_udp
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target sscp_udp -j2
+      - name: Run Linux netns cross-protocol arena
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo python3 test/netns/run_arena.py build/sscp_udp --out results/arena
+      - name: Publish arena summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          report = pathlib.Path('results/arena/report.md')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
+              if report.exists():
+                  out.write(report.read_text(encoding='utf-8') + '\n')
+              else:
+                  out.write('FAIL: results/arena/report.md was not generated.\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: netns-arena-results
+          path: results/arena/
+          retention-days: 30

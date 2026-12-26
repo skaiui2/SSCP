@@ -1,4 +1,4 @@
-name: SSCP transfer curves and network sweep
+name: SSCP per-commit verification and quick sweep
 on:
   push:
     branches: ['main']
@@ -9,104 +9,76 @@ on:
       profile:
         description: Network sweep profile
         type: choice
-        default: scenarios
-        options: [quick, broad, large, stress, scenarios, scenarios-1g, shallow-stress]
+        default: quick
+        options: [quick, broad, shallow-stress]
       cc:
         description: Congestion control algorithm(s)
         type: choice
         default: all
         options: [all, both, aimd, cubic, prob]
+
 permissions:
   contents: read
   actions: read
+
 jobs:
-  transfers:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S test -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j2
-      - name: Integrity and functional checks
-        run: ctest --test-dir build --output-on-failure
-      - name: AddressSanitizer virtual integrity checks
+      - name: GCC Release build and full CTest (1 us)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j2
+          ctest --test-dir build --output-on-failure
+      - name: GCC 1 ms clock CTest (lib and virtual)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build-1ms -DCMAKE_BUILD_TYPE=Release -DSSCP_TEST_TICK_SCALE=1
+          cmake --build build-1ms -j2
+          ctest --test-dir build-1ms -L "lib|virtual" --output-on-failure
+      - name: ASan + UBSan checks (lib, virtual, and UDP)
+        shell: bash
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
-          cmake -S test -B build-asan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer"
-          cmake --build build-asan -j2
-          ctest --test-dir build-asan -L virtual --output-on-failure
-      - name: Virtual network 1 GiB transfer (PROB, AIMD & CUBIC)
+          set -euo pipefail
+          cmake -S test -B build-san -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
+          cmake --build build-san -j2
+          ctest --test-dir build-san -L "lib|virtual" --output-on-failure
+          ctest --test-dir build-san -R "^(udp_transfer|udp_prob|udp_prob-prob)$" --output-on-failure
+      - name: Clang build and protocol checks
+        shell: bash
         run: |
-          python3 test/run.py build/sscp_virtual --backend virtual --mode prob --bytes 1073741824 --mbps 1000 --out results/transfers/virtual-1g-prob
-          python3 test/run.py build/sscp_virtual --backend virtual --mode aimd --bytes 1073741824 --mbps 1000 --out results/transfers/virtual-1g-aimd
-          python3 test/run.py build/sscp_virtual --backend virtual --mode cubic --bytes 1073741824 --mbps 1000 --out results/transfers/virtual-1g-cubic
-      - name: Linux UDP file transfer 1 GiB (PROB, AIMD & CUBIC)
-        run: |
-          python3 test/run.py build/sscp_udp --file-test --mode prob --bytes 1073741824 --out results/transfers/linux-udp-1g-prob
-          python3 test/run.py build/sscp_udp --file-test --mode aimd --bytes 1073741824 --out results/transfers/linux-udp-1g-aimd
-          python3 test/run.py build/sscp_udp --file-test --mode cubic --bytes 1073741824 --out results/transfers/linux-udp-1g-cubic
-      - name: Publish transfer results
-        if: always()
-        run: |
-          for report in results/transfers/*/report.md; do
-            if [ -f "$report" ]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
-          done
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: transfer-1g-results
-          path: |
-            results/transfers/
-            !results/transfers/**/*.bin
-            !results/transfers/**/*.log
-          retention-days: 14
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: transfer-1g-logs
-          path: results/transfers/**/*.log
-          retention-days: 14
-  sweep:
+          set -euo pipefail
+          cmake -S test -B build-clang -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang
+          cmake --build build-clang --target test_lib test_protocol test_recovery test_handshake test_close -j2
+          ctest --test-dir build-clang -R "^(lib_|proto_|handshake_|close$|recovery$)" --output-on-failure
+
+  quick-sweep:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0,1,2,3,4,5,6,7]
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S test -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j2
-      - name: Sweep configured network environments
-        env:
-          PROFILE: ${{ inputs.profile || 'scenarios' }}
-          CC: ${{ inputs.cc || 'all' }}
-        run: python3 test/virtual/sweep.py build/sscp_virtual --config test/virtual/network_sweep.json --profile "$PROFILE" --cc "$CC" --shard-index ${{ matrix.shard }} --shard-count 8 --jobs 2 --out results/shard-${{ matrix.shard }}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: network-shard-${{ matrix.shard }}
-          path: |
-            results/**/*.json
-            results/**/*.csv
-            results/**/*.md
-            results/**/failure.log
-          retention-days: 14
-  report:
-    needs: sweep
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: network-shard-*
-          merge-multiple: true
-          path: results
-      - name: Download previous main sweep baseline for regression diff
+      - name: Build virtual driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target sscp_virtual -j2
+      - name: Download previous main quick-sweep baseline
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           CUR_RUN_ID: ${{ github.run_id }}
         run: |
+          set -euo pipefail
           mkdir -p prev-baseline
           RUNS=$(gh run list --workflow virtual-network.yml --branch main --status completed --limit 15 --json databaseId,headSha,conclusion --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" || true)
           while read -r PREV_ID PREV_SHA; do
@@ -114,34 +86,45 @@ jobs:
               continue
             fi
             rm -rf prev-baseline/*
-            if gh run download "$PREV_ID" -n network-report -D prev-baseline 2>/dev/null && [ -f prev-baseline/sweep.csv ]; then
+            if gh run download "$PREV_ID" -n quick-sweep-report -D prev-baseline 2>/dev/null && [ -f prev-baseline/sweep.csv ]; then
               echo "BASELINE_ARGS=--baseline prev-baseline/sweep.csv --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
               break
             fi
           done <<< "$RUNS"
-      - name: Merge shards and compute regression report
-        run: python3 test/virtual/sweep.py --merge results $BASELINE_ARGS
+      - name: Run deduplicated quick network sweep
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile || 'quick' }}
+          CC: ${{ inputs.cc || 'all' }}
+        run: |
+          set -euo pipefail
+          python3 test/virtual/sweep.py build/sscp_virtual \
+            --config test/virtual/network_sweep.json \
+            --profile "$PROFILE" --cc "$CC" --jobs 4 \
+            --out results/quick ${BASELINE_ARGS:-}
       - uses: actions/upload-artifact@v4
-        id: figures
+        id: report
         if: always()
         with:
-          name: network-report
+          name: quick-sweep-report
           path: |
-            results/report.md
-            results/sweep.csv
+            results/quick/report.md
+            results/quick/sweep.csv
           retention-days: 30
-      - name: Publish network diagnosis
+      - name: Publish quick sweep summary
         if: always()
         env:
-          REPORT_URL: ${{ steps.figures.outputs.artifact-url }}
+          REPORT_URL: ${{ steps.report.outputs.artifact-url }}
         run: |
           python3 - <<'PY'
           import os, pathlib
-          report = pathlib.Path('results/report.md')
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
-              output.write('## Network sweep report\n\n[Download sweep report and CSV](' + os.environ['REPORT_URL'] + ')\n\n')
+          report = pathlib.Path('results/quick/report.md')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
+              out.write('## Quick network sweep report\n\n')
+              if os.environ.get('REPORT_URL'):
+                  out.write('[Download quick sweep report and CSV](' + os.environ['REPORT_URL'] + ')\n\n')
               if report.exists():
-                  output.write(report.read_text())
+                  out.write(report.read_text(encoding='utf-8'))
               else:
-                  output.write('FAIL: merged report was not produced; inspect shard jobs.\n')
+                  out.write('FAIL: results/quick/report.md was not generated.\n')
           PY
