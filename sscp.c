@@ -13,6 +13,9 @@ static int sscp_enqueue(struct sscp_stream *ss, const void *buf, size_t len, uin
 static void sscp_pacing_timer_cb(void *arg);
 static int sscp_install_cc(struct sscp_stream *ss,enum sscp_cc_id cc_id);
 static int sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb);
+static int sscp_ack_rtt_sample(struct sscp_stream *ss,
+                               const struct sscp_buf *sb_ack,
+                               uint32_t *echo_id_out);
 static void sscp_output_ack(struct sscp_stream *ss, struct sscp_hdr *data_sh);
 
 static struct rb_root sscp_timer_tree;
@@ -1030,8 +1033,6 @@ static void sscp_rack_update(struct sscp_stream *ss,
 {
     uint32_t end_seq = sb->seq + SSCP_BUF_PLEN(sb);
     uint32_t min_rtt;
-    uint32_t rtt;
-    uint64_t diff;
 
     if (check_reord && ss->rack_active && ss->timeout_count == 0 &&
         !sb->retransmitted && SEQ_LT_32(end_seq, ss->rack_fack))
@@ -1039,16 +1040,11 @@ static void sscp_rack_update(struct sscp_stream *ss,
     if (!ss->rack_active || SEQ_GT_32(end_seq, ss->rack_fack))
         ss->rack_fack = end_seq;
 
-    if (!SEQ_GEQ_64(now, sb->last_tx_time))
-        return;
-    diff = (uint64_t)(now - sb->last_tx_time);
-    if (diff > SSCP_RTT_SAMPLE_MAX)
-        return;
-    rtt = (uint32_t)diff;
     min_rtt = ss->rtt_base ? ss->rtt_base : ss->srtt;
-
     /* RFC 8985 Sec 6.2: ACK faster than min_rtt after rtx signals spurious rtx. */
-    if (sb->retransmitted && min_rtt > 0U && rtt < min_rtt) {
+    if (sb->retransmitted && min_rtt > 0U &&
+        SEQ_GEQ_64(now, sb->last_tx_time) &&
+        (uint64_t)(now - sb->last_tx_time) < (uint64_t)min_rtt) {
         ss->rack_reord = 1;
         if (!ss->rack_dsack_seen) {
             if (ss->rack_reo_wnd_mult < 4U)
@@ -1058,20 +1054,19 @@ static void sscp_rack_update(struct sscp_stream *ss,
         }
         return;
     }
-    if (rtt == 0U)
-        rtt = 1U;
 
     if (!ss->rack_active ||
         sscp_rack_sent_after(sb->last_tx_time, end_seq,
                              ss->rack_xmit_ts, ss->rack_end_seq)) {
         ss->rack_xmit_ts = sb->last_tx_time;
         ss->rack_end_seq = end_seq;
-        ss->rack_rtt = rtt;
         ss->rack_active = 1;
     }
 }
 
-static uint32_t sscp_snd_buf_free(struct sscp_stream *ss, uint32_t ack)
+static uint32_t sscp_snd_buf_free(struct sscp_stream *ss, uint32_t ack,
+                                  int rtt_updated, uint32_t *echo_id,
+                                  uint32_t *sample_flight)
 {
     struct list_node *cur = ss->snd_q.next;
     struct list_node *next;
@@ -1079,9 +1074,8 @@ static uint32_t sscp_snd_buf_free(struct sscp_stream *ss, uint32_t ack)
     uint64_t now = sscp_now_time();
     uint32_t payload_len;
     uint32_t end_seq;
-    uint32_t echo_id = ss->rtt_echo_pkt_id;
-    uint32_t matched_flight = 0;
-    uint32_t last_clean_flight = 0;
+    uint32_t target_id = echo_id ? *echo_id : 0U;
+    uint32_t last_flight = 0;
     uint32_t delivered = 0;
     int first = 1;
 
@@ -1099,41 +1093,33 @@ static uint32_t sscp_snd_buf_free(struct sscp_stream *ss, uint32_t ack)
         delivered += payload_len;
         ss->delivered_cnt++;
 
-        if (echo_id != 0U && sb->pkt_id == echo_id) {
-            if (!sb->retransmitted && sb->tx_inflight > 0U)
-                matched_flight = sb->tx_inflight;
-            ss->rtt_echo_pkt_id = 0;
-            ss->rtt_updated = 0;
+        if (rtt_updated && target_id != 0U && sb->pkt_id == target_id) {
+            if (sample_flight && sb->tx_inflight > 0U)
+                *sample_flight = sb->tx_inflight;
+            *echo_id = 0;
         }
-        if (!sb->retransmitted && sb->tx_inflight > 0U)
-            last_clean_flight = sb->tx_inflight;
-        else
-            last_clean_flight = 0;
+        if (sb->tx_inflight > 0U)
+            last_flight = sb->tx_inflight;
 
         sscp_delete_buf(ss, sb);
         cur = next;
     }
 
-    if (!ss->cc_ops->on_sample)
-        return delivered;
-
-    if (matched_flight > 0U) {
-        ss->cc_ops->on_sample(ss, matched_flight);
-    } else if (echo_id == 0U && ss->rtt_updated && last_clean_flight > 0U) {
-        ss->cc_ops->on_sample(ss, last_clean_flight);
-        ss->rtt_updated = 0;
-    }
+    if (rtt_updated && sample_flight && *sample_flight == 0U &&
+        target_id == 0U && last_flight > 0U)
+        *sample_flight = last_flight;
     return delivered;
 }
 
 /*
- * RTT Estimation (RFC 6298 style, Karn’s Algorithm)
+ * Unified Timestamp-Echo RTT Estimation (RFC 6298 EWMA).
  *
- * We need to konw the time from send to acked,
- * and estimate average time and tolrent timeout.
+ * Every DATA packet (initial or retransmitted) carries a fresh send timestamp
+ * echoed in ACKs, so retransmissions carry no ambiguity and need no Karn
+ * filtering; sampling is rate-limited to 16/RTT in sscp_ack_rtt_sample().
  *
- * All intermediate calculations use signed 32‑bit integers to avoid
- * wrap‑around when (abs_delta - rttvar) becomes negative.
+ * Intermediate deltas use signed 32-bit integers to avoid wrap-around when
+ * (abs_delta - rttvar) is negative.
  */
 static void sscp_update_rtt(struct sscp_stream *s)
 {
@@ -1352,7 +1338,8 @@ static int sscp_sack_highest_id(struct sscp_stream *ss, uint32_t base_id,
 /* Delete SACKed packets from snd_q, pair Form B sample, and feed RACK. */
 static uint32_t sscp_sack_delete(struct sscp_stream *ss, uint32_t base_id,
                                  uint32_t map_bits, const uint32_t *map,
-                                 uint32_t highest_id)
+                                 uint32_t highest_id, int rtt_updated,
+                                 uint32_t *echo_id, uint32_t *sample_flight)
 {
     struct list_node *node;
     struct list_node *next;
@@ -1369,14 +1356,10 @@ static uint32_t sscp_sack_delete(struct sscp_stream *ss, uint32_t base_id,
             !bitmap_test(map, map_bits, sb->pkt_id - base_id))
             continue;
 
-        if (ss->rtt_updated && ss->rtt_echo_pkt_id != 0U &&
-            sb->pkt_id == ss->rtt_echo_pkt_id) {
-            if (!sb->retransmitted && sb->tx_inflight > 0U &&
-                ss->cc_ops->on_sample) {
-                ss->cc_ops->on_sample(ss, sb->tx_inflight);
-            }
-            ss->rtt_echo_pkt_id = 0;
-            ss->rtt_updated = 0;
+        if (rtt_updated && *echo_id != 0U && sb->pkt_id == *echo_id) {
+            if (sb->tx_inflight > 0U)
+                *sample_flight = sb->tx_inflight;
+            *echo_id = 0;
         }
         delivered += SSCP_BUF_PLEN(sb);
         ss->delivered_cnt++;
@@ -1388,7 +1371,10 @@ static uint32_t sscp_sack_delete(struct sscp_stream *ss, uint32_t base_id,
 
 static int sscp_handle_sack(struct sscp_stream *ss,
                             const struct sscp_buf *sb_ack,
-                            uint32_t *delivered_out)
+                            uint32_t *delivered_out,
+                            int rtt_updated,
+                            uint32_t *echo_id,
+                            uint32_t *sample_flight)
 {
     uint32_t map[SSCP_SACK_MAX_WORDS];
     uint32_t base_id;
@@ -1411,7 +1397,8 @@ static int sscp_handle_sack(struct sscp_stream *ss,
     if (SEQ_LT_32(highest_id, head->pkt_id))
         return 0;
 
-    *delivered_out = sscp_sack_delete(ss, base_id, map_bits, map, highest_id);
+    *delivered_out = sscp_sack_delete(ss, base_id, map_bits, map, highest_id,
+                                      rtt_updated, echo_id, sample_flight);
     return 1;
 }
 
@@ -1527,9 +1514,10 @@ static int sscp_rack_detect_loss(struct sscp_stream *ss)
 
         if (sscp_rack_sent_after(ss->rack_xmit_ts, ss->rack_end_seq,
                                  sb->last_tx_time, end_seq)) {
+            uint32_t rtt = ss->rtt_sample ? ss->rtt_sample : ss->srtt;
             uint32_t reo_wnd = sscp_rack_pkt_reo_wnd(ss, sb, end_seq);
 
-            expire = sb->last_tx_time + ss->rack_rtt + reo_wnd;
+            expire = sb->last_tx_time + rtt + reo_wnd;
         } else if (sb->retransmitted) {
             /* TLP/PTO fallback when cwnd-stalled HOL retry blocks newer ACKs. */
             expire = sb->last_tx_time + sscp_rack_pto(ss);
@@ -1684,19 +1672,27 @@ static void sscp_process_ack(struct sscp_stream *ss,
     uint32_t old_una;
     uint32_t delivered;
     uint32_t sack_delivered;
+    uint32_t echo_id = 0;
+    uint32_t sample_flight = 0;
+    int rtt_updated;
     int has_sack;
     int newly_lost;
 
     if (SEQ_LT_32(ack, ss->snd_una) || SEQ_GT_32(ack, ss->snd_nxt))
         goto out;
 
+    rtt_updated = sscp_ack_rtt_sample(ss, sb_ack, &echo_id);
+
     old_una = ss->snd_una;
     ss->snd_una = ack;
     ss->snd_wnd = wnd;
 
-    delivered = sscp_snd_buf_free(ss, ack);
-    has_sack = sscp_handle_sack(ss, sb_ack, &sack_delivered);
+    delivered = sscp_snd_buf_free(ss, ack, rtt_updated, &echo_id, &sample_flight);
+    has_sack = sscp_handle_sack(ss, sb_ack, &sack_delivered,
+                                rtt_updated, &echo_id, &sample_flight);
     delivered += sack_delivered;
+    if (rtt_updated && sample_flight > 0U && ss->cc_ops->on_sample)
+        ss->cc_ops->on_sample(ss, sample_flight);
 
     if (SEQ_GT_32(ss->snd_una, old_una)) {
         sscp_exit_recovery(ss, ack);
@@ -1800,8 +1796,7 @@ static int sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
     if (rc < 0)
         return -1;
 
-    if (!sb->retransmitted && sb->tx_inflight == 0U)
-        sb->tx_inflight = ss->flight + SSCP_BUF_PLEN(sb);
+    sb->tx_inflight = ss->flight + SSCP_BUF_PLEN(sb);
 
     sb->last_tx_time = now;
     ss->packet_count++;
@@ -1881,7 +1876,6 @@ static int sscp_output_tlp(struct sscp_stream *ss, uint64_t now)
     ss->tlp_pending = 0;
     ss->tlp_sent = 1;
     tail->retransmitted = 1;
-    tail->tx_inflight = 0;
     ss->rtx_cnt++;
     if (ss->cc_ops->pacing_time)
         sscp_pacing_advance(ss, ss->cc_ops->pacing_time(ss, NULL, len));
@@ -1929,7 +1923,6 @@ static int sscp_output_run(struct sscp_stream *ss, int from_timer, int rto_force
 
         if (sb->sent_once) {
             sb->retransmitted = 1;
-            sb->tx_inflight = 0;
             ss->rtx_cnt++;
             if (ss->timeout_count == 0U)
                 sscp_retrans_timer_reset(ss);
@@ -1979,7 +1972,7 @@ static void sscp_start_handshake(struct sscp_stream *ss, int state)
     ss->snd_seq_q = ss->iss;
     ss->snd_una = ss->iss;
     ss->snd_nxt = ss->iss;
-    ss->hs_tx_time = sscp_now_time();
+    ss->rtt_sample_ts = sscp_now_time();
     sscp_output_ctrl(ss);
 }
 
@@ -2010,7 +2003,7 @@ int sscp_connect(int fd, uint32_t cookie, const void *data, size_t len)
         return rc;
 
     ss->state = SSCP_SYN_SENT;
-    ss->hs_tx_time = sscp_now_time();
+    ss->rtt_sample_ts = sscp_now_time();
     sscp_output_ctrl(ss);
     return 0;
 }
@@ -2147,12 +2140,13 @@ static void sscp_hs_rtt_sample(struct sscp_stream *ss)
         return;
     now = sscp_now_time();
     ss->rtt_sample = 1U;
-    if (SEQ_GT_64(now, ss->hs_tx_time)) {
-        diff = (uint64_t)(now - ss->hs_tx_time);
+    if (SEQ_GT_64(now, ss->rtt_sample_ts)) {
+        diff = (uint64_t)(now - ss->rtt_sample_ts);
         if (diff > SSCP_RTT_SAMPLE_MAX)
             return;
         ss->rtt_sample = (uint32_t)diff;
     }
+    ss->rtt_sample_ts = now;
     sscp_update_rtt_base(ss);
     sscp_update_rtt(ss);
 }
@@ -2213,7 +2207,7 @@ static void sscp_syn_sent_process(struct sscp_stream *ss, struct sscp_buf *sb, u
     ss->rcv_nxt = ss->irs;
 
     if (SEQ_GT_32(ack, ss->snd_una)) {
-        sscp_snd_buf_free(ss, ack);
+        sscp_snd_buf_free(ss, ack, 0, NULL, NULL);
         ss->snd_una = ack;
         ss->snd_nxt = ack;
     }
@@ -2287,39 +2281,54 @@ static int sscp_est_handle_hs(struct sscp_stream *ss, const struct sscp_hdr *sh)
  * uninitialized value as a send timestamp and could make the
  * unsigned subtraction wrap to a value near UINT32_MAX.
  */
-static void sscp_ack_rtt_sample(struct sscp_stream *ss, const struct sscp_hdr *sh)
+static int sscp_ack_rtt_sample(struct sscp_stream *ss,
+                               const struct sscp_buf *sb_ack,
+                               uint32_t *echo_id_out)
 {
+    const struct sscp_hdr *sh;
     uint32_t time_val;
+    uint64_t now64;
     uint32_t now;
     uint32_t sample;
+    uint32_t interval;
 
+    if (!sb_ack || sb_ack->len < sizeof(*sh))
+        return 0;
+
+    sh = (const struct sscp_hdr *)sb_ack->data;
     if ((ntohs(sh->flags) & ~SSCP_FLAG_SACK) != SSCP_FLAG_ACK)
-        return;
+        return 0;
 
     time_val = ntohl(sh->time_val);
     if (time_val == 0)
-        return;
+        return 0;
 
-    now = (uint32_t)sscp_now_time();
+    now64 = sscp_now_time();
+    if (ss->srtt > 0U) {
+        interval = max(ss->srtt >> 4, SSCP_TICK_SCALE);
+        if (SEQ_LT_64(now64, ss->rtt_sample_ts + (uint64_t)interval))
+            return 0;
+    }
+
+    now = (uint32_t)now64;
     sample = 1U;
     if (SEQ_GT_32(now, time_val))
         sample = now - time_val;
     /* Discard absurd samples (e.g., OS sleep/suspend clock jumps). */
     if (sample > SSCP_RTT_SAMPLE_MAX)
-        return;
+        return 0;
 
+    ss->rtt_sample_ts = now64;
     ss->rtt_sample = sample;
-    ss->rtt_updated = 1;
-    ss->rtt_echo_pkt_id = ntohl(sh->pkt_id);
+    *echo_id_out = ntohl(sh->pkt_id);
     sscp_update_rtt_base(ss);
     sscp_update_rtt(ss);
+    return 1;
 }
 
 static void sscp_est_handle_ack(struct sscp_stream *ss, struct sscp_buf *sb,
                                 uint32_t ack, uint32_t wnd)
 {
-    struct sscp_hdr *sh = (struct sscp_hdr *)sb->data;
-
     if (ss->state == SSCP_FIN_WAIT || ss->state == SSCP_LAST_ACK) {
         if (ss->t_retrans.active && SEQ_EQ(ack, ss->snd_nxt)) {
             sscp_timer_delete(&ss->t_retrans);
@@ -2329,13 +2338,7 @@ static void sscp_est_handle_ack(struct sscp_stream *ss, struct sscp_buf *sb,
         return;
     }
 
-    ss->rtt_updated = 0;
-    ss->rtt_echo_pkt_id = 0;
-    if (!SEQ_LT_32(ack, ss->snd_una) && !SEQ_GT_32(ack, ss->snd_nxt))
-        sscp_ack_rtt_sample(ss, sh);
     sscp_process_ack(ss, sb, ack, wnd);
-    ss->rtt_updated = 0;
-    ss->rtt_echo_pkt_id = 0;
 }
 
 /*

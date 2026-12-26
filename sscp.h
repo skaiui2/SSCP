@@ -110,7 +110,7 @@ struct sscp_buf {
     uint32_t seq; // save it from hdr.
     uint32_t pkt_id;
     uint64_t pacing_work_q32; // predicted next-RTT pacing work, Q32.32
-    uint32_t tx_inflight; // bytes in flight on initial send; 0 once retransmitted
+    uint32_t tx_inflight; // bytes in flight on most recent send
     uint64_t last_tx_time; // timestamp of most recent transmission
     uint8_t dir:1;
     uint8_t in_flight:1;
@@ -222,12 +222,11 @@ struct sscp_stream {
     uint32_t packet_bytes;              //output bytes
     uint32_t packet_count;
 
-    uint8_t  rtt_updated;
-    uint32_t rtt_echo_pkt_id;
     uint32_t rtt_sample;
     uint32_t srtt;                      // smoothed RTT
     uint32_t rtt_base;
     uint64_t rtt_base_ts;
+    uint64_t rtt_sample_ts;             // handshake send ts, then last RTT sample ts
     uint32_t rttvar;                    // RTT variation (RFC 6298, for RTO)
     uint32_t rtt_jitter;                // smoothed |rtt_sample - srtt| for pacing
     uint32_t rto;                       // retransmission timeout
@@ -249,7 +248,6 @@ struct sscp_stream {
     uint32_t idle_failures;             // idle timeout counter
     uint64_t last_active;            // last activity timestamp
 
-    uint64_t hs_tx_time;             // initial handshake send timestamp
     int state;                          // connection state
     uint32_t iss;                       // initial send seq
     uint32_t irs;                       // initial recv seq
@@ -276,7 +274,6 @@ struct sscp_stream {
     uint8_t tlp_pending;                // pending tail loss probe for sscp_output
     uint64_t rack_xmit_ts;           // RACK.xmit_ts (RFC 8985)
     uint32_t rack_end_seq;              // RACK.end_seq tie-breaker
-    uint32_t rack_rtt;                  // RACK.rtt of latest-acked packet
     uint32_t rack_fack;                 // highest end_seq ACKed or SACKed
 
     uint8_t cc_id;
