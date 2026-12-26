@@ -15,12 +15,23 @@ typedef SOCKET udp_socket;
 #else
 #include <unistd.h>
 #include <fcntl.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
 typedef int udp_socket;
 #define UDP_INVALID (-1)
 #define udp_close close
 #endif
+static uint64_t udp_mono_ms(void)
+{
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+#endif
+}
 struct udp_link {
     udp_socket socket;
     struct sockaddr_in peer;
@@ -53,14 +64,15 @@ static int udp_send(void *user, const void *buf, size_t len)
     link->last = now; ++link->packets; link->wire_bytes += len;
     return n;
 }
-static int udp_open(struct udp_link *link, int sender, int index, const char *peer_ip)
+static int udp_open(struct udp_link *link, int sender, int index, const char *peer_ip, uint16_t base_port)
 {
     struct sockaddr_in local = {0};
     int buffer_size = 4 * 1024 * 1024;
+    uint16_t sender_base = (uint16_t)(base_port > 1000 ? base_port - 1000 : base_port + 1000);
     link->socket = socket(AF_INET, SOCK_DGRAM, 0);
     if (link->socket == UDP_INVALID) return -1;
     local.sin_family = AF_INET;
-    local.sin_port = htons((uint16_t)((sender ? 5000 : 6000) + index));
+    local.sin_port = htons((uint16_t)((sender ? sender_base : base_port) + index));
     local.sin_addr.s_addr = htonl(INADDR_ANY);
     setsockopt(link->socket, SOL_SOCKET, SO_RCVBUF, (const char *)&buffer_size, sizeof(buffer_size));
     if (bind(link->socket, (struct sockaddr *)&local, sizeof(local))) return -1;
@@ -72,7 +84,7 @@ static int udp_open(struct udp_link *link, int sender, int index, const char *pe
 #endif
     if (sender) {
         link->peer.sin_family = AF_INET;
-        link->peer.sin_port = htons((uint16_t)(6000 + index));
+        link->peer.sin_port = htons((uint16_t)(base_port + index));
         if (inet_pton(AF_INET, peer_ip, &link->peer.sin_addr) != 1) return -1;
         link->peer_ready = 1;
     }
@@ -124,13 +136,14 @@ static int fairness_step(struct transfer *app, uint64_t *count, int feed)
     return 0;
 }
 int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
-                     int cc, int flows, uint32_t seconds, int mixed, const char *file_path)
+                     int cc, int flows, uint32_t seconds, int mixed,
+                     const char *file_path, uint16_t base_port)
 {
     struct udp_link links[2] = {0};
     struct transfer apps[2] = {0};
     struct sscp_transport_class transports[2];
     uint64_t counts[2] = {0};
-    uint64_t start, last_report, measurement = 0;
+    uint64_t start, last_report, last_sample, measurement = 0;
     uint64_t elapsed_ticks = 0;
     uint64_t ticks_per_sec = 1000ULL * (uint64_t)SSCP_TICK_SCALE;
     uint32_t round = 0;
@@ -144,7 +157,7 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
     for (i = 0; i < 2; ++i) links[i].socket = UDP_INVALID;
     if (sscp_init(16)) goto cleanup;
     for (i = 0; i < flows; ++i) {
-        if (udp_open(&links[i], sender, i, peer_ip)) goto cleanup;
+        if (udp_open(&links[i], sender, i, peer_ip, base_port)) goto cleanup;
         memset(&transports[i], 0, sizeof(transports[i]));
         transports[i].send = udp_send; transports[i].user = &links[i];
         ++initialized;
@@ -155,7 +168,7 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
             if (!apps[i].file) { perror(file_path); goto cleanup; }
         }
     }
-    start = last_report = sscp_now_time();
+    start = last_report = last_sample = sscp_now_time();
     while ((uint64_t)(sscp_now_time() - start) <
            (seconds ? (uint64_t)(seconds + 120U) * ticks_per_sec : 36000ULL * ticks_per_sec)) {
         uint64_t now;
@@ -167,24 +180,34 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
         }
         now = sscp_now_time();
         if (seconds) {
-            int closed = 0;
-            for (i = 0; i < flows; ++i)
-                closed += apps[i].started && sscp_is_closed(apps[i].fd);
+            int closed = 0, all_est = 1;
+            for (i = 0; i < flows; ++i) {
+                int is_closed = apps[i].started && sscp_is_closed(apps[i].fd);
+                closed += is_closed;
+                if (is_closed || apps[i].stream->state != SSCP_ESTABLISHED)
+                    all_est = 0;
+            }
             if (closed) {
                 if (!stopping) goto cleanup;
                 if (closed == flows) { result = 0; break; }
             }
-            if (!measuring && !closed && apps[0].stream->state == SSCP_ESTABLISHED &&
-                apps[1].stream->state == SSCP_ESTABLISHED) {
+            if (!measuring && !closed && all_est) {
                 if (!measurement) measurement = now;
-                if (sender && (uint64_t)(now - measurement) >= ticks_per_sec) { measurement = now; measuring = 1; }
+                if (sender && (flows == 1 || (uint64_t)(now - measurement) >= ticks_per_sec)) {
+                    measurement = now; measuring = 1;
+                }
             }
             for (i = 0; i < flows; ++i) {
                 int index = (i + round) % flows;
                 if (fairness_step(&apps[index], &counts[index], measuring && !stopping)) goto cleanup;
             }
-            if (!sender && !measuring && (counts[0] || counts[1])) {
+            if (!sender && !measuring && (counts[0] || (flows > 1 && counts[1]))) {
                 measurement = now; measuring = 1;
+            }
+            if (!sender && flows == 1 && (uint64_t)(now - last_sample) >= ticks_per_sec / 5U) {
+                printf("[B][SSCP] sample t_mono_ms=%" PRIu64 " bytes=%" PRIu64 "\n",
+                       udp_mono_ms(), counts[0]);
+                last_sample = now;
             }
             if (!stopping && measuring) {
                 unsigned char stop;
@@ -227,12 +250,20 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
     }
     if (seconds && !result) {
         double elapsed = (double)elapsed_ticks / (double)ticks_per_sec;
-        double a = (double)measured[0], b = (double)measured[1];
-        if (!a || !b || !elapsed) { result = 1; goto cleanup; }
-        printf("{\"type\":\"fairness\",\"role\":\"%c\",\"seconds\":%.3f,\"flow1_bytes\":%" PRIu64 ",\"flow2_bytes\":%" PRIu64 ",\"flow1_goodput_mbps\":%.6f,\"flow2_goodput_mbps\":%.6f,\"jain\":%.9f,\"status\":\"success\"}\n",
-               sender ? 'A' : 'B', elapsed, measured[0], measured[1],
-               a * 8 / elapsed / 1000000, b * 8 / elapsed / 1000000,
-               (a + b) * (a + b) / (2 * (a * a + b * b)));
+        if (flows == 1) {
+            double a = (double)measured[0];
+            if (!a || !elapsed) { result = 1; goto cleanup; }
+            printf("{\"type\":\"duration\",\"role\":\"%c\",\"seconds\":%.3f,\"bytes\":%" PRIu64 ",\"goodput_mbps\":%.6f,\"wire_bytes\":%" PRIu64 ",\"status\":\"success\"}\n",
+                   sender ? 'A' : 'B', elapsed, measured[0],
+                   a * 8 / elapsed / 1000000, links[0].wire_bytes);
+        } else {
+            double a = (double)measured[0], b = (double)measured[1];
+            if (!a || !b || !elapsed) { result = 1; goto cleanup; }
+            printf("{\"type\":\"fairness\",\"role\":\"%c\",\"seconds\":%.3f,\"flow1_bytes\":%" PRIu64 ",\"flow2_bytes\":%" PRIu64 ",\"flow1_goodput_mbps\":%.6f,\"flow2_goodput_mbps\":%.6f,\"jain\":%.9f,\"status\":\"success\"}\n",
+                   sender ? 'A' : 'B', elapsed, measured[0], measured[1],
+                   a * 8 / elapsed / 1000000, b * 8 / elapsed / 1000000,
+                   (a + b) * (a + b) / (2 * (a * a + b * b)));
+        }
     }
     if (!seconds && !result && sender) {
         struct udp_link *s = &links[0];

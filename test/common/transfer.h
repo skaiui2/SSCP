@@ -21,5 +21,6 @@ int transfer_input(struct transfer *t, void *buf, size_t len);
 int transfer_step(struct transfer *t);
 void transfer_cleanup(struct transfer *t);
 int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
-                     int cc, int flows, uint32_t seconds, int mixed, const char *file_path);
+                     int cc, int flows, uint32_t seconds, int mixed,
+                     const char *file_path, uint16_t base_port);
 #endif
