@@ -3,7 +3,7 @@
 run_wan_baseline.py — Real-WAN Golden Dataset Benchmark & CI Regression Runner
 
 Zero external dependencies (Python 3 stdlib only).
-Compiles wan_bench.c directly against repo ../../sscp.c, executes the 27-case
+Compiles wan_bench.c directly against repo ../../sscp.c, executes the 29-case
 real-WAN + Policer + Mixed-FCT + 16-Flow suite in parallel, writes JSON/CSV/MD
 reports, and optionally compares against a previous run's results.json.
 """
@@ -26,7 +26,7 @@ REPO = HERE.parent.parent
 TRACES = HERE / 'traces'
 
 SCENARIOS = [
-    # 22 real-world trans-Pacific WAN traces (100 Mbps, 120-310s)
+    # 24 real-world trans-Pacific WAN traces (100 Mbps, 120-310s)
     {'id': 'R01_clean_5g',               'kind': 'single',    'trace': 'R01_clean_5g.csv',               'dur': 120, 'cap': 100, 'desc': 'Clean 5G (0.0% loss, 195ms)'},
     {'id': 'R19_phone_morning',          'kind': 'single',    'trace': 'R19_phone_morning.csv',          'dur': 120, 'cap': 100, 'desc': 'Phone Hotspot Morning (0.2% loss)'},
     {'id': 'R14_home_wifi_ripple',       'kind': 'single',    'trace': 'R14_home_wifi_ripple.csv',       'dur': 120, 'cap': 100, 'desc': 'Home WiFi 50ms Ripple + Blackout (3.7%)'},
@@ -49,6 +49,8 @@ SCENARIOS = [
     {'id': 'R61_bipkt_overnight_blk9s',  'kind': 'single',    'trace': 'R61_bipkt_overnight_blk9s.csv',  'dur': 140, 'cap': 100, 'desc': 'Bi-Packet 1ms-i.i.d. 20% + 9.5s Blackout'},
     {'id': 'R63_bipkt_peak_ge24ms',      'kind': 'single',    'trace': 'R63_bipkt_peak_ge24ms.csv',      'dur': 120, 'cap': 100, 'desc': 'Bi-Packet Peak CTMC-GE (8.6%, tau=24ms)'},
     {'id': 'R64_bipkt_tier1_to_2_exc',   'kind': 'single',    'trace': 'R64_bipkt_tier1_to_2_excursion.csv', 'dur': 300, 'cap': 100, 'desc': 'Bi-Packet 1ms-i.i.d. 36% +/-84ms Excursion'},
+    {'id': 'R67_bipkt_midnight_ge14ms',  'kind': 'single',    'trace': 'R67_bipkt_midnight_ge14ms.csv',      'dur': 140, 'cap': 100, 'desc': 'Bi-Packet Midnight CTMC-GE (8.4%, tau=14ms) + 3.4s Blackout'},
+    {'id': 'R69_bipkt_clean_ul_blk3s',   'kind': 'single',    'trace': 'R69_bipkt_clean_ul_blk3s.csv',       'dur': 140, 'cap': 100, 'desc': 'Bi-Packet Clean 0% DL + Periodic 3.2s UL Freeze'},
     # 3 synthetic policer / shallow-buffer safety checks
     {'id': 'P1_policer_1F_30M',          'kind': 'policer',   'nflows': 1, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 1F 30M'},
     {'id': 'P2_policer_2F_30M',          'kind': 'policer',   'nflows': 2, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 2F 30M'},
