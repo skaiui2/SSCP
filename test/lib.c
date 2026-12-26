@@ -4,6 +4,7 @@
 #include "queue.h"
 #include "rbtree.h"
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -193,6 +194,30 @@ static void test_rbtree(void)
     }
 }
 
+static int test_replace(void)
+{
+    struct rb_root root;
+    struct item original[3] = { {.key = 1}, {.key = 0}, {.key = 2} };
+    struct item replacements[3];
+    unsigned int i;
+
+    rb_root_init(&root, compare);
+    for (i = 0; i < 3; i++)
+        rb_insert_node(&root, &original[i].node);
+    for (i = 0; i < 3; i++) {
+        replacements[i].key = original[i].key;
+        rb_replace_node(&original[i].node, &replacements[i].node, &root);
+        assert(search_node(&root, &original[i].node) == &replacements[i].node);
+    }
+    if (root.first_node != rb_first(&root) || root.last_node != rb_last(&root)) {
+        fprintf(stderr, "rb_replace_node: stale first=%d last=%d\n",
+                root.first_node != rb_first(&root), root.last_node != rb_last(&root));
+        return 1;
+    }
+    check_tree(&root, 3);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2)
@@ -207,9 +232,10 @@ int main(int argc, char **argv)
         test_queue();
     else if (!strcmp(argv[1], "hashmap"))
         test_hashmap();
-    else if (!strcmp(argv[1], "rbtree"))
+    else if (!strcmp(argv[1], "rbtree")) {
         test_rbtree();
-    else
+        return test_replace();
+    } else
         return 2;
     return 0;
 }

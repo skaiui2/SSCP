@@ -385,6 +385,10 @@ void rb_replace_node( struct rb_node *victim,  struct rb_node *new,
         victim->rb_right->rb_parent = new;
 
     *new = *victim;
+    if (root->first_node == victim)
+        root->first_node = new;
+    if (root->last_node == victim)
+        root->last_node = new;
 }
 
 
