@@ -51,6 +51,11 @@ SCENARIOS = [
     {'id': 'R64_bipkt_tier1_to_2_exc',   'kind': 'single',    'trace': 'R64_bipkt_tier1_to_2_excursion.csv', 'dur': 300, 'cap': 100, 'desc': 'Bi-Packet 1ms-i.i.d. 36% +/-84ms Excursion'},
     {'id': 'R67_bipkt_midnight_ge14ms',  'kind': 'single',    'trace': 'R67_bipkt_midnight_ge14ms.csv',      'dur': 140, 'cap': 100, 'desc': 'Bi-Packet Midnight CTMC-GE (8.4%, tau=14ms) + 3.4s Blackout'},
     {'id': 'R69_bipkt_clean_ul_blk3s',   'kind': 'single',    'trace': 'R69_bipkt_clean_ul_blk3s.csv',       'dur': 140, 'cap': 100, 'desc': 'Bi-Packet Clean 0% DL + Periodic 3.2s UL Freeze'},
+    {'id': 'R70_bipkt_clean_dlbloat',    'kind': 'single',    'trace': 'R70_bipkt_clean_dlbloat1460ms.csv',  'dur': 140, 'cap': 100, 'desc': 'Bi-Packet Clean 0% DL + 1.5-2.7s DL Bufferbloat Waves'},
+    {'id': 'R71_bipkt_midday_step_ge20', 'kind': 'single',    'trace': 'R71_bipkt_midday_step_ge20ms.csv',   'dur': 180, 'cap': 100, 'desc': 'Bi-Packet Midday 13:12 Step (+50ms, 0->7%, CTMC-GE tau=22ms) + 2.8s UL Blackout'},
+    {'id': 'R72_bipkt_direct_wifi_7pct', 'kind': 'single',    'trace': 'R72_bipkt_direct_wifi_7pct.csv',     'dur': 140, 'cap': 100, 'desc': 'Bi-Packet Direct WiFi No-TUN Control (7.7% DL, 0% OOO, Tight RTT)'},
+    {'id': 'R73_bipkt_peak_step_onset',  'kind': 'single',    'trace': 'R73_bipkt_peak_step_onset.csv',      'dur': 170, 'cap': 100, 'desc': 'Bi-Packet 20:00 Exact Step-Onset (+92ms, 2->47% DL)'},
+    {'id': 'R74_bipkt_peak_step_off',    'kind': 'single',    'trace': 'R74_bipkt_peak_step_off.csv',        'dur': 170, 'cap': 100, 'desc': 'Bi-Packet 23:00 Exact Step-Off (-95ms, 48->0% DL)'},
     # 3 synthetic policer / shallow-buffer safety checks
     {'id': 'P1_policer_1F_30M',          'kind': 'policer',   'nflows': 1, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 1F 30M'},
     {'id': 'P2_policer_2F_30M',          'kind': 'policer',   'nflows': 2, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 2F 30M'},
