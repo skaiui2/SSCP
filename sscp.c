@@ -1979,18 +1979,12 @@ int sscp_connect(int fd, uint32_t cookie, const void *data, size_t len)
 int sscp_send(int fd, void *buf, size_t len)
 {
     struct sscp_stream *ss = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)fd);
-    uint32_t flight;
-    uint32_t win;
     int rc;
 
     if (!ss) return -1;
     if (ss->state != SSCP_ESTABLISHED || ss->close_pending) return -1;
     if (!len) return 0;
     if (!buf) return -1;
-
-    flight = ss->snd_nxt - ss->snd_una;
-    win = ss->snd_wnd;
-    if (flight >= win) return SSCP_ERR_NOBUF;
 
     rc = sscp_enqueue(ss, buf, len, (uint32_t)MSS);
     if (rc != 0)
