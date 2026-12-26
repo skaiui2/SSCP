@@ -819,10 +819,13 @@ static void sscp_output_fin(struct sscp_stream *ss)
 static void sscp_output_ctrl(struct sscp_stream *ss)
 {
     uint32_t timeout;
+    uint32_t shift;
+    uint64_t t64;
     struct sscp_buf *sb;
 
-    timeout = ss->rto << ss->retry;
-    timeout = min(timeout, SSCP_RTO_MAX);
+    shift = min((uint32_t)ss->retry, 16U);
+    t64 = (uint64_t)ss->rto << shift;
+    timeout = (uint32_t)min(t64, (uint64_t)SSCP_RTO_MAX);
     sscp_timer_create(&ss->t_retrans, sscp_timer_ctrl_cb, ss, timeout);
 
     switch (ss->state) {
