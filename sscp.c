@@ -957,8 +957,8 @@ static void sscp_process_data(struct sscp_stream *ss, struct sscp_buf *sb)
     sb->pkt_id = ntohl(sh->pkt_id);
     sscp_rcv_drop_obsolete(ss);
 
-    // fully duplicate segment (already consumed)
-    if (SEQ_LEQ_32(end, ss->rcv_nxt)) {
+    // duplicate or partially overlapping already-consumed bytes
+    if (SEQ_LEQ_32(end, ss->rcv_nxt) || SEQ_LT_32(seq, ss->rcv_nxt)) {
         sscp_output_ack(ss, sh);
         sscp_buf_free(ss, sb);
         return;
