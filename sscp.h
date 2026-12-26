@@ -269,6 +269,9 @@ struct sscp_stream {
     uint32_t lost_cnt;                  // monotonic loss-marked segment counter
     uint8_t rack_active;                // RACK has a valid latest-acked packet
     uint8_t rack_reord;                 // packet reordering observed on path
+    uint8_t rack_reo_wnd_mult;          // RFC 8985 Sec 6.2 reo_wnd multiplier (1..4)
+    uint8_t rack_reo_wnd_persist;       // recovery rounds before resetting mult
+    uint8_t rack_dsack_seen;            // spurious rtx seen in current round
     uint8_t tlp_sent;                   // tail loss probe sent for current tail
     uint8_t tlp_pending;                // pending tail loss probe for sscp_output
     uint64_t rack_xmit_ts;           // RACK.xmit_ts (RFC 8985)

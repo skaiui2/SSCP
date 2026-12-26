@@ -363,6 +363,7 @@ static void sscp_timer_retrans_cb(void *arg)
     sscp_timer_delete(&ss->t_rack);
     ss->dup_acks = 0;
     ss->fr_active = 0;
+    ss->rack_dsack_seen = 0;
     ss->tlp_sent = 0;
     ss->tlp_pending = 0;
     ss->recover_seq = 0;
@@ -619,6 +620,7 @@ struct sscp_stream *sscp_stream_alloc(struct sscp_transport_class *st_class, int
             .cwnd = MTU, 
             .dup_acks = 0,
             .fr_active = 0,
+            .rack_reo_wnd_mult = 1,
             .flight = 0,
             .packet_bytes = 0,
             .packet_count = 0
@@ -1032,7 +1034,7 @@ static void sscp_rack_update(struct sscp_stream *ss,
     uint64_t diff;
 
     if (check_reord && ss->rack_active && ss->timeout_count == 0 &&
-        sb->tx_inflight > 0U && SEQ_LT_32(end_seq, ss->rack_fack))
+        !sb->retransmitted && SEQ_LT_32(end_seq, ss->rack_fack))
         ss->rack_reord = 1;
     if (!ss->rack_active || SEQ_GT_32(end_seq, ss->rack_fack))
         ss->rack_fack = end_seq;
@@ -1045,9 +1047,17 @@ static void sscp_rack_update(struct sscp_stream *ss,
     rtt = (uint32_t)diff;
     min_rtt = ss->rtt_base ? ss->rtt_base : ss->srtt;
 
-    /* Skip ambiguous RTT if a retransmitted segment is ACKed too soon. */
-    if (sb->retransmitted && min_rtt > 0U && rtt < min_rtt)
+    /* RFC 8985 Sec 6.2: ACK faster than min_rtt after rtx signals spurious rtx. */
+    if (sb->retransmitted && min_rtt > 0U && rtt < min_rtt) {
+        ss->rack_reord = 1;
+        if (!ss->rack_dsack_seen) {
+            if (ss->rack_reo_wnd_mult < 4U)
+                ss->rack_reo_wnd_mult++;
+            ss->rack_reo_wnd_persist = 16U;
+            ss->rack_dsack_seen = 1U;
+        }
         return;
+    }
     if (rtt == 0U)
         rtt = 1U;
 
@@ -1412,6 +1422,12 @@ static void sscp_exit_recovery(struct sscp_stream *ss, uint32_t ack)
 
     ss->fr_active = 0;
     ss->recover_seq = 0;
+    ss->rack_dsack_seen = 0U;
+    if (ss->rack_reo_wnd_persist > 0U) {
+        ss->rack_reo_wnd_persist--;
+        if (ss->rack_reo_wnd_persist == 0U)
+            ss->rack_reo_wnd_mult = 1U;
+    }
 }
 
 static void sscp_retrans_timer_reset(struct sscp_stream *ss)
@@ -1431,15 +1447,18 @@ static uint32_t sscp_rack_pkt_reo_wnd(const struct sscp_stream *ss,
                                       uint32_t end_seq)
 {
     uint32_t min_rtt;
+    uint32_t mult;
     uint32_t wnd;
 
-    /* Instant loss when >= 3 segments passed on an in-order path. */
+    /* Instant loss on an in-order path during recovery or >= 3 segments passed. */
     if (!sb->retransmitted && !ss->rack_reord &&
-        SEQ_GEQ_32(ss->rack_fack, end_seq + 3U * (uint32_t)MSS))
+        (ss->fr_active ||
+         SEQ_GEQ_32(ss->rack_fack, end_seq + 3U * (uint32_t)MSS)))
         return 0U;
 
     min_rtt = ss->rtt_base ? ss->rtt_base : ss->srtt;
-    wnd = min_rtt >> 2;
+    mult = ss->rack_reo_wnd_mult ? (uint32_t)ss->rack_reo_wnd_mult : 1U;
+    wnd = (min_rtt >> 2) * mult;
     if (sb->retransmitted) {
         uint32_t jit = (ss->rttvar << 1) + SSCP_ACK_DELAY_MS;
 
