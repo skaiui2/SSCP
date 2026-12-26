@@ -10,6 +10,7 @@
 struct vnet_packet {
     struct list_node wire_node;
     struct list_node buffer_node;
+    uint64_t tx_finish_us;
     uint64_t due_time_us;
     size_t length;
     int is_dropped;
@@ -34,6 +35,7 @@ struct vnet_network {
     uint32_t prng_state;
     struct transfer *apps[2];
     vnet_observer observer;
+    vnet_filter_fn filter;
 };
 
 static struct vnet_network g_vnet;
@@ -61,13 +63,13 @@ static void channel_init(struct vnet_channel *ch, unsigned direction)
     ch->queued_packets = 0;
 }
 
-static void channel_flush_buffer(struct vnet_channel *ch, uint64_t now_us, uint64_t delay_us)
+static void channel_flush_buffer(struct vnet_channel *ch, uint64_t now_us)
 {
     while (!list_empty(&ch->buffer_queue)) {
         struct list_node *node = ch->buffer_queue.next;
         struct vnet_packet *pkt = container_of(node, struct vnet_packet, buffer_node);
 
-        if (pkt->due_time_us - delay_us > now_us) {
+        if (pkt->tx_finish_us > now_us) {
             break;
         }
 
@@ -99,7 +101,14 @@ static uint64_t channel_calc_tx_finish(struct vnet_channel *ch, uint64_t now_us,
 
 static void channel_enqueue(struct vnet_channel *ch, struct vnet_packet *pkt)
 {
-    queue_enqueue(&ch->wire_queue, &pkt->wire_node);
+    struct list_node *pos;
+
+    for (pos = ch->wire_queue.prev; pos != &ch->wire_queue; pos = pos->prev) {
+        struct vnet_packet *cur = container_of(pos, struct vnet_packet, wire_node);
+        if (cur->due_time_us <= pkt->due_time_us)
+            break;
+    }
+    list_add_next(pos, &pkt->wire_node);
     queue_enqueue(&ch->buffer_queue, &pkt->buffer_node);
     ++ch->queued_packets;
     ++vnet_pending;
@@ -156,6 +165,11 @@ void vnet_observe(vnet_observer callback)
     g_vnet.observer = callback;
 }
 
+void vnet_filter(vnet_filter_fn callback)
+{
+    g_vnet.filter = callback;
+}
+
 void vnet_attach(struct transfer *a, struct transfer *b)
 {
     g_vnet.apps[0] = b;
@@ -178,6 +192,7 @@ void vnet_free(void)
     g_vnet.apps[0] = NULL;
     g_vnet.apps[1] = NULL;
     g_vnet.observer = NULL;
+    g_vnet.filter = NULL;
 }
 
 void vnet_init(uint32_t delay_ms, uint32_t mbps, uint32_t loss_ppm, uint32_t seed)
@@ -208,6 +223,7 @@ int vnet_send(void *user, const void *buf, size_t len)
     uint64_t now_us;
     uint64_t delay_us;
     uint64_t tx_finish_us;
+    int64_t extra_us = 0;
     int is_random_drop;
 
     if (len > MTU) {
@@ -224,7 +240,15 @@ int vnet_send(void *user, const void *buf, size_t len)
         g_vnet.observer(channel->direction, VNET_SEND, buf, len, (uint32_t)g_vnet.clock_tick);
     }
 
-    channel_flush_buffer(channel, now_us, delay_us);
+    if (g_vnet.filter) {
+        extra_us = g_vnet.filter(channel->direction, buf, len, now_us);
+        if (extra_us < 0) {
+            ++vnet_dropped;
+            return (int)len;
+        }
+    }
+
+    channel_flush_buffer(channel, now_us);
 
     if (g_vnet.queue_limit && channel->queued_packets >= g_vnet.queue_limit) {
         ++vnet_dropped;
@@ -250,7 +274,8 @@ int vnet_send(void *user, const void *buf, size_t len)
     list_node_init(&pkt->wire_node);
     list_node_init(&pkt->buffer_node);
     pkt->length = len;
-    pkt->due_time_us = tx_finish_us + delay_us;
+    pkt->tx_finish_us = tx_finish_us;
+    pkt->due_time_us = tx_finish_us + delay_us + (uint64_t)extra_us;
     pkt->is_dropped = is_random_drop;
     memcpy(pkt->data, buf, len);
 

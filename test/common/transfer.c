@@ -57,7 +57,7 @@ int transfer_step(struct transfer *t)
         return 0;
     }
     t->cwnd = t->stream->cwnd;
-    t->flight = t->stream->snd_nxt - t->stream->snd_una;
+    t->flight = t->stream->flight;
     if (t->stream->state != SSCP_ESTABLISHED) return 0;
     if (!t->established) {
         t->established = 1;
