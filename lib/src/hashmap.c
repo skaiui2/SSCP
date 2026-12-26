@@ -56,6 +56,27 @@ void hashmap_init(struct hashmap *map, size_t bucket_count, int key_type)
         list_node_init(&map->buckets[i]);
 }
 
+void hashmap_destroy(struct hashmap *map)
+{
+    uword_t i;
+
+    if (!map || !map->buckets)
+        return;
+
+    for (i = 0; i < map->bucket_count; i++) {
+        struct list_node *bucket = &map->buckets[i];
+        while (!list_empty(bucket)) {
+            struct hashmap_entry *e =
+                container_of(bucket->next, struct hashmap_entry, node);
+            list_remove(&e->node);
+            free(e);
+        }
+    }
+    free(map->buckets);
+    map->buckets = NULL;
+    map->bucket_count = 0;
+}
+
 static struct list_node *hashmap_bucket(struct hashmap *map, void *key)
 {
     uword_t h = hashmap_hash(map, key);

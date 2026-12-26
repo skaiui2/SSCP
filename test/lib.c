@@ -114,7 +114,10 @@ static void check_keys(int type, void *a, void *b, void *alias)
     assert(!hashmap_remove(&map, a));
     assert(hashmap_get(&map, b) == b);
     assert(hashmap_remove(&map, b));
-    free(map.buckets);
+    hashmap_put(&map, b, b);
+    hashmap_destroy(&map);
+    assert(!map.buckets && map.bucket_count == 0);
+    hashmap_destroy(&map);
 }
 
 static void test_hashmap(void)
