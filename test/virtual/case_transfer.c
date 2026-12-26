@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
+
+#define MAX_FLOWS 64
+
 static int64_t core_live;
 static void *count_malloc(size_t size)
 {
@@ -23,89 +26,207 @@ static void count_free(void *p)
 #undef malloc
 #undef free
 
-static uint64_t retrans_packets, timeouts[2];
+static uint64_t retrans_packets;
+static uint64_t timeouts_a[MAX_FLOWS], timeouts_b[MAX_FLOWS];
 static uint64_t srtt_samples, srtt_sum;
-static uint32_t srtt_max, highest_seq[2];
-static uint64_t wire_bytes[2];
-static int data_seen[2], sequence_ok = 1;
-static void (*timeout_handler[2])(struct sscp_stream *);
-static struct sscp_cc_ops wrap_ops[2];
+static uint32_t srtt_max;
+static uint32_t highest_seq[MAX_FLOWS][2];
+static uint64_t wire_unique_bytes[MAX_FLOWS][2];
+static uint64_t wire_total_tx_bytes;
+static int data_seen[MAX_FLOWS][2], sequence_ok = 1;
+static int g_num_flows = 1;
+static void (*timeout_handler_a[MAX_FLOWS])(struct sscp_stream *);
+static void (*timeout_handler_b[MAX_FLOWS])(struct sscp_stream *);
+static struct sscp_cc_ops wrap_ops_a[MAX_FLOWS], wrap_ops_b[MAX_FLOWS];
+
+static FILE *g_pkt_csv, *g_state_csv, *g_deliv_csv;
+
+static unsigned flow_from_fd(int fd)
+{
+    if (fd <= 0)
+        return 0;
+    return (unsigned)((fd - 1) / 2);
+}
 
 static void count_timeout(struct sscp_stream *ss)
 {
-    ++timeouts[ss->src_fd - 1];
-    if (timeout_handler[ss->src_fd - 1])
-        timeout_handler[ss->src_fd - 1](ss);
+    unsigned fid = flow_from_fd(ss->src_fd);
+    if (fid >= MAX_FLOWS)
+        return;
+    if (ss->src_fd & 1) {
+        ++timeouts_a[fid];
+        if (timeout_handler_a[fid])
+            timeout_handler_a[fid](ss);
+    } else {
+        ++timeouts_b[fid];
+        if (timeout_handler_b[fid])
+            timeout_handler_b[fid](ss);
+    }
 }
 
 static void observe(unsigned direction, int event, const void *buf, size_t len, uint32_t now)
 {
     const struct sscp_hdr *h = buf;
     struct sscp_stream *s;
-    uint32_t seq, bytes;
+    uint32_t seq, ack, bytes;
     uint16_t flags;
-    (void)now;
+    int dst_fd;
+    unsigned fid;
+    uint64_t now_us;
+
     if (len < sizeof(*h)) { sequence_ok = 0; return; }
     flags = ntohs(h->flags);
     bytes = ntohs(h->len);
     seq = ntohl(h->seq);
+    ack = ntohl(h->ack);
+    dst_fd = (int)ntohl(h->fd);
+    fid = flow_from_fd(dst_fd);
+    if (fid >= (unsigned)g_num_flows)
+        fid = 0;
+    now_us = (uint64_t)now * 1000ULL / SSCP_TICK_SCALE;
+
+    if (g_pkt_csv && (event == VNET_SEND || event == VNET_ARRIVAL)) {
+        fprintf(g_pkt_csv, "%" PRIu64 ",%u,%u,%s,%u,%u,%u,%u\n",
+                now_us, fid, direction,
+                event == VNET_SEND ? "tx" : "rx",
+                seq, ack, (unsigned)len, (unsigned)flags);
+    }
+
+    if (event == VNET_SEND && direction == 0U)
+        wire_total_tx_bytes += len;
+
     if (event == VNET_SEND && (flags & SSCP_FLAG_DATA)) {
-        if (!data_seen[direction]) {
-            highest_seq[direction] = seq;
-            data_seen[direction] = 1;
+        if (!data_seen[fid][direction]) {
+            highest_seq[fid][direction] = seq;
+            data_seen[fid][direction] = 1;
         }
         if (len != sizeof(*h) + bytes || !bytes) sequence_ok = 0;
-        if (SEQ_LT_32(seq, highest_seq[direction])) ++retrans_packets;
+        if (SEQ_LT_32(seq, highest_seq[fid][direction])) ++retrans_packets;
         else {
-            if (seq != highest_seq[direction]) sequence_ok = 0;
-            highest_seq[direction] = seq + bytes;
-            wire_bytes[direction] += bytes;
+            if (seq != highest_seq[fid][direction]) sequence_ok = 0;
+            highest_seq[fid][direction] = seq + bytes;
+            wire_unique_bytes[fid][direction] += bytes;
         }
     }
-    if (direction != 1 || event != VNET_INPUT_RETURNED || !(flags & SSCP_FLAG_ACK)) return;
-    s = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)1);
+    if (direction != 1U || event != VNET_INPUT_RETURNED || !(flags & SSCP_FLAG_ACK))
+        return;
+    s = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)dst_fd);
     if (!s) return;
     if (s->srtt) {
         srtt_sum += s->srtt;
         ++srtt_samples;
         if (s->srtt > srtt_max) srtt_max = s->srtt;
     }
+    if (g_state_csv) {
+        fprintf(g_state_csv, "%" PRIu64 ",%u,%u,%u,%" PRIu64 ",%" PRIu64 "\n",
+                now_us, fid, s->cwnd, s->flight,
+                (uint64_t)s->srtt * 1000ULL / SSCP_TICK_SCALE,
+                (uint64_t)s->rto * 1000ULL / SSCP_TICK_SCALE);
+    }
 }
 
-static void check_sequences(void)
+static void check_invariants(int check_flight)
 {
     struct list_node *node;
     struct sscp_stream *s;
     uint32_t end;
+
     for (node = sscp_stream_queue.next; node != &sscp_stream_queue; node = node->next) {
         s = container_of(node, struct sscp_stream, node);
         end = s->snd_seq_q;
         if (s->state == SSCP_FIN_WAIT || s->state == SSCP_LAST_ACK) ++end;
-        if (SEQ_GT_32(s->snd_una, s->snd_nxt) || SEQ_GT_32(s->snd_nxt, end)) sequence_ok = 0;
+        if (SEQ_GT_32(s->snd_una, s->snd_nxt) || SEQ_GT_32(s->snd_nxt, end))
+            sequence_ok = 0;
+        if (check_flight) {
+            struct list_node *bn;
+            uint32_t sum = 0;
+            for (bn = s->snd_q.next; bn != &s->snd_q; bn = bn->next) {
+                struct sscp_buf *sb = container_of(bn, struct sscp_buf, list);
+                if (sb->in_flight)
+                    sum += SSCP_BUF_PLEN(sb);
+            }
+            if (s->flight != sum)
+                sequence_ok = 0;
+        }
     }
 }
+
+static int parse_cc_token(const char *tok)
+{
+    if (!strcmp(tok, "0") || !strcmp(tok, "prob") || !strcmp(tok, "PROB"))
+        return SSCP_CC_PROB;
+    if (!strcmp(tok, "1") || !strcmp(tok, "aimd") || !strcmp(tok, "AIMD"))
+        return SSCP_CC_AIMD;
+    if (!strcmp(tok, "2") || !strcmp(tok, "cubic") || !strcmp(tok, "CUBIC"))
+        return SSCP_CC_CUBIC;
+    return -1;
+}
+
+static int parse_cc_list(const char *arg, int *out, int max_n)
+{
+    char buf[256];
+    char *p, *comma;
+    int n = 0;
+
+    if (strlen(arg) >= sizeof(buf))
+        return -1;
+    strcpy(buf, arg);
+    p = buf;
+    while (*p && n < max_n) {
+        int id;
+        comma = strchr(p, ',');
+        if (comma) *comma = '\0';
+        id = parse_cc_token(p);
+        if (id < 0) return -1;
+        out[n++] = id;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return n > 0 ? n : -1;
+}
+
 int main(int argc, char **argv)
 {
-    uint64_t total = UINT64_C(1073741824), sent = 0, received = 0, steps = 0;
-    uint64_t hash_a = UINT64_C(14695981039346656037), hash_b = hash_a;
+    uint64_t total = UINT64_C(1073741824), steps = 0, max_steps;
     uint32_t delay = 10, rate = 100, loss = 0, seed = 1, timeout = 36000000;
     uint32_t backlog = TRANSFER_SEND_BACKLOG_BYTES;
-    uint32_t queue_packets = 0;
-    double srtt_avg;
-    int checksum_ok, cleanup_ok;
-    struct vnet_endpoint ep_a = {0}, ep_b = {1};
-    struct sscp_transport_class ta = {.send = vnet_send, .user = &ep_a};
-    struct sscp_transport_class tb = {.send = vnet_send, .user = &ep_b};
-    struct transfer a, b;
+    uint32_t queue_packets = 0, seconds = 0;
+    uint32_t reorder_ppm = 0, reorder_delay_ms = 0;
+    uint32_t policer_burst = 0, blackout_start_ms = 0, blackout_ms = 0;
+    const char *trace_dir = NULL;
+    int cc = SSCP_CC_AIMD;
+    int cc_list[MAX_FLOWS];
+    int cc_list_len = 0;
+    int flows = 1;
+    struct vnet_endpoint ep_a[MAX_FLOWS], ep_b[MAX_FLOWS];
+    struct sscp_transport_class ta[MAX_FLOWS], tb[MAX_FLOWS];
+    struct transfer *a, *b;
+    uint64_t last_deliv[MAX_FLOWS];
     FILE *summary;
-    int i, ok = 0, cc = SSCP_CC_AIMD;
+    double srtt_avg, jain = 1.0, wire_amp = 1.0;
+    uint64_t sum_sent = 0, sum_recv = 0, sum_rto_a = 0, sum_rto_b = 0;
+    int completed_flows = 0, zero_delivery_flows = 0, jain_valid = 0, aborted = 0;
+    int checksum_ok = 1, cleanup_ok, ok = 0;
+    int i, f;
+
     for (i = 1; i < argc; i += 2) {
-        uint64_t value;
-        char *end;
+        uint64_t value = 0;
+        char *end = NULL;
         if (i + 1 >= argc) return 2;
+        if (!strcmp(argv[i], "--trace-dir")) {
+            trace_dir = argv[i + 1];
+            continue;
+        }
+        if (!strcmp(argv[i], "--cc-list")) {
+            cc_list_len = parse_cc_list(argv[i + 1], cc_list, MAX_FLOWS);
+            if (cc_list_len < 0) return 2;
+            continue;
+        }
         value = strtoull(argv[i + 1], &end, 10);
         if (*end) return 2;
         if (!strcmp(argv[i], "--bytes")) total = value;
+        else if (!strcmp(argv[i], "--seconds")) seconds = (uint32_t)value;
+        else if (!strcmp(argv[i], "--flows")) flows = (int)value;
         else if (!strcmp(argv[i], "--delay-ms")) delay = (uint32_t)value;
         else if (!strcmp(argv[i], "--mbps")) rate = (uint32_t)value;
         else if (!strcmp(argv[i], "--loss-ppm")) loss = (uint32_t)value;
@@ -114,6 +235,11 @@ int main(int argc, char **argv)
             if (value > UINT32_MAX) return 2;
             queue_packets = (uint32_t)value;
         }
+        else if (!strcmp(argv[i], "--reorder-ppm")) reorder_ppm = (uint32_t)value;
+        else if (!strcmp(argv[i], "--reorder-delay-ms")) reorder_delay_ms = (uint32_t)value;
+        else if (!strcmp(argv[i], "--policer-burst")) policer_burst = (uint32_t)value;
+        else if (!strcmp(argv[i], "--blackout-start-ms")) blackout_start_ms = (uint32_t)value;
+        else if (!strcmp(argv[i], "--blackout-ms")) blackout_ms = (uint32_t)value;
         else if (!strcmp(argv[i], "--timeout-ms")) timeout = (uint32_t)value;
         else if (!strcmp(argv[i], "--cc")) cc = (int)value;
         else if (!strcmp(argv[i], "--send-backlog-bytes")) {
@@ -122,56 +248,217 @@ int main(int argc, char **argv)
         }
         else return 2;
     }
-    if (!total || loss > 1000000 || !timeout ||
-        (cc != SSCP_CC_AIMD && cc != SSCP_CC_PROB && cc != SSCP_CC_CUBIC)) return 2;
+
+    if (flows < 1 || flows > MAX_FLOWS || (!total && !seconds) ||
+        loss > 1000000 || !timeout)
+        return 2;
+    if (!cc_list_len) {
+        if (cc != SSCP_CC_AIMD && cc != SSCP_CC_PROB && cc != SSCP_CC_CUBIC)
+            return 2;
+        for (f = 0; f < flows; ++f) cc_list[f] = cc;
+    } else {
+        for (f = cc_list_len; f < flows; ++f) cc_list[f] = cc_list[f % cc_list_len];
+        cc = cc_list[0];
+    }
+
+    g_num_flows = flows;
+    a = calloc((size_t)flows, sizeof(*a));
+    b = calloc((size_t)flows, sizeof(*b));
+    if (!a || !b) return 2;
+    memset(last_deliv, 0, sizeof(last_deliv));
+
     summary = fopen("summary.json", "w");
     if (!summary) return 2;
+    if (trace_dir) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/packets.csv", trace_dir);
+        g_pkt_csv = fopen(path, "w");
+        if (g_pkt_csv) fprintf(g_pkt_csv, "time_us,flow,dir,event,seq,ack,len,flags\n");
+        snprintf(path, sizeof(path), "%s/state.csv", trace_dir);
+        g_state_csv = fopen(path, "w");
+        if (g_state_csv) fprintf(g_state_csv, "time_us,flow,cwnd,flight,srtt_us,rto_us\n");
+        snprintf(path, sizeof(path), "%s/delivery.csv", trace_dir);
+        g_deliv_csv = fopen(path, "w");
+        if (g_deliv_csv) fprintf(g_deliv_csv, "time_us,flow,delivered_bytes\n");
+    }
+
     vnet_init(delay, rate, loss, seed);
     vnet_queue_limit(queue_packets);
+    if (reorder_ppm && reorder_delay_ms)
+        vnet_reorder(reorder_ppm, reorder_delay_ms);
+    if (policer_burst && rate)
+        vnet_policer(rate, policer_burst);
+    if (blackout_ms)
+        vnet_blackout(blackout_start_ms, blackout_ms);
     vnet_observe(observe);
-    if (sscp_init(16)) return 2;
-    if (transfer_init(&b, &tb, 2, 1, 0, total, cc) ||
-        transfer_init(&a, &ta, 1, 2, 1, total, cc)) return 2;
-    vnet_attach(&a, &b);
-    wrap_ops[0] = *a.stream->cc_ops;
-    wrap_ops[1] = *b.stream->cc_ops;
-    timeout_handler[0] = wrap_ops[0].on_timeout;
-    timeout_handler[1] = wrap_ops[1].on_timeout;
-    wrap_ops[0].on_timeout = count_timeout;
-    wrap_ops[1].on_timeout = count_timeout;
-    a.stream->cc_ops = &wrap_ops[0];
-    b.stream->cc_ops = &wrap_ops[1];
-    a.send_backlog_bytes = backlog;
-    printf("Generated transfer: %" PRIu64 " bytes, %s, %u Mbps/direction, %u ms one-way, %u ppm loss, seed %u\n",
-        total, rate ? "serialized link" : "fixed delay without serialization", rate, delay, loss, seed);
-    while (steps < (uint64_t)timeout * SSCP_TICK_SCALE) {
-        ++steps;
-        if (vnet_step() || transfer_step(&a) || transfer_step(&b)) break;
-        check_sequences();
-        if (!sequence_ok) break;
-        if (a.done && b.done) { ok = 1; break; }
+
+    if (sscp_init((size_t)flows * 4U + 16U)) return 2;
+    for (f = 0; f < flows; ++f) {
+        int fd_a = f * 2 + 1;
+        int fd_b = f * 2 + 2;
+        uint64_t target = seconds ? (UINT64_MAX / 2ULL) : total;
+        ep_a[f].direction = 0;
+        ep_b[f].direction = 1;
+        ta[f].send = vnet_send; ta[f].user = &ep_a[f];
+        tb[f].send = vnet_send; tb[f].user = &ep_b[f];
+        if (transfer_init(&b[f], &tb[f], fd_b, fd_a, 0, target, cc_list[f]) ||
+            transfer_init(&a[f], &ta[f], fd_a, fd_b, 1, target, cc_list[f]))
+            return 2;
+        vnet_attach_flow(fd_a, &a[f]);
+        vnet_attach_flow(fd_b, &b[f]);
+        wrap_ops_a[f] = *a[f].stream->cc_ops;
+        wrap_ops_b[f] = *b[f].stream->cc_ops;
+        timeout_handler_a[f] = wrap_ops_a[f].on_timeout;
+        timeout_handler_b[f] = wrap_ops_b[f].on_timeout;
+        wrap_ops_a[f].on_timeout = count_timeout;
+        wrap_ops_b[f].on_timeout = count_timeout;
+        a[f].stream->cc_ops = &wrap_ops_a[f];
+        b[f].stream->cc_ops = &wrap_ops_b[f];
+        a[f].send_backlog_bytes = backlog;
     }
-    sent = a.sent; received = b.received; hash_a = a.hash; hash_b = b.hash;
-    checksum_ok = sent == total && received == total && hash_a == hash_b && a.peer_hash == hash_a;
-    if (ok && (wire_bytes[0] != total || wire_bytes[1] != sizeof(a.reply))) sequence_ok = 0;
-    transfer_cleanup(&a); transfer_cleanup(&b);
+
+    if (g_deliv_csv) {
+        for (f = 0; f < flows; ++f)
+            fprintf(g_deliv_csv, "0,%d,0\n", f);
+    }
+
+    max_steps = seconds ? (uint64_t)seconds * 1000ULL * SSCP_TICK_SCALE
+                        : (uint64_t)timeout * SSCP_TICK_SCALE;
+    printf("Generated transfer: flows=%d bytes=%" PRIu64 " seconds=%u, %s, %u Mbps/direction, %u ms one-way, %u ppm loss, seed %u\n",
+           flows, total, seconds, rate ? "serialized link" : "fixed delay without serialization",
+           rate, delay, loss, seed);
+
+    while (steps < max_steps) {
+        int all_done = 1;
+        int failed = 0;
+        ++steps;
+        if (vnet_step()) { aborted = 1; break; }
+        for (f = 0; f < flows; ++f) {
+            if (transfer_step(&a[f]) || transfer_step(&b[f])) { failed = 1; break; }
+            if (g_deliv_csv && b[f].received != last_deliv[f]) {
+                last_deliv[f] = b[f].received;
+                fprintf(g_deliv_csv, "%" PRIu64 ",%d,%" PRIu64 "\n",
+                        steps * 1000ULL / SSCP_TICK_SCALE, f, b[f].received);
+            }
+            if (!a[f].done || !b[f].done) all_done = 0;
+        }
+        if (failed) { aborted = 1; break; }
+        check_invariants((steps % 1000ULL) == 0ULL);
+        if (!sequence_ok) { aborted = 1; break; }
+        if (!seconds && all_done) { ok = 1; break; }
+    }
+    if (seconds && !aborted && steps == max_steps && sequence_ok) {
+        ok = 1;
+        for (f = 0; f < flows; ++f) {
+            if (a[f].failed || b[f].failed) ok = 0;
+        }
+    }
+    check_invariants(1);
+
+    if (g_deliv_csv) {
+        uint64_t end_us = steps * 1000ULL / SSCP_TICK_SCALE;
+        for (f = 0; f < flows; ++f)
+            fprintf(g_deliv_csv, "%" PRIu64 ",%d,%" PRIu64 "\n", end_us, f, b[f].received);
+    }
+
+    {
+        double sum_g = 0.0, sum_g2 = 0.0;
+        for (f = 0; f < flows; ++f) {
+            sum_sent += a[f].sent;
+            sum_recv += b[f].received;
+            sum_rto_a += timeouts_a[f];
+            sum_rto_b += timeouts_b[f];
+            if (b[f].received == 0U)
+                ++zero_delivery_flows;
+            if (!seconds) {
+                if (a[f].done && b[f].done)
+                    ++completed_flows;
+                if (a[f].sent != total || b[f].received != total ||
+                    a[f].hash != b[f].hash || a[f].peer_hash != a[f].hash)
+                    checksum_ok = 0;
+                if (ok && (wire_unique_bytes[f][0] != total ||
+                           wire_unique_bytes[f][1] != sizeof(a[f].reply)))
+                    sequence_ok = 0;
+            } else {
+                if (b[f].received > 0U && !a[f].failed && !b[f].failed)
+                    ++completed_flows;
+                if (a[f].failed || b[f].failed)
+                    checksum_ok = 0;
+            }
+            sum_g += (double)b[f].received;
+            sum_g2 += (double)b[f].received * (double)b[f].received;
+        }
+        if (sum_recv > 0U) {
+            jain_valid = 1;
+            if (flows > 1 && sum_g2 > 0.0)
+                jain = (sum_g * sum_g) / ((double)flows * sum_g2);
+            else
+                jain = 1.0;
+            wire_amp = (double)wire_total_tx_bytes / (double)sum_recv;
+        } else {
+            jain_valid = 0;
+            wire_amp = 0.0;
+        }
+    }
+
+    for (f = 0; f < flows; ++f) {
+        transfer_cleanup(&a[f]);
+        transfer_cleanup(&b[f]);
+    }
     cleanup_ok = !core_live && !sscp_timer_tree.count && list_empty(&sscp_stream_queue);
     ok = ok && checksum_ok && sequence_ok && cleanup_ok;
-    srtt_avg = srtt_samples ? (double)srtt_sum / srtt_samples / SSCP_TICK_SCALE : 0;
-    fprintf(summary, "{\"success\":%s,\"requested_bytes\":%" PRIu64 ",\"accepted_bytes\":%" PRIu64 ",\"received_bytes\":%" PRIu64 ",\"checksum_algorithm\":\"FNV-1a-64\",\"checksum_a\":\"%016" PRIx64 "\",\"checksum_b\":\"%016" PRIx64 "\",\"simulated_ms\":%.3f,\"simulated_ticks\":%" PRIu64 ",\"tick_scale\":%u,\"cc\":%d,\"mbps\":%u,\"delay_ms\":%u,\"loss_ppm\":%u,\"seed\":%u,\"transport\":\"%s\",\"send_backlog_bytes\":%u,\"packets\":%" PRIu64 ",\"dropped\":%" PRIu64, ok ? "true" : "false", total, sent, received, hash_a, hash_b, (double)steps / SSCP_TICK_SCALE, steps, SSCP_TICK_SCALE, cc, rate, delay, loss, seed, rate ? "serialized_link" : "fixed_delay", backlog, vnet_packets, vnet_dropped);
-    fprintf(summary, ",\"queue_packets\":%u,\"queue_dropped\":%" PRIu64
-        ",\"checksum_ok\":%s,\"sequence_ok\":%s,\"cleanup_ok\":%s"
-        ",\"core_live_allocations\":%" PRId64 ",\"active_timers\":%u"
-        ",\"timeouts\":%" PRIu64 ",\"retrans_packets\":%" PRIu64
-        ",\"timeouts_a\":%" PRIu64 ",\"timeouts_b\":%" PRIu64
-        ",\"srtt_max_ms\":%.6f,\"srtt_avg_ms\":%.6f}\n",
-        queue_packets, vnet_queue_dropped, checksum_ok ? "true" : "false",
-        sequence_ok ? "true" : "false", cleanup_ok ? "true" : "false",
-        core_live, sscp_timer_tree.count, timeouts[0] + timeouts[1], retrans_packets,
-        timeouts[0], timeouts[1],
-        (double)srtt_max / SSCP_TICK_SCALE, srtt_avg);
-    printf("%s: received=%" PRIu64 " A=%016" PRIx64 " B=%016" PRIx64 " virtual_ms=%.3f dropped=%" PRIu64 "\n", ok ? "PASS" : "FAIL", received, hash_a, hash_b, (double)steps / SSCP_TICK_SCALE, vnet_dropped);
+    srtt_avg = srtt_samples ? (double)srtt_sum / srtt_samples / SSCP_TICK_SCALE : 0.0;
+
+    fprintf(summary, "{\"success\":%s,\"requested_bytes\":%" PRIu64 ",\"accepted_bytes\":%" PRIu64
+            ",\"received_bytes\":%" PRIu64 ",\"checksum_algorithm\":\"FNV-1a-64\""
+            ",\"checksum_a\":\"%016" PRIx64 "\",\"checksum_b\":\"%016" PRIx64 "\""
+            ",\"simulated_ms\":%.3f,\"simulated_ticks\":%" PRIu64 ",\"tick_scale\":%u"
+            ",\"cc\":%d,\"flows\":%d,\"seconds\":%u,\"mbps\":%u,\"delay_ms\":%u"
+            ",\"loss_ppm\":%u,\"reorder_ppm\":%u,\"reorder_delay_ms\":%u"
+            ",\"policer_burst\":%u,\"blackout_start_ms\":%u,\"blackout_ms\":%u"
+            ",\"seed\":%u,\"transport\":\"%s\",\"send_backlog_bytes\":%u"
+            ",\"packets\":%" PRIu64 ",\"dropped\":%" PRIu64
+            ",\"queue_packets\":%u,\"queue_dropped\":%" PRIu64
+            ",\"checksum_ok\":%s,\"sequence_ok\":%s,\"cleanup_ok\":%s"
+            ",\"core_live_allocations\":%" PRId64 ",\"active_timers\":%u"
+            ",\"timeouts\":%" PRIu64 ",\"retrans_packets\":%" PRIu64
+            ",\"timeouts_a\":%" PRIu64 ",\"timeouts_b\":%" PRIu64
+            ",\"srtt_max_ms\":%.6f,\"srtt_avg_ms\":%.6f"
+            ",\"completed_flows\":%d,\"zero_delivery_flows\":%d"
+            ",\"wire_tx_bytes\":%" PRIu64 ",\"jain_index\":",
+            ok ? "true" : "false", seconds ? sum_recv : total * (uint64_t)flows,
+            sum_sent, sum_recv, a[0].hash, b[0].hash,
+            (double)steps / SSCP_TICK_SCALE, steps, SSCP_TICK_SCALE,
+            cc, flows, seconds, rate, delay, loss, reorder_ppm, reorder_delay_ms,
+            policer_burst, blackout_start_ms, blackout_ms, seed,
+            rate ? "serialized_link" : "fixed_delay", backlog,
+            vnet_packets, vnet_dropped, queue_packets, vnet_queue_dropped,
+            checksum_ok ? "true" : "false", sequence_ok ? "true" : "false",
+            cleanup_ok ? "true" : "false", core_live, sscp_timer_tree.count,
+            sum_rto_a + sum_rto_b, retrans_packets, sum_rto_a, sum_rto_b,
+            (double)srtt_max / SSCP_TICK_SCALE, srtt_avg,
+            completed_flows, zero_delivery_flows, wire_total_tx_bytes);
+    if (jain_valid)
+        fprintf(summary, "%.6f", jain);
+    else
+        fprintf(summary, "null");
+    fprintf(summary, ",\"wire_amplification\":%.6f,\"per_flow\":[", wire_amp);
+    for (f = 0; f < flows; ++f) {
+        double mbps_f = steps ? (double)b[f].received * 8.0 / ((double)steps / SSCP_TICK_SCALE * 1000.0) : 0.0;
+        fprintf(summary, "%s{\"flow\":%d,\"cc\":%d,\"received_bytes\":%" PRIu64 ",\"goodput_mbps\":%.3f,\"timeouts\":%" PRIu64 "}",
+                f ? "," : "", f, cc_list[f], b[f].received, mbps_f, timeouts_a[f]);
+    }
+    fprintf(summary, "]}\n");
+
+    printf("%s: flows=%d received=%" PRIu64 " virtual_ms=%.3f jain=%.4f wire=%.3fx dropped=%" PRIu64 "\n",
+           ok ? "PASS" : "FAIL", flows, sum_recv, (double)steps / SSCP_TICK_SCALE, jain, wire_amp, vnet_dropped);
     fclose(summary);
+    if (g_pkt_csv) fclose(g_pkt_csv);
+    if (g_state_csv) fclose(g_state_csv);
+    if (g_deliv_csv) fclose(g_deliv_csv);
+    sscp_deinit();
     vnet_free();
+    free(a);
+    free(b);
     return ok ? 0 : 1;
 }

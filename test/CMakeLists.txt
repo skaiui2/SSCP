@@ -100,7 +100,10 @@ if(SSCP_TEST_TRANSFER)
     ${CMAKE_CURRENT_BINARY_DIR}/results/prob
     ${CMAKE_CURRENT_BINARY_DIR}/results/cubic
     ${CMAKE_CURRENT_BINARY_DIR}/results/cubic-loss
-    ${CMAKE_CURRENT_BINARY_DIR}/results/fixed-feedback)
+    ${CMAKE_CURRENT_BINARY_DIR}/results/fixed-feedback
+    ${CMAKE_CURRENT_BINARY_DIR}/results/multiflow
+    ${CMAKE_CURRENT_BINARY_DIR}/results/reorder
+    ${CMAKE_CURRENT_BINARY_DIR}/results/blackout)
   add_test(NAME transfer_smoke COMMAND sscp_virtual --bytes 8388625)
   set_tests_properties(transfer_smoke PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/smoke LABELS virtual)
@@ -119,4 +122,13 @@ if(SSCP_TEST_TRANSFER)
   add_test(NAME transfer_cubic_loss COMMAND sscp_virtual --bytes 8388625 --cc 2 --loss-ppm 1000 --seed 7)
   set_tests_properties(transfer_cubic_loss PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/cubic-loss LABELS virtual)
+  add_test(NAME transfer_multiflow COMMAND sscp_virtual --flows 4 --cc-list 0,0,2,2 --seconds 3 --mbps 100 --delay-ms 25 --queue-packets 100)
+  set_tests_properties(transfer_multiflow PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/multiflow LABELS virtual)
+  add_test(NAME transfer_reorder COMMAND sscp_virtual --bytes 2097152 --cc 0 --mbps 100 --delay-ms 25 --reorder-ppm 200000 --reorder-delay-ms 15 --seed 7)
+  set_tests_properties(transfer_reorder PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/reorder LABELS virtual)
+  add_test(NAME transfer_blackout COMMAND sscp_virtual --bytes 2097152 --cc 0 --mbps 100 --delay-ms 25 --blackout-start-ms 500 --blackout-ms 1000)
+  set_tests_properties(transfer_blackout PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/blackout LABELS virtual)
 endif()
