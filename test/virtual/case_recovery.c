@@ -42,7 +42,7 @@ static uint32_t g_burst_tx_pkts;
 static uint32_t g_burst_drop_seqs[BURST_DROP_COUNT];
 static int g_burst_dropped;
 
-/* Test B: dropped fast retransmission recovered by RTO */
+/* Test B: dropped fast retransmission recovered before RTO */
 static uint32_t g_rexdrop_tx_pkts;
 static int g_rexdrop_has_target;
 static uint32_t g_rexdrop_target_seq;
@@ -72,11 +72,7 @@ static int g_tlp_dropped;
 
 /* Test F: transient packet reordering must not trigger loss or cwnd cut */
 static uint32_t g_reorder_tx_pkts;
-static int g_reorder_pending;
 static int g_reorder_delayed;
-static uint64_t g_reorder_due;
-static size_t g_reorder_len;
-static uint8_t g_reorder_pkt[MTU];
 
 static void count_timeout(struct sscp_stream *ss)
 {
@@ -133,21 +129,25 @@ static void observe_recovery(unsigned direction, int event, const void *buf, siz
     }
 }
 
-static int send_a_filtered(void *user, const void *buf, size_t len)
+static int64_t filter_recovery(unsigned direction, const void *buf, size_t len, uint64_t now_us)
 {
     const struct sscp_hdr *h = buf;
-    if (len >= sizeof(*h) && (ntohs(h->flags) & SSCP_FLAG_DATA)) {
+    (void)now_us;
+    if (direction != 0U || len < sizeof(*h) || !(ntohs(h->flags) & SSCP_FLAG_DATA))
+        return 0;
+
+    {
         uint32_t seq = ntohl(h->seq);
         if (g_test_mode == 1) {
             int i;
             ++g_burst_tx_pkts;
             for (i = 0; i < g_burst_dropped; ++i) {
                 if (g_burst_drop_seqs[i] == seq)
-                    return vnet_send(user, buf, len);
+                    return 0;
             }
             if (g_burst_tx_pkts >= 40 && g_burst_dropped < BURST_DROP_COUNT) {
                 g_burst_drop_seqs[g_burst_dropped++] = seq;
-                return (int)len;
+                return -1;
             }
         } else if (g_test_mode == 2) {
             ++g_rexdrop_tx_pkts;
@@ -156,7 +156,7 @@ static int send_a_filtered(void *user, const void *buf, size_t len)
                 g_rexdrop_target_seq = seq;
                 g_rexdrop_target_tx = 1;
                 ++g_rexdrop_drops;
-                return (int)len;
+                return -1;
             }
             if (g_rexdrop_has_target && seq == g_rexdrop_target_seq) {
                 ++g_rexdrop_target_tx;
@@ -164,40 +164,36 @@ static int send_a_filtered(void *user, const void *buf, size_t len)
                     ++g_rexdrop_pre_rto_rexmits;
                 if (g_rexdrop_drops < 2) {
                     ++g_rexdrop_drops;
-                    return (int)len;
+                    return -1;
                 }
             }
         } else if (g_test_mode == 4) {
             int i;
             for (i = 0; i < g_multi_dropped; ++i) {
                 if (g_multi_drop_seqs[i] == seq)
-                    return vnet_send(user, buf, len);
+                    return 0;
             }
             ++g_multi_tx_pkts;
             if (g_multi_dropped < MULTI_DROP_COUNT &&
                 g_multi_tx_pkts == g_multi_drop_targets[g_multi_dropped]) {
                 g_multi_drop_seqs[g_multi_dropped++] = seq;
-                return (int)len;
+                return -1;
             }
         } else if (g_test_mode == 5) {
             ++g_tlp_tx_pkts;
             if (!g_tlp_dropped && g_tlp_tx_pkts == 4) {
                 g_tlp_dropped = 1;
-                return (int)len;
+                return -1;
             }
         } else if (g_test_mode == 6) {
             ++g_reorder_tx_pkts;
-            if (!g_reorder_delayed && g_reorder_tx_pkts == 20 && len <= sizeof(g_reorder_pkt)) {
+            if (!g_reorder_delayed && g_reorder_tx_pkts == 20) {
                 g_reorder_delayed = 1;
-                g_reorder_pending = 1;
-                g_reorder_len = len;
-                g_reorder_due = sscp_now_time() + 6U * SSCP_TICK_SCALE;
-                memcpy(g_reorder_pkt, buf, len);
-                return (int)len;
+                return 6000;
             }
         }
     }
-    return vnet_send(user, buf, len);
+    return 0;
 }
 
 static int unit_send(void *user, const void *buf, size_t len)
@@ -241,10 +237,7 @@ static void reset_counters(int mode)
     g_tlp_tx_pkts = 0;
     g_tlp_dropped = 0;
     g_reorder_tx_pkts = 0;
-    g_reorder_pending = 0;
     g_reorder_delayed = 0;
-    g_reorder_due = 0;
-    g_reorder_len = 0;
 }
 
 static int check_clean_state(const char *tag)
@@ -261,7 +254,7 @@ static int run_burst_drop_test(void)
 {
     const uint64_t total = 1048576;
     struct vnet_endpoint ea = {0}, eb = {1};
-    struct sscp_transport_class ta = {.send = send_a_filtered, .user = &ea};
+    struct sscp_transport_class ta = {.send = vnet_send, .user = &ea};
     struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
     uint64_t steps = 0;
     int ok = 0;
@@ -269,6 +262,7 @@ static int run_burst_drop_test(void)
     reset_counters(1);
     vnet_init(25, 100, 0, 1);
     vnet_observe(observe_recovery);
+    vnet_filter(filter_recovery);
     if (transfer_init(&g_b, &tb, 2, 1, 0, total, SSCP_CC_AIMD) ||
         transfer_init(&g_a, &ta, 1, 2, 1, total, SSCP_CC_AIMD))
         return 0;
@@ -312,7 +306,7 @@ static int run_dropped_rexmit_test(void)
 {
     const uint64_t total = 262144;
     struct vnet_endpoint ea = {0}, eb = {1};
-    struct sscp_transport_class ta = {.send = send_a_filtered, .user = &ea};
+    struct sscp_transport_class ta = {.send = vnet_send, .user = &ea};
     struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
     uint64_t steps = 0;
     int ok = 0;
@@ -320,6 +314,7 @@ static int run_dropped_rexmit_test(void)
     reset_counters(2);
     vnet_init(10, 100, 0, 2);
     vnet_observe(observe_recovery);
+    vnet_filter(filter_recovery);
     if (transfer_init(&g_b, &tb, 4, 3, 0, total, SSCP_CC_AIMD) ||
         transfer_init(&g_a, &ta, 3, 4, 1, total, SSCP_CC_AIMD))
         return 0;
@@ -488,7 +483,7 @@ static int run_multi_hole_sack_test(void)
 {
     const uint64_t total = 1048576;
     struct vnet_endpoint ea = {0}, eb = {1};
-    struct sscp_transport_class ta = {.send = send_a_filtered, .user = &ea};
+    struct sscp_transport_class ta = {.send = vnet_send, .user = &ea};
     struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
     uint64_t steps = 0;
     uint32_t last_flight = 0;
@@ -497,6 +492,7 @@ static int run_multi_hole_sack_test(void)
     reset_counters(4);
     vnet_init(25, 100, 0, 4);
     vnet_observe(observe_recovery);
+    vnet_filter(filter_recovery);
     if (transfer_init(&g_b, &tb, 8, 7, 0, total, SSCP_CC_AIMD) ||
         transfer_init(&g_a, &ta, 7, 8, 1, total, SSCP_CC_AIMD))
         return 0;
@@ -550,7 +546,7 @@ static int run_tail_loss_probe_test(void)
 {
     const uint64_t total = 4U * MSS;
     struct vnet_endpoint ea = {0}, eb = {1};
-    struct sscp_transport_class ta = {.send = send_a_filtered, .user = &ea};
+    struct sscp_transport_class ta = {.send = vnet_send, .user = &ea};
     struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
     uint64_t steps = 0;
     int ok = 0;
@@ -558,6 +554,7 @@ static int run_tail_loss_probe_test(void)
     reset_counters(5);
     vnet_init(25, 100, 0, 5);
     vnet_observe(observe_recovery);
+    vnet_filter(filter_recovery);
     if (transfer_init(&g_b, &tb, 10, 9, 0, total, SSCP_CC_AIMD) ||
         transfer_init(&g_a, &ta, 9, 10, 1, total, SSCP_CC_AIMD))
         return 0;
@@ -600,7 +597,7 @@ static int run_reorder_no_loss_test(void)
 {
     const uint64_t total = 131072;
     struct vnet_endpoint ea = {0}, eb = {1};
-    struct sscp_transport_class ta = {.send = send_a_filtered, .user = &ea};
+    struct sscp_transport_class ta = {.send = vnet_send, .user = &ea};
     struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
     uint64_t steps = 0;
     int saw_reord = 0;
@@ -609,6 +606,7 @@ static int run_reorder_no_loss_test(void)
     reset_counters(6);
     vnet_init(25, 100, 0, 6);
     vnet_observe(observe_recovery);
+    vnet_filter(filter_recovery);
     if (transfer_init(&g_b, &tb, 12, 11, 0, total, SSCP_CC_AIMD) ||
         transfer_init(&g_a, &ta, 11, 12, 1, total, SSCP_CC_AIMD))
         return 0;
@@ -630,10 +628,6 @@ static int run_reorder_no_loss_test(void)
     while (steps < (uint64_t)20000U * SSCP_TICK_SCALE) {
         struct sscp_stream *live_a;
         ++steps;
-        if (g_reorder_pending && SEQ_GEQ_64(sscp_now_time(), g_reorder_due)) {
-            g_reorder_pending = 0;
-            vnet_send(&ea, g_reorder_pkt, g_reorder_len);
-        }
         if (vnet_step() || transfer_step(&g_a) || transfer_step(&g_b))
             break;
         live_a = hashmap_get(&sscp_stream_map, (void *)(uintptr_t)11);
@@ -648,7 +642,8 @@ static int run_reorder_no_loss_test(void)
     ok = ok && g_a.sent == total && g_b.received == total &&
          g_a.hash == g_b.hash && g_a.peer_hash == g_a.hash &&
          g_reorder_delayed == 1 && g_sack_ack_pkts >= 1 &&
-         saw_reord == 1 && g_loss_calls[0] == 0 &&
+         saw_reord == 1 && g_retrans_packets == 0 &&
+         g_loss_calls[0] == 0 &&
          g_timeouts[0] == 0 && g_timeouts[1] == 0;
 
     printf("TestF(reorder_no_loss): ok=%d delayed=%d sack=%" PRIu64 " reord=%d on_loss=%" PRIu64 " timeouts=%" PRIu64 "/%" PRIu64 "\n",
