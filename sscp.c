@@ -2548,7 +2548,7 @@ int sscp_recv(int fd, void *buf, size_t len)
     uint32_t take;
     uint32_t old_wnd;
 
-    if (!ss) return -1;
+    if (!ss || (len && !buf)) return -1;
 
     while (copied < len && !list_empty(&ss->rcv_data_q)) {
         node = ss->rcv_data_q.next;
