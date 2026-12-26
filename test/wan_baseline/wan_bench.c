@@ -31,7 +31,7 @@ static uint64_t g_now_tick = 0;
 uint64_t sscp_now_time(void) { return g_now_tick; }
 
 #define SSCP_CORE_INCLUDED
-#include "../../sscp.c"
+#include "sscp.c"
 
 enum { MAX_F = 128, WHEEL_SIZE = 65536, WHEEL_MASK = 65535, POOL_CAP = 65536 };
 
@@ -348,11 +348,12 @@ static int run_mixed(double dur_s, enum sscp_cc_id cc) {
     double q95 = nq ? qs[(size_t)(nq * 0.95)] : 0.0;
     free(qs);
 
-    double s1 = 0.0, s2 = 0.0;
+    double s1 = 0.0, s2 = 0.0, min_l = 1e9;
     double ss_s = (double)(dur_ticks - m_after) / (double)tps;
     for (int i = 0; i < NL; ++i) {
         double r = (double)l_rx_ss[i] * 8.0 / (ss_s * 1e6);
         s1 += r; s2 += r * r;
+        if (r < min_l) min_l = r;
     }
     double jain = (s2 > 1e-12) ? (s1 * s1) / ((double)NL * s2) : 0.0;
 
@@ -363,8 +364,8 @@ static int run_mixed(double dur_s, enum sscp_cc_id cc) {
     double p50 = nf ? fcts[nf / 2] : 99999.0;
     double p95 = nf ? fcts[(size_t)(nf * 0.95)] : 99999.0;
 
-    printf("MIXED long_mbps=%.2f long_jain=%.4f short_comp=%d/%d fct_p50_ms=%.0f fct_p95_ms=%.0f q95_ms=%.2f\n",
-           s1, jain, nf, NS, p50, p95, q95);
+    printf("MIXED long_mbps=%.2f long_jain=%.4f min_long_mbps=%.2f short_comp=%d/%d fct_p50_ms=%.0f fct_p95_ms=%.0f q95_ms=%.2f\n",
+           s1, jain, min_l, nf, NS, p50, p95, q95);
     return 0;
 }
 

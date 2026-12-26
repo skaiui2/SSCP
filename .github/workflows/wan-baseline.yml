@@ -10,10 +10,10 @@ on:
         description: Comma-separated CC modes to evaluate
         type: string
         default: prob,cubic,aimd
-      strict_gate:
-        description: Fail job if primary CC regresses >15% vs baseline
-        type: boolean
-        default: false
+      baseline_ref:
+        description: Optional git tag/commit to run side-by-side as baseline (e.g. v4.0)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -22,15 +22,37 @@ permissions:
 jobs:
   wan-baseline:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build and run explicit baseline_ref (if specified)
+        if: ${{ inputs.baseline_ref != '' }}
+        shell: bash
+        env:
+          BASELINE_REF: ${{ inputs.baseline_ref }}
+          CC_MODES: ${{ inputs.cc || 'prob,cubic,aimd' }}
+        run: |
+          set -euo pipefail
+          git worktree add baseline-src "$BASELINE_REF"
+          python3 test/wan_baseline/run_wan_baseline.py \
+            --sscp-dir baseline-src \
+            --cc "$CC_MODES" \
+            --jobs 4 \
+            --out build-wan-base
+          git worktree remove --force baseline-src
+          echo "BASELINE_ARGS=--baseline build-wan-base/results.json --baseline-label $BASELINE_REF" >> "$GITHUB_ENV"
 
       - name: Download previous main baseline for regression diff
+        if: ${{ inputs.baseline_ref == '' }}
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           CUR_RUN_ID: ${{ github.run_id }}
         run: |
+          set -euo pipefail
           mkdir -p prev-baseline
           RUNS=$(gh run list --workflow wan-baseline.yml --branch main --status completed --limit 15 --json databaseId,headSha,conclusion --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" || true)
           while read -r PREV_ID PREV_SHA; do
@@ -45,23 +67,22 @@ jobs:
           done <<< "$RUNS"
 
       - name: Verify WAN link simulator invariants (T1-T8)
-        run: python3 test/wan_baseline/verify_netsim.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 test/wan_baseline/verify_netsim.py
 
-      - name: Run 24-case Real-WAN dataset baseline suite
+      - name: Run Real-WAN dataset baseline suite (observation only)
+        shell: bash
         env:
           CC_MODES: ${{ inputs.cc || 'prob,cubic,aimd' }}
-          STRICT_GATE: ${{ inputs.strict_gate || 'false' }}
         run: |
-          EXTRA_ARGS=""
-          if [ "$STRICT_GATE" = "true" ]; then
-            EXTRA_ARGS="--strict-gate"
-          fi
+          set -euo pipefail
           python3 test/wan_baseline/run_wan_baseline.py \
             --cc "$CC_MODES" \
             --jobs 4 \
             --out build-wan-baseline \
-            $BASELINE_ARGS \
-            $EXTRA_ARGS
+            ${BASELINE_ARGS:-}
 
       - uses: actions/upload-artifact@v4
         id: report
@@ -82,7 +103,7 @@ jobs:
           python3 - <<'PY'
           import os, pathlib
           report = pathlib.Path('build-wan-baseline/report.md')
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as output:
               if os.environ.get('REPORT_URL'):
                   output.write('[Download Real-WAN report, CSV, and JSON](' + os.environ['REPORT_URL'] + ')\n\n')
               if report.exists():
