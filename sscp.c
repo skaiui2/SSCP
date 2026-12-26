@@ -1256,6 +1256,9 @@ static uint16_t sscp_sack_build(struct sscp_stream *ss, uint8_t *out,
         map_words = max(map_words, word_end);
     }
 
+    if (map_words == 0)
+        return 0;
+
     ext = (struct sscp_sack_ext *)out;
     ext->base_id   = htonl(base_id);
     ext->map_words = htons(map_words);
