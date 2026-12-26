@@ -3,7 +3,7 @@
 run_wan_baseline.py — Real-WAN Golden Dataset Benchmark & CI Regression Runner
 
 Zero external dependencies (Python 3 stdlib only).
-Compiles wan_bench.c directly against repo ../../sscp.c, executes the 29-case
+Compiles wan_bench.c directly against repo ../../sscp.c, executes the 34-case
 real-WAN + Policer + Mixed-FCT + 16-Flow suite in parallel, writes JSON/CSV/MD
 reports, and optionally compares against a previous run's results.json.
 """
@@ -26,7 +26,7 @@ REPO = HERE.parent.parent
 TRACES = HERE / 'traces'
 
 SCENARIOS = [
-    # 24 real-world trans-Pacific WAN traces (100 Mbps, 120-310s)
+    # 29 real-world trans-Pacific WAN traces (100 Mbps, 120-310s)
     {'id': 'R01_clean_5g',               'kind': 'single',    'trace': 'R01_clean_5g.csv',               'dur': 120, 'cap': 100, 'desc': 'Clean 5G (0.0% loss, 195ms)'},
     {'id': 'R19_phone_morning',          'kind': 'single',    'trace': 'R19_phone_morning.csv',          'dur': 120, 'cap': 100, 'desc': 'Phone Hotspot Morning (0.2% loss)'},
     {'id': 'R14_home_wifi_ripple',       'kind': 'single',    'trace': 'R14_home_wifi_ripple.csv',       'dur': 120, 'cap': 100, 'desc': 'Home WiFi 50ms Ripple + Blackout (3.7%)'},
@@ -77,13 +77,13 @@ def find_cc():
     raise RuntimeError('No C compiler (gcc/clang) found in PATH')
 
 
-def build_bench(out_dir: Path, tick_scale: int) -> Path:
+def build_bench(out_dir: Path, tick_scale: int, sscp_dir: Path = REPO) -> Path:
     cc = find_cc()
     ext = '.exe' if platform.system() == 'Windows' else ''
     exe = out_dir / f'wan_bench{ext}'
     cmd = [
         cc, '-std=gnu99', '-O3', '-DNDEBUG',
-        f'-I{REPO}', f'-I{REPO / "lib" / "include"}',
+        f'-I{sscp_dir}', f'-I{sscp_dir / "lib" / "include"}', f'-I{HERE}',
         f'-DSSCP_TICK_SCALE={tick_scale}U',
         '-DMTU=1280', '-DCWND_WIN_MAX=67108864U', '-DSSCP_RECV_LIMIT=134217728U',
         '-DSEND_WIN_INIT=SSCP_RECV_LIMIT', '-DRECV_WIN_INIT=SSCP_RECV_LIMIT',
@@ -92,10 +92,10 @@ def build_bench(out_dir: Path, tick_scale: int) -> Path:
         cmd.append(f'-I{REPO / "test" / "virtual" / "compat"}')
     cmd += [
         str(HERE / 'wan_bench.c'),
-        str(REPO / 'lib' / 'src' / 'hashmap.c'),
-        str(REPO / 'lib' / 'src' / 'link_list.c'),
-        str(REPO / 'lib' / 'src' / 'queue.c'),
-        str(REPO / 'lib' / 'src' / 'rbtree.c'),
+        str(sscp_dir / 'lib' / 'src' / 'hashmap.c'),
+        str(sscp_dir / 'lib' / 'src' / 'link_list.c'),
+        str(sscp_dir / 'lib' / 'src' / 'queue.c'),
+        str(sscp_dir / 'lib' / 'src' / 'rbtree.c'),
         '-lm',
     ]
     if platform.system() == 'Windows':
@@ -145,11 +145,49 @@ def run_job(task):
     raise RuntimeError(f"No RESULT/MIXED line for {sc['id']}/{cc_mode}: {r.stdout} {r.stderr}")
 
 
-def git_rev() -> str:
+def git_rev(repo_dir: Path = REPO) -> str:
     try:
-        return subprocess.check_output(['git', '-C', str(REPO), 'rev-parse', '--short', 'HEAD'], universal_newlines=True).strip()
+        return subprocess.check_output(['git', '-C', str(repo_dir), 'rev-parse', '--short', 'HEAD'], universal_newlines=True).strip()
     except Exception:
         return 'unknown'
+
+
+def _agg_metrics(res_map: dict, cc: str) -> dict:
+    gps, wires, q95s, jains, fcts = [], [], [], [], []
+    incomplete = []
+    for sc in SCENARIOS:
+        d = res_map.get(sc['id'], {}).get(cc)
+        if not d:
+            continue
+        k_m = 'long_mbps' if sc['kind'] == 'mixed' else 'goodput_mbps'
+        gp = float(d.get(k_m, 0.0))
+        gps.append(gp)
+        min_key = 'min_long_mbps' if sc['kind'] == 'mixed' else 'min_flow_mbps'
+        min_gp = float(d.get(min_key, gp))
+        if min_gp < 0.01:
+            incomplete.append(f"{sc['id']}(min={min_gp:.2f}M)")
+        if 'wire_amp' in d:
+            wires.append(float(d['wire_amp']))
+        if 'q95_ms' in d:
+            q95s.append(float(d['q95_ms']))
+        j_key = 'long_jain' if sc['kind'] == 'mixed' else 'jain'
+        if j_key in d and (sc['kind'] == 'mixed' or sc.get('nflows', 1) > 1):
+            jains.append(float(d[j_key]))
+        if 'fct_p95_ms' in d:
+            fcts.append(float(d['fct_p95_ms']))
+        if 'short_comp' in d and isinstance(d['short_comp'], str) and '/' in d['short_comp']:
+            done_s, tot_s = d['short_comp'].split('/', 1)
+            if int(done_s) < int(tot_s):
+                incomplete.append(f"{sc['id']}({d['short_comp']})")
+    avg = lambda xs: sum(xs) / len(xs) if xs else 0.0
+    return {
+        'goodput': avg(gps),
+        'wire': avg(wires),
+        'q95': avg(q95s),
+        'jain': avg(jains),
+        'fct_p95': avg(fcts),
+        'incomplete': incomplete,
+    }
 
 
 def render_markdown(results: dict, ccs: list, baseline: Optional[dict], base_label: str, rev: str):
@@ -160,8 +198,29 @@ def render_markdown(results: dict, ccs: list, baseline: Optional[dict], base_lab
     if baseline:
         lines.append(
             f'Baseline comparison against **{base_label}** '
-            f'(inline `Δ` shown for all CCs; `--strict-gate` checks `{ccs[0]}` >15% drop).\n'
+            f'(same dataset, same harness, observation only).\n'
         )
+        base_res = baseline.get('results', {})
+        lines += [
+            '### Version Summary',
+            '',
+            f'| CC | Metric | {base_label} | `{rev}` | Δ |',
+            '|:---|:---|---:|---:|---:|',
+        ]
+        for cc in ccs:
+            c_m = _agg_metrics(results, cc)
+            b_m = _agg_metrics(base_res, cc)
+            def pct_s(c, b):
+                return f'{(c / b - 1.0) * 100.0:+.1f}%' if b > 1e-6 else '-'
+            lines.append(f"| `{cc}` | Avg Goodput (Mbps) | {b_m['goodput']:.2f} | {c_m['goodput']:.2f} | {pct_s(c_m['goodput'], b_m['goodput'])} |")
+            lines.append(f"| `{cc}` | Avg Wire Amp | {b_m['wire']:.3f}x | {c_m['wire']:.3f}x | {c_m['wire'] - b_m['wire']:+.3f}x |")
+            lines.append(f"| `{cc}` | Avg Queue P95 (ms) | {b_m['q95']:.1f} | {c_m['q95']:.1f} | {c_m['q95'] - b_m['q95']:+.1f} |")
+            lines.append(f"| `{cc}` | Avg Multi-Flow Jain | {b_m['jain']:.3f} | {c_m['jain']:.3f} | {c_m['jain'] - b_m['jain']:+.3f} |")
+            lines.append(f"| `{cc}` | Mixed Short FCT P95 (ms) | {b_m['fct_p95']:.0f} | {c_m['fct_p95']:.0f} | {c_m['fct_p95'] - b_m['fct_p95']:+.0f} |")
+            inc_b = ', '.join(b_m['incomplete']) or 'none'
+            inc_c = ', '.join(c_m['incomplete']) or 'none'
+            lines.append(f"| `{cc}` | Incomplete / Zero-Flow | {inc_b} | {inc_c} | - |")
+        lines.append('')
 
     hdr = ['Scenario', 'Description'] + [f'`{cc}`' for cc in ccs]
     lines.append('| ' + ' | '.join(hdr) + ' |')
@@ -211,6 +270,7 @@ def main():
     ap = argparse.ArgumentParser(description='Run SSCP real-WAN dataset baseline suite')
     ap.add_argument('--cc', default='prob,cubic,aimd', help='Comma-separated CC modes (prob,cubic,aimd)')
     ap.add_argument('--jobs', type=int, default=min(8, os.cpu_count() or 4), help='Parallel workers')
+    ap.add_argument('--sscp-dir', default=str(REPO), help='SSCP core source directory (for cross-version comparison)')
     ap.add_argument('--out', default=str(HERE / 'out'), help='Output directory')
     ap.add_argument('--baseline', default='', help='Previous results.json path for regression diff')
     ap.add_argument('--baseline-label', default='previous baseline', help='Baseline label')
@@ -218,13 +278,14 @@ def main():
     ap.add_argument('--strict-gate', action='store_true', help='Exit non-zero if primary CC regresses >15%% vs baseline')
     args = ap.parse_args()
 
+    sscp_dir = Path(args.sscp_dir).resolve()
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     ccs = [c.strip() for c in args.cc.split(',') if c.strip()]
 
     t0 = time.time()
-    exe = build_bench(out_dir, args.tick_scale)
-    print(f'[wan-baseline] Built {exe.name} in {time.time() - t0:.1f}s', flush=True)
+    exe = build_bench(out_dir, args.tick_scale, sscp_dir=sscp_dir)
+    print(f'[wan-baseline] Built {exe.name} from {sscp_dir} in {time.time() - t0:.1f}s', flush=True)
 
     tasks = [(sc, cc, build_args(exe, sc, cc)) for sc in SCENARIOS for cc in ccs]
     t1 = time.time()
@@ -235,7 +296,7 @@ def main():
     elapsed = time.time() - t1
     print(f'[wan-baseline] Completed {len(tasks)} runs in {elapsed:.1f}s', flush=True)
 
-    rev = git_rev()
+    rev = git_rev(sscp_dir)
     payload = {
         'commit': rev,
         'ccs': ccs,
