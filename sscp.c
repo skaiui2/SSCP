@@ -7,8 +7,8 @@
 static void sscp_send_window_probe(struct sscp_stream *ss);
 static void sscp_retrans_timer_reset(struct sscp_stream *ss);
 static void sscp_output_ctrl(struct sscp_stream *ss);
-static int sscp_output(struct sscp_stream *ss);
-static int sscp_output_run(struct sscp_stream *ss, int from_timer, int rto_force);
+static void sscp_output(struct sscp_stream *ss);
+static void sscp_output_rto(struct sscp_stream *ss);
 static int sscp_enqueue(struct sscp_stream *ss, const void *buf, size_t len, uint32_t first_mss);
 static void sscp_pacing_timer_cb(void *arg);
 static int sscp_install_cc(struct sscp_stream *ss,enum sscp_cc_id cc_id);
@@ -398,7 +398,7 @@ static void sscp_timer_retrans_cb(void *arg)
     ss->rto = next_rto;
     sscp_timer_create(&ss->t_retrans, sscp_timer_retrans_cb, ss, ss->rto);
 
-    sscp_output_run(ss, 0, 1);
+    sscp_output_rto(ss);
 }
 
 static void sscp_timer_ack_cb(void *arg)
@@ -1804,15 +1804,12 @@ static int sscp_output_data(struct sscp_stream *ss, struct sscp_buf *sb)
     return 0;
 }
 
-static int sscp_can_send_next(const struct sscp_stream *ss, int rto_force)
+static int sscp_can_send_next(const struct sscp_stream *ss)
 {
     struct sscp_buf *sb = ss->tx_next;
     uint32_t end_seq;
 
-    if (!sb)
-        return 0;
-
-    if (ss->flight >= ss->cwnd && !(rto_force && sb->sent_once))
+    if (!sb || ss->flight >= ss->cwnd)
         return 0;
 
     end_seq = sb->seq + SSCP_BUF_PLEN(sb);
@@ -1837,7 +1834,7 @@ static void sscp_pacing_arm_timer(struct sscp_stream *ss)
     uint64_t now;
     uint32_t timeout;
 
-    if (!ss->tlp_pending && !sscp_can_send_next(ss, 0)) {
+    if (!ss->tlp_pending && !sscp_can_send_next(ss)) {
         sscp_timer_delete(&ss->t_pacing);
         return;
     }
@@ -1882,63 +1879,65 @@ static int sscp_output_tlp(struct sscp_stream *ss, uint64_t now)
     return 0;
 }
 
-static int sscp_output_run(struct sscp_stream *ss, int from_timer, int rto_force)
+static void sscp_pacing_reset_idle(struct sscp_stream *ss, uint64_t now)
 {
-    struct sscp_buf *sb;
-    uint64_t now;
+    if (ss->t_pacing.active || !SEQ_LT_64(ss->pacing_next_time, now))
+        return;
+
+    ss->pacing_next_time = now;
+    ss->pacing_frac_q32 = 0;
+    if (ss->flight == 0U && ss->cc_ops->on_tx_start)
+        ss->cc_ops->on_tx_start(ss);
+}
+
+static int sscp_output_seg(struct sscp_stream *ss, struct sscp_buf *sb)
+{
     uint32_t frag_len;
     uint32_t end_seq;
-    int sent_any = 0;
 
-    now = sscp_now_time();
-    if (!from_timer && !ss->t_pacing.active &&
-        SEQ_LT_64(ss->pacing_next_time, now)) {
-        ss->pacing_next_time = now;
-        ss->pacing_frac_q32 = 0;
-        if (ss->flight == 0U && ss->cc_ops->on_tx_start)
-            ss->cc_ops->on_tx_start(ss);
+    if (sscp_output_data(ss, sb) < 0)
+        return -1;
+
+    frag_len = SSCP_BUF_PLEN(sb);
+    end_seq = sb->seq + frag_len;
+
+    if (sb->sent_once) {
+        sb->retransmitted = 1;
+        ss->rtx_cnt++;
+        if (ss->timeout_count == 0U)
+            sscp_retrans_timer_reset(ss);
+    } else {
+        sb->sent_once = 1;
     }
+
+    if (SEQ_GT_32(end_seq, ss->snd_nxt))
+        ss->snd_nxt = end_seq;
+
+    if (ss->cc_ops->pacing_time)
+        sscp_pacing_advance(ss, ss->cc_ops->pacing_time(ss, sb, frag_len));
+    sb->in_flight = 1;
+    ss->flight += frag_len;
+    sscp_advance_tx_next(ss, sb->list.next);
+    return 0;
+}
+
+static void sscp_output_loop(struct sscp_stream *ss, uint64_t now)
+{
+    int sent_any = 0;
 
     if (sscp_output_tlp(ss, now) < 0) {
         sscp_timer_create(&ss->t_pacing, sscp_pacing_timer_cb, ss, SSCP_TICK_SCALE);
-        return 0;
+        return;
     }
 
-    while (sscp_can_send_next(ss, rto_force)) {
-        if (!rto_force && SEQ_GT_64(ss->pacing_next_time, now))
+    while (sscp_can_send_next(ss)) {
+        if (SEQ_GT_64(ss->pacing_next_time, now))
             break;
-        if (rto_force && SEQ_GT_64(ss->pacing_next_time, now)) {
-            ss->pacing_next_time = now;
-            ss->pacing_frac_q32 = 0;
-        }
 
-        sb = ss->tx_next;
-        if (sscp_output_data(ss, sb) < 0) {
+        if (sscp_output_seg(ss, ss->tx_next) < 0) {
             sscp_timer_create(&ss->t_pacing, sscp_pacing_timer_cb, ss, SSCP_TICK_SCALE);
-            return 0;
+            return;
         }
-
-        frag_len = SSCP_BUF_PLEN(sb);
-        end_seq = sb->seq + frag_len;
-
-        if (sb->sent_once) {
-            sb->retransmitted = 1;
-            ss->rtx_cnt++;
-            if (ss->timeout_count == 0U)
-                sscp_retrans_timer_reset(ss);
-        } else {
-            sb->sent_once = 1;
-        }
-
-        if (SEQ_GT_32(end_seq, ss->snd_nxt))
-            ss->snd_nxt = end_seq;
-
-        if (ss->cc_ops->pacing_time)
-            sscp_pacing_advance(ss, ss->cc_ops->pacing_time(ss, sb, frag_len));
-        sb->in_flight = 1;
-        ss->flight += frag_len;
-        sscp_advance_tx_next(ss, sb->list.next);
-        rto_force = 0;
         sent_any = 1;
     }
 
@@ -1949,19 +1948,42 @@ static int sscp_output_run(struct sscp_stream *ss, int from_timer, int rto_force
     }
 
     sscp_pacing_arm_timer(ss);
-    return 0;
 }
 
-static int sscp_output(struct sscp_stream *ss)
+static void sscp_output(struct sscp_stream *ss)
 {
-    return sscp_output_run(ss, 0, 0);
+    uint64_t now = sscp_now_time();
+
+    sscp_pacing_reset_idle(ss, now);
+    sscp_output_loop(ss, now);
+}
+
+static void sscp_output_rto(struct sscp_stream *ss)
+{
+    uint64_t now = sscp_now_time();
+    struct sscp_buf *sb = ss->tx_next;
+
+    sscp_pacing_reset_idle(ss, now);
+    if (sb && sb->sent_once) {
+        if (SEQ_GT_64(ss->pacing_next_time, now)) {
+            ss->pacing_next_time = now;
+            ss->pacing_frac_q32 = 0;
+        }
+        if (sscp_output_seg(ss, sb) < 0) {
+            sscp_timer_create(&ss->t_pacing, sscp_pacing_timer_cb, ss, SSCP_TICK_SCALE);
+            return;
+        }
+        ss->tlp_sent = 0;
+    }
+
+    sscp_output_loop(ss, now);
 }
 
 static void sscp_pacing_timer_cb(void *arg)
 {
     struct sscp_stream *ss = arg;
 
-    sscp_output_run(ss, 1, 0);
+    sscp_output_loop(ss, sscp_now_time());
     sscp_tlp_arm(ss);
 }
 
