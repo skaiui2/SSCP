@@ -683,6 +683,21 @@ int sscp_stream_free(struct sscp_stream *ss)
     return 0;
 }
 
+void sscp_deinit(void)
+{
+    if (!sscp_stream_map.buckets)
+        return;
+
+    while (!list_empty(&sscp_stream_queue)) {
+        struct sscp_stream *ss =
+            container_of(sscp_stream_queue.next, struct sscp_stream, node);
+        sscp_stream_free(ss);
+    }
+    hashmap_destroy(&sscp_stream_map);
+    rb_root_init(&sscp_timer_tree, sscp_timer_compare);
+    list_node_init(&sscp_stream_queue);
+}
+
 /*
  * A fd is a stream, we need to record them.
  * list init and hashmap, list link stream.
@@ -690,6 +705,8 @@ int sscp_stream_free(struct sscp_stream *ss)
 */
 int sscp_init(size_t max_streams)
 {
+    if (sscp_stream_map.buckets)
+        sscp_deinit();
 #if SSCP_DUMP_SS
     sscp_dump_time = 0;
 #endif

@@ -311,6 +311,7 @@ struct sscp_stream {
 extern uint64_t sscp_now_time(void);
 
 int sscp_init(size_t max_streams);
+void sscp_deinit(void);
 struct sscp_stream *sscp_stream_alloc(struct sscp_transport_class *st_class, int src_fd, int dst_fd);
 int sscp_stream_free(struct sscp_stream *ss);
 
