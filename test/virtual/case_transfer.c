@@ -145,8 +145,15 @@ int main(int argc, char **argv)
     printf("Generated transfer: %" PRIu64 " bytes, %s, %u Mbps/direction, %u ms one-way, %u ppm loss, seed %u\n",
         total, rate ? "serialized link" : "fixed delay without serialization", rate, delay, loss, seed);
     while (steps < (uint64_t)timeout * SSCP_TICK_SCALE) {
-        ++steps;
-        if (vnet_step() || transfer_step(&a) || transfer_step(&b)) break;
+        uint64_t target = (uint64_t)timeout * SSCP_TICK_SCALE;
+        if (sscp_timer_tree.first_node) {
+            uint64_t exp = container_of(sscp_timer_tree.first_node, struct sscp_timer, node)->expire;
+            if (exp < target)
+                target = exp;
+        }
+        if (vnet_step_to(target)) break;
+        steps = sscp_now_time();
+        if (transfer_step(&a) || transfer_step(&b)) break;
         check_sequences();
         if (!sequence_ok) break;
         if (a.done && b.done) { ok = 1; break; }

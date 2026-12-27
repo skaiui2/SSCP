@@ -288,12 +288,25 @@ static int dispatch_packet(unsigned direction, struct vnet_packet *pkt)
     return result;
 }
 
-int vnet_step(void)
+int vnet_step_to(uint64_t target_tick)
 {
+    uint64_t next = target_tick;
     uint64_t now_us;
     unsigned d;
 
-    ++g_vnet.clock_tick;
+    for (d = 0; d < 2; ++d) {
+        struct vnet_channel *channel = &g_vnet.channels[d];
+        if (!list_empty(&channel->wire_queue)) {
+            struct vnet_packet *pkt = container_of(channel->wire_queue.next, struct vnet_packet, wire_node);
+            uint64_t due_tick = (pkt->due_time_us * (uint64_t)SSCP_TICK_SCALE + 999ULL) / 1000ULL;
+            if (due_tick < next)
+                next = due_tick;
+        }
+    }
+    if (next <= g_vnet.clock_tick)
+        next = g_vnet.clock_tick + 1ULL;
+
+    g_vnet.clock_tick = next;
     now_us = g_vnet.clock_tick * 1000 / SSCP_TICK_SCALE;
 
     for (d = 0; d < 2; ++d) {
@@ -316,4 +329,9 @@ int vnet_step(void)
 
     sscp_timer_process();
     return 0;
+}
+
+int vnet_step(void)
+{
+    return vnet_step_to(g_vnet.clock_tick + 1ULL);
 }

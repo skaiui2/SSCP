@@ -12,6 +12,7 @@ void vnet_init(uint32_t delay_ms, uint32_t mbps, uint32_t loss_ppm, uint32_t see
 void vnet_queue_limit(uint32_t packets);
 int vnet_send(void *user, const void *buf, size_t len);
 int vnet_step(void);
+int vnet_step_to(uint64_t target_tick);
 void vnet_free(void);
 extern uint64_t vnet_packets, vnet_dropped;
 extern uint64_t vnet_queue_dropped, vnet_pending;
