@@ -88,13 +88,19 @@ python3 test/sscptrace.py test/results/trace --flow 0 -o test/results/trace/flow
 java -jar jPlot.jar test/results/trace/flow0.xpl
 ```
 
-## Automated CI/CD Pipelines (GitHub Actions)
+## Automated CI/CD Pipeline (GitHub Actions)
 
-Every **`push` to `main`** automatically runs all **4 independent workflows in parallel** without cancelling prior commits. Performance changes are strictly observational; only protocol correctness, memory safety, or invalid test environments fail CI:
+All verification suites and benchmarks are unified into a **single workflow**, [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (**SSCP CI**), giving **1 Commit = 1 Action Run = 1 Unified Version Archive** (`sscp-version-<short_sha>`, retained for 90 days). Every `push` to `main`, `PR`, daily 02:00 UTC schedule, and manual run executes the full pipeline without cancelling prior commits. Performance changes are strictly observational; only protocol correctness, memory safety, or invalid test environments fail CI:
 
-| Workflow | Trigger | What It Verifies & Publishes |
-|---|---|---|
-| **SSCP per-commit verification and quick sweep** ([`.github/workflows/virtual-network.yml`](../.github/workflows/virtual-network.yml)) | Every `push` / `PR` (`main`) & manual | 1. GCC 1 µs full CTest (37) and 1 ms clock suite (30).<br>2. **ASan + UBSan** across `lib`, `virtual`, and real UDP (`udp_transfer`, `udp_prob`, `udp_prob-prob`).<br>3. **Clang** compatibility build & protocol suite (21).<br>4. Deduplicated 39-case Quick sweep with previous-run diff. |
-| **SSCP and lib coverage** ([`.github/workflows/coverage.yml`](../.github/workflows/coverage.yml)) | Every `push` / `PR` (`main`) & manual | Full CTest + Quick sweep + 1 ms replays reporting line, function, and branch coverage for `sscp.c` and `lib/` (≥90% core line target; currently 94.9% line / 100% function / 81.4% branch). |
-| **Real-WAN Dataset Baseline** ([`.github/workflows/wan-baseline.yml`](../.github/workflows/wan-baseline.yml)) | Every `push` / `PR` (`main`) & manual | 8 simulator invariant checks (T1–T8) + 34-scenario × 3-CC (102 runs) WAN benchmark with automatic diff; manual `baseline_ref` (e.g. `v4.0`) runs same-harness side-by-side version comparison. |
-| **SSCP full sweep, scale, and cross-protocol arena** ([`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)) | Every `push` (`main`), daily 02:00 UTC & manual | 1. 8-shard parallel 552-case full virtual network sweep with regression diff.<br>2. **1 GiB** virtual & real Linux UDP transfers (`PROB`, `AIMD`, `CUBIC`).<br>3. Multi-flow fairness, policer, high reorder/loss, and 3 s blackout checks.<br>4. 4-ns Linux `netns` coexistence against kernel TCP CUBIC & BBR. |
+| Module (`job`) | What It Verifies & Publishes |
+|---|---|
+| **`verify`** | GCC 1 µs full CTest (37), GCC 1 ms clock suite (30), **ASan + UBSan** across `lib`, `virtual`, and real UDP (`udp_transfer`, `udp_prob`, `udp_prob-prob`, 33), and **Clang** compatibility build & protocol suite (21); all four checks run to completion before gating. |
+| **`coverage`** | Full CTest + Quick sweep + 1 ms replays reporting line, function, and branch coverage for `sscp.c` and `lib/` (≥90% core line target; currently 94.9% line / 100% function / 81.4% branch). |
+| **`wan-baseline`** | 8 simulator invariant checks (T1–T8) + 34-scenario × 3-CC (102 runs) WAN benchmark with automatic diff; manual `baseline_ref` (e.g. `v4.0`) runs same-harness side-by-side version comparison. |
+| **`quick-sweep`** | Deduplicated 39-case Quick virtual network sweep with previous-run diff. |
+| **`sweep`** (8 shards) | Parallel 552-case full virtual network sweep (`scenarios`; configurable `profile` / `cc`), merged and diffed against history in `summary`. |
+| **`scale-stress`** | **1 GiB** virtual & real Linux UDP transfers (`PROB`, `AIMD`, `CUBIC`) plus multi-flow fairness, policer, high reorder/loss, and 3 s blackout checks. |
+| **`netns-arena`** | 4-ns Linux `netns` pure leaf-qdisc coexistence against kernel TCP CUBIC & BBR. |
+| **`summary`** (final fan-in) | Merges all module outputs and 8 sweep shards into one 90-day version archive `sscp-version-<short_sha>` (with `manifest.json` and all reports/CSV/JSON) and publishes one consolidated Step Summary. |
+
+> **Manual fast mode:** Dispatching `ci.yml` with `scope: fast` runs `verify`, `coverage`, `wan-baseline`, `quick-sweep`, and `summary`; the default `scope: full` runs all 7 parallel modules.
