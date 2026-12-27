@@ -91,7 +91,7 @@ static void count_loss(struct sscp_stream *ss)
         g_orig_loss[idx](ss);
 }
 
-static void observe_recovery(unsigned direction, int event, const void *buf, size_t len, uint32_t now)
+static void observe_recovery(unsigned direction, int event, const void *buf, size_t len, uint64_t now)
 {
     const struct sscp_hdr *h = buf;
     uint32_t seq, bytes;

@@ -64,7 +64,7 @@ static void count_timeout(struct sscp_stream *ss)
     }
 }
 
-static void observe(unsigned direction, int event, const void *buf, size_t len, uint32_t now)
+static void observe(unsigned direction, int event, const void *buf, size_t len, uint64_t now)
 {
     const struct sscp_hdr *h = buf;
     struct sscp_stream *s;

@@ -147,7 +147,7 @@ static int g_rto_head_tx;
 static int g_rto_other_tx;
 static uint32_t g_rto_head_seq;
 
-static void obs_rto(unsigned dir, int ev, const void *buf, size_t len, uint32_t now)
+static void obs_rto(unsigned dir, int ev, const void *buf, size_t len, uint64_t now)
 {
     const struct sscp_hdr *h = buf;
     (void)now;
@@ -256,7 +256,7 @@ static int g_reord_phase;
 static uint32_t g_reord_drop_next;
 static int g_reord_drops_left;
 
-static void obs_reord(unsigned dir, int ev, const void *buf, size_t len, uint32_t now)
+static void obs_reord(unsigned dir, int ev, const void *buf, size_t len, uint64_t now)
 {
     const struct sscp_hdr *h = buf;
     uint32_t seq, plen;
@@ -459,7 +459,7 @@ static uint32_t g_plain_ack_30b;
 static uint32_t g_sack_before_drop;
 static uint32_t g_sack_after_drop;
 
-static void obs_sack(unsigned dir, int ev, const void *buf, size_t len, uint32_t now)
+static void obs_sack(unsigned dir, int ev, const void *buf, size_t len, uint64_t now)
 {
     const struct sscp_hdr *h = buf;
     uint16_t flags;
@@ -538,7 +538,7 @@ static void test_sack_omit(void)
 /* 5. Zero-window persist probing and recovery once receiver drains. */
 static uint32_t g_ping_probes;
 
-static void obs_zero_wnd(unsigned dir, int ev, const void *buf, size_t len, uint32_t now)
+static void obs_zero_wnd(unsigned dir, int ev, const void *buf, size_t len, uint64_t now)
 {
     const struct sscp_hdr *h = buf;
     (void)now;

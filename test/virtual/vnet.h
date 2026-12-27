@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 struct transfer;
-typedef void (*vnet_observer)(unsigned direction, int event, const void *buf, size_t len, uint32_t now);
+typedef void (*vnet_observer)(unsigned direction, int event, const void *buf, size_t len, uint64_t now);
 /* Return < 0 to drop packet, 0 for normal delivery, > 0 to add extra delay in us. */
 typedef int64_t (*vnet_filter_fn)(unsigned direction, const void *buf, size_t len, uint64_t now_us);
 enum { VNET_SEND, VNET_ARRIVAL, VNET_INPUT_RETURNED };

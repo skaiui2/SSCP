@@ -125,17 +125,57 @@ def run(case):
             timer.cancel()
     if expired: row["exit_code"] = "wall_timeout"
     row["wall_seconds"] = round(time.perf_counter() - start, 3)
+    summary_data = None
+    summary_err = None
     if summary.exists():
         try:
-            row.update(json.loads(summary.read_text()))
+            parsed = json.loads(summary.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                summary_data = parsed
+                row.update(summary_data)
+            else:
+                summary_err = "Invalid summary: root is not a JSON object"
+                tail.append(summary_err)
         except (ValueError, TypeError) as error:
-            tail.append(f"Invalid summary: {error}")
+            summary_err = f"Invalid summary: {error}"
+            tail.append(summary_err)
+
     failures = []
-    for field in ("success", "checksum_ok", "sequence_ok", "cleanup_ok"):
-        if row.get(field) is not True: failures.append(field)
-    if row["exit_code"] != 0: failures.append(str(row["exit_code"]))
-    row["transfer_success"] = row.get("success", False)
-    row["success"] = not failures
+    if expired:
+        row["status"] = "TIMEOUT"
+        for field in ("checksum_ok", "sequence_ok", "cleanup_ok"):
+            if field not in row:
+                row[field] = "UNKNOWN"
+        row["transfer_success"] = "UNKNOWN"
+        failures.append("wall_timeout")
+    elif summary_err is not None:
+        row["status"] = "INVALID"
+        for field in ("checksum_ok", "sequence_ok", "cleanup_ok"):
+            if field not in row:
+                row[field] = "UNKNOWN"
+        row["transfer_success"] = "UNKNOWN"
+        failures.append("invalid_summary")
+        if row["exit_code"] != 0:
+            failures.append(f"exit_code={row['exit_code']}")
+    elif summary_data is None:
+        row["status"] = "FAIL" if row["exit_code"] != 0 else "INVALID"
+        for field in ("checksum_ok", "sequence_ok", "cleanup_ok"):
+            row[field] = "UNKNOWN"
+        row["transfer_success"] = "UNKNOWN"
+        if row["exit_code"] != 0:
+            failures.append(f"exit_code={row['exit_code']}")
+        else:
+            failures.append("missing_summary")
+    else:
+        for field in ("success", "checksum_ok", "sequence_ok", "cleanup_ok"):
+            if row.get(field) is not True:
+                failures.append(field)
+        if row["exit_code"] != 0:
+            failures.append(f"exit_code={row['exit_code']}")
+        row["transfer_success"] = row.get("success", False)
+        row["status"] = "PASS" if not failures else "FAIL"
+
+    row["success"] = (row["status"] == "PASS")
     row["failure_reason"] = ", ".join(failures)
     if failures:
         (directory / "failure.log").write_text("\n".join(tail) + "\nRepro: " + row['repro_command'] + "\n")
@@ -149,7 +189,7 @@ def run(case):
     row["goodput_mbps"] = round(row.get("received_bytes", 0) * 8 / (ms * 1000), 2) if ms else 0
     row["util_pct"] = round(row["goodput_mbps"] / rate * 100, 1) if rate and ms else 0
     row["retrans_pct"] = round(retrans / (new_pkts + retrans) * 100, 2) if (new_pkts + retrans) else 0
-    print(f"{'PASS' if row['success'] else 'FAIL'} {directory.name} {row['time_s']}s {row['goodput_mbps']} Mbps ({row['util_pct']}%) retrans={row['retrans_pct']}% rto={row.get('timeouts', 0)}", flush=True)
+    print(f"{row['status']} {directory.name} {row['time_s']}s {row['goodput_mbps']} Mbps ({row['util_pct']}%) retrans={row['retrans_pct']}% rto={row.get('timeouts', 0)}", flush=True)
     return row
 
 with ThreadPoolExecutor(max_workers=args.jobs) as pool:

@@ -285,7 +285,7 @@ int vnet_send(void *user, const void *buf, size_t len)
 
     ++vnet_packets;
     if (g_vnet.observer) {
-        g_vnet.observer(channel->direction, VNET_SEND, buf, len, (uint32_t)g_vnet.clock_tick);
+        g_vnet.observer(channel->direction, VNET_SEND, buf, len, g_vnet.clock_tick);
     }
 
     if (g_vnet.filter) {
@@ -364,7 +364,7 @@ static int dispatch_packet(unsigned direction, struct vnet_packet *pkt)
     int result;
 
     if (g_vnet.observer) {
-        g_vnet.observer(direction, VNET_ARRIVAL, pkt->data, pkt->length, (uint32_t)g_vnet.clock_tick);
+        g_vnet.observer(direction, VNET_ARRIVAL, pkt->data, pkt->length, g_vnet.clock_tick);
     }
 
     hdr = (const struct sscp_hdr *)pkt->data;
@@ -383,7 +383,7 @@ static int dispatch_packet(unsigned direction, struct vnet_packet *pkt)
     }
 
     if (result >= 0 && g_vnet.observer) {
-        g_vnet.observer(direction, VNET_INPUT_RETURNED, pkt->data, pkt->length, (uint32_t)g_vnet.clock_tick);
+        g_vnet.observer(direction, VNET_INPUT_RETURNED, pkt->data, pkt->length, g_vnet.clock_tick);
     }
 
     return result;
