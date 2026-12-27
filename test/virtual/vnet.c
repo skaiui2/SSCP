@@ -17,12 +17,16 @@ struct vnet_packet {
     unsigned char data[MTU];
 };
 
+#define VNET_MAX_FDS 256
+
 struct vnet_channel {
     unsigned direction;
     struct list_node wire_queue;
     struct list_node buffer_queue;
     uint64_t next_tx_free_us;
     uint32_t queued_packets;
+    double policer_tokens;
+    uint64_t policer_last_us;
 };
 
 struct vnet_network {
@@ -32,8 +36,15 @@ struct vnet_network {
     uint32_t rate_mbps;
     uint32_t loss_ppm;
     uint32_t queue_limit;
+    uint32_t reorder_ppm;
+    uint32_t reorder_delay_ms;
+    uint32_t policer_mbps;
+    uint32_t policer_burst;
+    uint64_t blackout_start_us;
+    uint64_t blackout_end_us;
     uint32_t prng_state;
     struct transfer *apps[2];
+    struct transfer *apps_by_fd[VNET_MAX_FDS];
     vnet_observer observer;
     vnet_filter_fn filter;
 };
@@ -61,6 +72,8 @@ static void channel_init(struct vnet_channel *ch, unsigned direction)
     list_node_init(&ch->buffer_queue);
     ch->next_tx_free_us = 0;
     ch->queued_packets = 0;
+    ch->policer_tokens = 0.0;
+    ch->policer_last_us = 0;
 }
 
 static void channel_flush_buffer(struct vnet_channel *ch, uint64_t now_us)
@@ -176,9 +189,37 @@ void vnet_attach(struct transfer *a, struct transfer *b)
     g_vnet.apps[1] = a;
 }
 
+void vnet_attach_flow(int fd, struct transfer *t)
+{
+    if (fd >= 0 && fd < VNET_MAX_FDS)
+        g_vnet.apps_by_fd[fd] = t;
+}
+
 void vnet_queue_limit(uint32_t packets)
 {
     g_vnet.queue_limit = packets;
+}
+
+void vnet_reorder(uint32_t reorder_ppm, uint32_t extra_delay_ms)
+{
+    g_vnet.reorder_ppm = reorder_ppm;
+    g_vnet.reorder_delay_ms = extra_delay_ms;
+}
+
+void vnet_policer(uint32_t mbps, uint32_t burst_bytes)
+{
+    g_vnet.policer_mbps = mbps;
+    g_vnet.policer_burst = burst_bytes;
+    g_vnet.channels[0].policer_tokens = (double)burst_bytes;
+    g_vnet.channels[1].policer_tokens = (double)burst_bytes;
+    g_vnet.channels[0].policer_last_us = 0;
+    g_vnet.channels[1].policer_last_us = 0;
+}
+
+void vnet_blackout(uint32_t start_ms, uint32_t duration_ms)
+{
+    g_vnet.blackout_start_us = (uint64_t)start_ms * 1000ULL;
+    g_vnet.blackout_end_us = g_vnet.blackout_start_us + (uint64_t)duration_ms * 1000ULL;
 }
 
 void vnet_free(void)
@@ -191,6 +232,7 @@ void vnet_free(void)
     vnet_pending = 0;
     g_vnet.apps[0] = NULL;
     g_vnet.apps[1] = NULL;
+    memset(g_vnet.apps_by_fd, 0, sizeof(g_vnet.apps_by_fd));
     g_vnet.observer = NULL;
     g_vnet.filter = NULL;
 }
@@ -208,6 +250,12 @@ void vnet_init(uint32_t delay_ms, uint32_t mbps, uint32_t loss_ppm, uint32_t see
     g_vnet.rate_mbps = mbps;
     g_vnet.loss_ppm = loss_ppm;
     g_vnet.queue_limit = 0;
+    g_vnet.reorder_ppm = 0;
+    g_vnet.reorder_delay_ms = 0;
+    g_vnet.policer_mbps = 0;
+    g_vnet.policer_burst = 0;
+    g_vnet.blackout_start_us = 0;
+    g_vnet.blackout_end_us = 0;
     g_vnet.prng_state = seed ? seed : 1;
 
     vnet_packets = 0;
@@ -248,15 +296,36 @@ int vnet_send(void *user, const void *buf, size_t len)
         }
     }
 
-    channel_flush_buffer(channel, now_us);
-
-    if (g_vnet.queue_limit && channel->queued_packets >= g_vnet.queue_limit) {
+    if (g_vnet.blackout_end_us > g_vnet.blackout_start_us &&
+        now_us >= g_vnet.blackout_start_us && now_us < g_vnet.blackout_end_us) {
         ++vnet_dropped;
-        ++vnet_queue_dropped;
         return (int)len;
     }
 
-    tx_finish_us = channel_calc_tx_finish(channel, now_us, len, g_vnet.rate_mbps);
+    if (g_vnet.policer_mbps && g_vnet.policer_burst) {
+        uint64_t dt_us = now_us - channel->policer_last_us;
+        channel->policer_last_us = now_us;
+        channel->policer_tokens += (double)dt_us * (double)g_vnet.policer_mbps / 8.0;
+        if (channel->policer_tokens > (double)g_vnet.policer_burst)
+            channel->policer_tokens = (double)g_vnet.policer_burst;
+        if (channel->policer_tokens < (double)len) {
+            ++vnet_dropped;
+            ++vnet_queue_dropped;
+            return (int)len;
+        }
+        channel->policer_tokens -= (double)len;
+        tx_finish_us = now_us;
+    } else {
+        channel_flush_buffer(channel, now_us);
+
+        if (g_vnet.queue_limit && channel->queued_packets >= g_vnet.queue_limit) {
+            ++vnet_dropped;
+            ++vnet_queue_dropped;
+            return (int)len;
+        }
+
+        tx_finish_us = channel_calc_tx_finish(channel, now_us, len, g_vnet.rate_mbps);
+    }
 
     is_random_drop = (vnet_random_step(&g_vnet) % 1000000) < g_vnet.loss_ppm;
     if (is_random_drop) {
@@ -264,6 +333,11 @@ int vnet_send(void *user, const void *buf, size_t len)
         if (!g_vnet.queue_limit) {
             return (int)len;
         }
+    }
+
+    if (g_vnet.reorder_ppm && g_vnet.reorder_delay_ms &&
+        (vnet_random_step(&g_vnet) % 1000000) < g_vnet.reorder_ppm) {
+        extra_us += (int64_t)g_vnet.reorder_delay_ms * 1000;
     }
 
     pkt = malloc(sizeof(*pkt));
@@ -296,7 +370,9 @@ static int dispatch_packet(unsigned direction, struct vnet_packet *pkt)
     hdr = (const struct sscp_hdr *)pkt->data;
     fd = (int)ntohl(hdr->fd);
 
-    if (g_vnet.apps[direction]) {
+    if (fd >= 0 && fd < VNET_MAX_FDS && g_vnet.apps_by_fd[fd]) {
+        result = transfer_input(g_vnet.apps_by_fd[fd], pkt->data, pkt->length);
+    } else if (g_vnet.apps[direction]) {
         result = transfer_input(g_vnet.apps[direction], pkt->data, pkt->length);
     } else {
         result = sscp_input(NULL, pkt->data, pkt->length);
