@@ -7,6 +7,7 @@
  *   policer <cap_mbps> <burst_kb> <offered_mbps> <dur_s>
  *   mahimahi <max_q_ms> <offered_mbps> <dur_s>
  *   trace <csv_path> <hard_slot> <tau_b_ms> <p_b> <p_g> <rate_mbps> <dur_s> <out_bin> [ack_mult]
+ *   jitter <uniform|exp> <param_ms> <preserve_order> <n_pkts> <seed_hex>
  */
 #include "netlink.h"
 #include <stdio.h>
@@ -407,10 +408,100 @@ static int run_trace(int argc, char **argv)
     return 0;
 }
 
+static int cmp_double(const void *a, const void *b)
+{
+    double da;
+    double db;
+
+    da = *(const double *)a;
+    db = *(const double *)b;
+    if (da < db)
+        return -1;
+    if (da > db)
+        return 1;
+    return 0;
+}
+
+static int run_jitter(char **argv)
+{
+    enum netlink_jitter_mode mode;
+    double param_ms;
+    int preserve_order;
+    uint64_t n_pkts;
+    uint64_t seed;
+    uint64_t base_prop_ns;
+    struct netlink_ch ch;
+    double *vals;
+    double sum_ms;
+    double min_ms;
+    double max_ms;
+    double p95_ms;
+    uint64_t prev_deliv_ns;
+    uint64_t ooo;
+    uint64_t i;
+
+    if (strcmp(argv[2], "uniform") == 0)
+        mode = NETLINK_JITTER_UNIFORM;
+    else if (strcmp(argv[2], "exp") == 0)
+        mode = NETLINK_JITTER_EXP;
+    else
+        return 2;
+
+    param_ms = atof(argv[3]);
+    preserve_order = atoi(argv[4]);
+    n_pkts = strtoull(argv[5], NULL, 10);
+    seed = strtoull(argv[6], NULL, 16);
+    if (n_pkts == 0ULL)
+        return 2;
+
+    vals = (double *)malloc((size_t)n_pkts * sizeof(*vals));
+    if (!vals)
+        return 1;
+
+    base_prop_ns = ms_to_ns_u64(50.0);
+    netlink_ch_init(&ch, 0, base_prop_ns, seed);
+    netlink_ch_set_jitter(&ch, mode, ms_to_ns_u64(param_ms));
+    ch.enforce_flow_fifo = preserve_order ? 1 : 0;
+
+    sum_ms = 0.0;
+    min_ms = 1e18;
+    max_ms = 0.0;
+    prev_deliv_ns = 0ULL;
+    ooo = 0ULL;
+    for (i = 0; i < n_pkts; ++i) {
+        uint64_t now_ns;
+        uint64_t deliv_ns;
+        uint64_t q_ns;
+        double extra_ms;
+
+        now_ns = i * 1000000ULL;
+        netlink_step(&ch, now_ns, 0U, 1200U, 0ULL, &deliv_ns, &q_ns);
+        if (i > 0ULL && deliv_ns < prev_deliv_ns)
+            ooo++;
+        prev_deliv_ns = deliv_ns;
+        extra_ms = (double)(deliv_ns - now_ns - base_prop_ns) * 1e-6;
+        vals[i] = extra_ms;
+        sum_ms += extra_ms;
+        if (extra_ms < min_ms)
+            min_ms = extra_ms;
+        if (extra_ms > max_ms)
+            max_ms = extra_ms;
+    }
+
+    qsort(vals, (size_t)n_pkts, sizeof(*vals), cmp_double);
+    p95_ms = vals[(size_t)((n_pkts - 1ULL) * 95ULL / 100ULL)];
+    printf("JITTER mean_ms=%.4f min_ms=%.4f max_ms=%.4f p95_ms=%.4f ooo=%llu fifo_clamped=%llu\n",
+           sum_ms / (double)n_pkts, min_ms, max_ms, p95_ms,
+           (unsigned long long)ooo, (unsigned long long)ch.fifo_clamped);
+    free(vals);
+    netlink_ch_free(&ch);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Usage: netsim_probe synth|fifo|policer|mahimahi|trace ...\n");
+        fprintf(stderr, "Usage: netsim_probe synth|fifo|policer|mahimahi|trace|jitter ...\n");
         return 1;
     }
     if (strcmp(argv[1], "synth") == 0 && argc >= 9)
@@ -423,6 +514,8 @@ int main(int argc, char **argv)
         return run_mahimahi(argv);
     if (strcmp(argv[1], "trace") == 0 && argc >= 9)
         return run_trace(argc, argv);
+    if (strcmp(argv[1], "jitter") == 0 && argc >= 7)
+        return run_jitter(argv);
 
     fprintf(stderr, "Invalid args\n");
     return 1;

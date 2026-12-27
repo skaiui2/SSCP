@@ -308,7 +308,23 @@ def main():
               t9_clamped > 0 and t9_gp > 0.0 and t9_qdrops == 0,
               f"fifo_clamped={t9_clamped}, aimd_goodput={t9_gp:.2f}M, qdrops={t9_qdrops}")
 
-        print(f"\n[verify_netsim] {9 - failures}/9 PASSED")
+        # T10: Continuous random jitter (uniform & exponential) + per-flow FIFO toggle
+        ju = run_probe(exe, ["jitter", "uniform", 20.0, 0, 50000, "12345678"])
+        je = run_probe(exe, ["jitter", "exp", 15.0, 0, 50000, "12345678"])
+        jf = run_probe(exe, ["jitter", "exp", 15.0, 1, 50000, "12345678"])
+        t10_ok = (
+            9.7 <= ju["mean_ms"] <= 10.3 and ju["min_ms"] >= 0.0
+            and ju["max_ms"] <= 20.001 and ju["ooo"] > 0
+            and 14.5 <= je["mean_ms"] <= 15.5 and je["min_ms"] >= 0.0
+            and je["p95_ms"] > 40.0 and je["ooo"] > 0
+            and jf["ooo"] == 0 and jf["fifo_clamped"] > 0
+        )
+        check("T10", "Continuous Random Jitter (Uniform/Exp) & Per-Flow FIFO Toggle", t10_ok,
+              f"uni_mean={ju['mean_ms']:.2f}ms(max={ju['max_ms']:.2f},ooo={int(ju['ooo'])}), "
+              f"exp_mean={je['mean_ms']:.2f}ms(p95={je['p95_ms']:.1f}), "
+              f"fifo_ooo={int(jf['ooo'])}(clamped={int(jf['fifo_clamped'])})")
+
+        print(f"\n[verify_netsim] {10 - failures}/10 PASSED")
         return 1 if failures else 0
     finally:
         if tmp_ctx is not None:

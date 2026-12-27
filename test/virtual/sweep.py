@@ -65,15 +65,17 @@ config = json.loads(args.config.read_text())
 settings = config["defaults"]
 cc_list = CC_CHOICES[str(args.cc).lower()]
 cases = []
-fields = ("mbps", "delay_ms", "loss_ppm", "bytes", "seconds", "flows", "seed", "queue_packets", "policer_burst")
-defaults_by_field = {"flows": 1, "seconds": 0, "bytes": 0, "policer_burst": 0, "queue_packets": 0}
+fields = ("mbps", "delay_ms", "loss_ppm", "bytes", "seconds", "flows", "seed",
+          "queue_packets", "policer_burst", "jitter_mode", "jitter_ms", "preserve_order")
+defaults_by_field = {"flows": 1, "seconds": 0, "bytes": 0, "policer_burst": 0,
+                     "queue_packets": 0, "jitter_mode": "none", "jitter_ms": 0, "preserve_order": 0}
 for cc_id in cc_list:
     for grid in config["profiles"][args.profile]:
         for values in itertools.product(*(grid.get(k, [defaults_by_field.get(k, 0)]) for k in fields)):
             item = dict(zip(fields, values), cc=cc_id, cc_name=CC_NAMES[cc_id],
                         scenario=grid.get("scenario", "network"),
                         require_zero_rto=grid.get("require_zero_rto", False))
-            if item["loss_ppm"] == 0:
+            if item["loss_ppm"] == 0 and item["jitter_ms"] == 0:
                 item["seed"] = grid.get("seed", [1])[0]
             cases.append(item)
 cases = list({tuple(c.items()): c for c in cases}.values())
@@ -92,13 +94,15 @@ metadata = dict(settings=settings, cases=cases, total_cases=total_cases, profile
 (out / "plan.json").write_text(json.dumps(metadata, indent=2))
 
 def run(case):
-    rate, delay, loss, size, seconds, flows, seed, cc_id, pburst = (
-        case[k] for k in ("mbps", "delay_ms", "loss_ppm", "bytes", "seconds", "flows", "seed", "cc", "policer_burst")
+    rate, delay, loss, size, seconds, flows, seed, cc_id, pburst, jmode, jms, pord = (
+        case[k] for k in ("mbps", "delay_ms", "loss_ppm", "bytes", "seconds", "flows", "seed",
+                          "cc", "policer_burst", "jitter_mode", "jitter_ms", "preserve_order")
     )
     cc_tag = case.get("cc_name", CC_NAMES.get(cc_id, "CC")).lower()
     dur_tag = f"sec{seconds}" if seconds else f"bytes{size}"
     pol_tag = f"_pol{pburst}" if pburst else ""
-    directory = out / (case.get("scenario", "network") + f"_{cc_tag}_f{flows}_{dur_tag}_rate{rate}_delay{delay}_loss{loss}_queue{case['queue_packets']}{pol_tag}_seed{seed}")
+    jit_tag = f"_jit{jmode}{jms}o{pord}" if jms and jmode != "none" else ""
+    directory = out / (case.get("scenario", "network") + f"_{cc_tag}_f{flows}_{dur_tag}_rate{rate}_delay{delay}_loss{loss}_queue{case['queue_packets']}{pol_tag}{jit_tag}_seed{seed}")
     directory.mkdir(exist_ok=True)
     row = dict(case)
     command = [str(exe), "--flows", str(flows), "--mbps", str(rate),
@@ -112,6 +116,8 @@ def run(case):
         command += ["--bytes", str(size)]
     if pburst:
         command += ["--policer-burst", str(pburst)]
+    if jms and jmode != "none":
+        command += ["--jitter-mode", str(jmode), "--jitter-ms", str(jms), "--preserve-order", str(pord)]
     row["repro_command"] = ("& " + subprocess.list2cmdline(command)) if os.name == "nt" else shlex.join(command)
     (directory / "config.json").write_text(json.dumps(row, indent=2))
     summary = directory / "summary.json"

@@ -168,6 +168,22 @@ void vnet_reorder(uint32_t reorder_ppm, uint32_t extra_delay_ms)
     }
 }
 
+void vnet_jitter(enum netlink_jitter_mode mode, uint32_t param_ms)
+{
+    unsigned d;
+
+    for (d = 0; d < 2U; ++d)
+        netlink_ch_set_jitter(&g_vnet.ch[d].link, mode, (uint64_t)param_ms * 1000000ULL);
+}
+
+void vnet_preserve_order(int enable)
+{
+    unsigned d;
+
+    for (d = 0; d < 2U; ++d)
+        g_vnet.ch[d].link.enforce_flow_fifo = enable ? 1 : 0;
+}
+
 void vnet_policer(uint32_t mbps, uint32_t burst_bytes)
 {
     unsigned d;

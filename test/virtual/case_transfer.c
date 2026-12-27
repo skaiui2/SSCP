@@ -185,6 +185,26 @@ static int parse_cc_list(const char *arg, int *out, int max_n)
     return n > 0 ? n : -1;
 }
 
+static int parse_jitter_mode(const char *tok)
+{
+    if (!strcmp(tok, "none"))
+        return NETLINK_JITTER_NONE;
+    if (!strcmp(tok, "uniform"))
+        return NETLINK_JITTER_UNIFORM;
+    if (!strcmp(tok, "exp"))
+        return NETLINK_JITTER_EXP;
+    return -1;
+}
+
+static const char *jitter_mode_name(enum netlink_jitter_mode mode)
+{
+    if (mode == NETLINK_JITTER_UNIFORM)
+        return "uniform";
+    if (mode == NETLINK_JITTER_EXP)
+        return "exp";
+    return "none";
+}
+
 int main(int argc, char **argv)
 {
     uint64_t total = UINT64_C(1073741824), steps = 0, max_steps;
@@ -193,6 +213,9 @@ int main(int argc, char **argv)
     int backlog_explicit = 0;
     uint32_t queue_packets = 0, seconds = 0;
     uint32_t reorder_ppm = 0, reorder_delay_ms = 0;
+    enum netlink_jitter_mode jitter_mode = NETLINK_JITTER_NONE;
+    uint32_t jitter_ms = 0;
+    int preserve_order = 0;
     uint32_t policer_burst = 0, blackout_start_ms = 0, blackout_ms = 0;
     const char *trace_dir = NULL;
     const char *record_path = NULL;
@@ -235,6 +258,12 @@ int main(int argc, char **argv)
             if (cc_list_len < 0) return 2;
             continue;
         }
+        if (!strcmp(argv[i], "--jitter-mode")) {
+            int jm = parse_jitter_mode(argv[i + 1]);
+            if (jm < 0) return 2;
+            jitter_mode = (enum netlink_jitter_mode)jm;
+            continue;
+        }
         value = strtoull(argv[i + 1], &end, 10);
         if (*end) return 2;
         if (!strcmp(argv[i], "--bytes")) total = value;
@@ -250,6 +279,8 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--reorder-ppm")) reorder_ppm = (uint32_t)value;
         else if (!strcmp(argv[i], "--reorder-delay-ms")) reorder_delay_ms = (uint32_t)value;
+        else if (!strcmp(argv[i], "--jitter-ms")) jitter_ms = (uint32_t)value;
+        else if (!strcmp(argv[i], "--preserve-order")) preserve_order = value ? 1 : 0;
         else if (!strcmp(argv[i], "--policer-burst")) policer_burst = (uint32_t)value;
         else if (!strcmp(argv[i], "--blackout-start-ms")) blackout_start_ms = (uint32_t)value;
         else if (!strcmp(argv[i], "--blackout-ms")) blackout_ms = (uint32_t)value;
@@ -302,6 +333,9 @@ int main(int argc, char **argv)
     vnet_queue_limit(queue_packets);
     if (reorder_ppm && reorder_delay_ms)
         vnet_reorder(reorder_ppm, reorder_delay_ms);
+    if (jitter_mode != NETLINK_JITTER_NONE && jitter_ms)
+        vnet_jitter(jitter_mode, jitter_ms);
+    vnet_preserve_order(preserve_order);
     if (policer_burst && rate)
         vnet_policer(rate, policer_burst);
     if (blackout_ms)
@@ -451,6 +485,7 @@ int main(int argc, char **argv)
             ",\"simulated_ms\":%.3f,\"simulated_ticks\":%" PRIu64 ",\"tick_scale\":%u"
             ",\"cc\":%d,\"flows\":%d,\"seconds\":%u,\"mbps\":%u,\"delay_ms\":%u"
             ",\"loss_ppm\":%u,\"reorder_ppm\":%u,\"reorder_delay_ms\":%u"
+            ",\"jitter_mode\":\"%s\",\"jitter_ms\":%u,\"preserve_order\":%d"
             ",\"policer_burst\":%u,\"blackout_start_ms\":%u,\"blackout_ms\":%u"
             ",\"seed\":%u,\"transport\":\"%s\",\"send_backlog_bytes\":%u"
             ",\"packets\":%" PRIu64 ",\"dropped\":%" PRIu64
@@ -466,6 +501,7 @@ int main(int argc, char **argv)
             sum_sent, sum_recv, a[0].hash, b[0].hash,
             (double)steps / SSCP_TICK_SCALE, steps, SSCP_TICK_SCALE,
             cc, flows, seconds, rate, delay, loss, reorder_ppm, reorder_delay_ms,
+            jitter_mode_name(jitter_mode), jitter_ms, preserve_order,
             policer_burst, blackout_start_ms, blackout_ms, seed,
             rate ? "serialized_link" : "fixed_delay", backlog,
             vnet_packets, vnet_dropped, queue_packets, vnet_queue_dropped,

@@ -9,7 +9,7 @@ This guide covers SSCP's unit tests, unified deterministic virtual network exper
 | Layer / Environment | Purpose | Harness & Backend |
 |---|---|---|
 | **Data-Structure & Protocol Unit Tests (`Unit`)** | Directly verify `lib/` primitives and core protocol mechanisms (RTO head retransmit under `flight > cwnd`, RFC 8985 RACK scaling/ceiling/decay, 16/RTT timestamp sampling, SACK omission, zero-window persist, send rollback, overlap drop, lifecycle & 32-bit wrap) | `test/lib.c` + `test/virtual/case_protocol.c` + `case_recovery.c` + `case_handshake.c` + `case_close.c` |
-| **Unified Deterministic Virtual Network (`Virtual`)** | Single real transfer driver on the unified 1 µs `test/sim/` engine supporting single & `1..256` homogeneous-RTT multi-flow, byte/duration modes, loss, reordering, token-bucket policer, blackout, deterministic event record/replay (`fail.repro`), and opt-in raw CSV traces | `test/virtual/case_transfer.c` (`sscp_virtual`) + `test/sim/` (`trace.c`, `netlink.c`, `vnet.c`) + `sweep.py` + `sscptrace.py` |
+| **Unified Deterministic Virtual Network (`Virtual`)** | Single real transfer driver on the unified 1 µs `test/sim/` engine supporting single & `1..256` homogeneous-RTT multi-flow, byte/duration modes, loss, continuous uniform/exponential jitter, reordering, token-bucket policer, blackout, deterministic event record/replay (`fail.repro`), and opt-in raw CSV traces | `test/virtual/case_transfer.c` (`sscp_virtual`) + `test/sim/` (`trace.c`, `netlink.c`, `vnet.c`) + `sweep.py` + `sscptrace.py` |
 | **Real UDP & Linux `netns` Arena (`UDP`)** | Real OS socket I/O, bulk file integrity, and 4-namespace pure leaf-qdisc coexistence across 77 dataset-grounded scenarios (`--profile full`) comparing `sscp:prob/cubic/aimd` against Linux TCP `cubic/bbr/reno` (1–8 flows) | `test/common/udp_main.c` (`sscp_udp`) + `run.py` + `test/netns/run_arena.py` |
 | **Real-WAN Trace Replay (`WAN`)** | 29 curated trans-Pacific traces + 5 synthetic policer / shallow-buffer / mixed-FCT / 16-flow stress scenarios (34 total) on the same unified 1 µs `test/sim/` engine, with side-by-side historical version diff | `test/wan_baseline/` (`wan_bench.c` + `run_wan_baseline.py`) + `test/sim/` |
 
@@ -24,29 +24,29 @@ cmake --build test/build -j
 
 Pass `-DSSCP_TEST_TICK_SCALE=1` to build with a 1 ms clock tick (default `1000`, i.e., 1 µs resolution).
 
-### 2. Run CTest Suites (48 Registered Tests)
+### 2. Run CTest Suites (50 Registered Tests)
 
-CTest registers **48 tests**: `lib` (6) + `virtual` (35: 9 `proto_*` unit tests, 4 handshake tests, close, recovery, deterministic replay verification, 9 single-flow transfer scenarios, and 10 homogeneous-RTT multi-flow scenarios `transfer_mf_*` covering `2..256` flows) + `real` localhost UDP (7):
+CTest registers **50 tests**: `lib` (6) + `virtual` (37: 9 `proto_*` unit tests, 4 handshake tests, close, recovery, deterministic replay verification, 10 single-flow transfer scenarios including continuous jitter, and 11 homogeneous-RTT multi-flow scenarios `transfer_mf_*` covering `2..256` flows) + `real` localhost UDP (7):
 
 ```sh
 # Data-structure & protocol unit tests (15 cases)
 ctest --test-dir test/build -L "lib|protocol" --output-on-failure
 
-# Multi-flow transfer scenarios only (2..256 flows, 10 cases)
+# Multi-flow transfer scenarios only (2..256 flows, 11 cases)
 ctest --test-dir test/build -L "multiflow" --output-on-failure
 
-# All deterministic suites (lib + virtual, 41 cases)
+# All deterministic suites (lib + virtual, 43 cases)
 ctest --test-dir test/build -L "lib|virtual" --output-on-failure
 
-# Full suite including real UDP transfers (48 cases)
+# Full suite including real UDP transfers (50 cases)
 ctest --test-dir test/build --output-on-failure
 ```
 
 ### 3. Unified Virtual Network Experiments & Sweeps
 
 ```sh
-# Deduplicated network sweeps (quick = 84 cases [50.0% multi-flow], multiflow = 123 cases [87.8%],
-# scenarios = 885 cases [55.6%], covering 1, 2, 4, 8, 16, 32, 64, 128, 256 homogeneous-RTT flows)
+# Deduplicated network sweeps (quick = 96 cases [50.0% multi-flow], multiflow = 123 cases [87.8%],
+# scenarios = 921 cases [56.0%], covering 1, 2, 4, 8, 16, 32, 64, 128, 256 homogeneous-RTT flows + jitter)
 python3 test/virtual/sweep.py test/build/sscp_virtual \
   --config test/virtual/network_sweep.json --profile quick --cc all --out test/results/sweep
 
@@ -106,11 +106,11 @@ All verification suites and benchmarks are unified into a **single workflow**, [
 
 | Module (`job`) | What It Verifies & Publishes |
 |---|---|
-| **`verify`** | GCC 1 µs full CTest (48), GCC 1 ms clock suite (41), **ASan + UBSan** across `lib`, `virtual`, and real UDP (`udp_transfer`, `udp_prob`, `udp_prob-prob`, 44), and **Clang** compatibility build & protocol suite (21); all four checks run to completion before gating. |
-| **`coverage`** | Full CTest (48) + 84-case Quick sweep + 1 ms replays reporting line, function, and branch coverage for `sscp.c` and `lib/` (≥90% core line target). |
-| **`wan-baseline`** | 9 simulator invariant checks (T1–T9) + 34-scenario × 3-CC (102 runs) WAN benchmark with automatic diff; manual `baseline_ref` (e.g. `v4.0`) runs same-harness side-by-side version comparison. |
-| **`quick-sweep`** | Deduplicated 84-case Quick virtual network sweep (single + `1..256` multi-flow) with previous-run diff. |
-| **`sweep`** (8 shards) | Parallel 885-case full virtual network sweep (`scenarios`; configurable `profile` including `multiflow`, and `cc`), merged and diffed against history in `summary`. |
+| **`verify`** | GCC 1 µs full CTest (50), GCC 1 ms clock suite (43), **ASan + UBSan** across `lib`, `virtual`, and real UDP (`udp_transfer`, `udp_prob`, `udp_prob-prob`, 46), and **Clang** compatibility build & protocol suite (21); all four checks run to completion before gating. |
+| **`coverage`** | Full CTest (50) + 96-case Quick sweep + 1 ms replays reporting line, function, and branch coverage for `sscp.c` and `lib/` (≥90% core line target). |
+| **`wan-baseline`** | 10 simulator invariant checks (T1–T10) + 34-scenario × 3-CC (102 runs) WAN benchmark with automatic diff; manual `baseline_ref` (e.g. `v4.0`) runs same-harness side-by-side version comparison. |
+| **`quick-sweep`** | Deduplicated 96-case Quick virtual network sweep (single + `1..256` multi-flow + continuous jitter) with previous-run diff. |
+| **`sweep`** (8 shards) | Parallel 921-case full virtual network sweep (`scenarios`; configurable `profile` including `multiflow`, and `cc`), merged and diffed against history in `summary`. |
 | **`scale-stress`** | **1 GiB** virtual & real Linux UDP transfers (`PROB`, `AIMD`, `CUBIC`) plus `8/16/64/128/256`-flow fairness, mixed `prob/cubic` 4-flow, 8-flow 1% loss, 4-flow policer, high reorder/loss, and 3 s blackout checks. |
 | **`netns-arena`** | 4-ns Linux `netns` `--profile full` (77 dataset-grounded scenarios across 10 groups) comparing `sscp:prob/cubic/aimd` against kernel TCP `cubic/bbr/reno` (1–8 flows). |
 | **`summary`** (final fan-in) | Merges all module outputs and 8 sweep shards into one 90-day version archive `sscp-version-<short_sha>` (with `manifest.json` and all reports/CSV/JSON) and publishes one consolidated Step Summary. |

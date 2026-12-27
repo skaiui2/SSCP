@@ -320,6 +320,27 @@ void netlink_ch_set_ge(struct netlink_ch *c, double tau_b_ms, double p_b, double
     c->ge.inited = 0;
 }
 
+static uint64_t sample_jitter_ns(struct netlink_ch *c)
+{
+    if (c->jitter_ns == 0ULL)
+        return 0ULL;
+    switch (c->jitter_mode) {
+    case NETLINK_JITTER_UNIFORM:
+        return (uint64_t)(rng_u01_open(&c->jitter_rng) * (double)c->jitter_ns);
+    case NETLINK_JITTER_EXP:
+        return (uint64_t)(-(double)c->jitter_ns * log(rng_u01_open(&c->jitter_rng)));
+    case NETLINK_JITTER_NONE:
+    default:
+        return 0ULL;
+    }
+}
+
+void netlink_ch_set_jitter(struct netlink_ch *c, enum netlink_jitter_mode mode, uint64_t param_ns)
+{
+    c->jitter_mode = mode;
+    c->jitter_ns = param_ns;
+}
+
 void netlink_ch_set_fifo(struct netlink_ch *c, double cap_mbps, uint64_t max_q_ns)
 {
     c->bn_mode = NETLINK_BN_FIFO;
@@ -466,7 +487,7 @@ int netlink_step(struct netlink_ch *c, uint64_t now_ns, uint32_t fid,
         return NETLINK_DROP_POST;
     }
 
-    deliv_ns = fin_ns + c->base_prop_ns + add_ns + extra_ns;
+    deliv_ns = fin_ns + c->base_prop_ns + add_ns + extra_ns + sample_jitter_ns(c);
     if (c->reorder_p > 0.0 && c->reorder_extra_ns > 0ULL &&
         bern_drop(&c->jitter_rng, c->reorder_p)) {
         deliv_ns += c->reorder_extra_ns;

@@ -14,6 +14,12 @@ enum netlink_bn_mode {
     NETLINK_BN_MAHIMAHI = 3,
 };
 
+enum netlink_jitter_mode {
+    NETLINK_JITTER_NONE    = 0,
+    NETLINK_JITTER_UNIFORM = 1,
+    NETLINK_JITTER_EXP     = 2,
+};
+
 enum netlink_drop_reason {
     NETLINK_PASS        = 0,
     NETLINK_DROP_BLK    = 1,
@@ -52,6 +58,8 @@ struct netlink_ch {
     double post_loss_p;
     double reorder_p;
     uint64_t reorder_extra_ns;
+    enum netlink_jitter_mode jitter_mode;
+    uint64_t jitter_ns;
     uint32_t wire_overhead;
 
     enum netlink_bn_mode bn_mode;
@@ -93,6 +101,7 @@ void netlink_ch_free(struct netlink_ch *c);
 void netlink_ch_reseed(struct netlink_ch *c, uint64_t seed);
 void netlink_ch_set_trace(struct netlink_ch *c, const struct sim_trace *tr);
 void netlink_ch_set_ge(struct netlink_ch *c, double tau_b_ms, double p_b, double p_g);
+void netlink_ch_set_jitter(struct netlink_ch *c, enum netlink_jitter_mode mode, uint64_t param_ns);
 void netlink_ch_set_fifo(struct netlink_ch *c, double cap_mbps, uint64_t max_q_ns);
 int netlink_ch_set_pkt_limit(struct netlink_ch *c, uint32_t max_pkts);
 void netlink_ch_set_policer(struct netlink_ch *c, double cap_mbps, double burst_bytes);
