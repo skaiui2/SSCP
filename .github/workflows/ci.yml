@@ -20,7 +20,7 @@ on:
         default: scenarios
         options: [scenarios, scenarios-1g, broad, large, stress, shallow-stress]
       cc:
-        description: Congestion control algorithm(s)
+        description: Congestion control algorithm(s) (both = aimd + cubic)
         type: choice
         default: all
         options: [all, both, aimd, cubic, prob]
@@ -213,7 +213,7 @@ jobs:
         run: |
           case "$CC_INPUT" in
             all)   WAN_CC="prob,cubic,aimd" ;;
-            both)  WAN_CC="prob,cubic" ;;
+            both)  WAN_CC="aimd,cubic" ;;
             aimd)  WAN_CC="aimd" ;;
             cubic) WAN_CC="cubic" ;;
             prob)  WAN_CC="prob" ;;
@@ -228,6 +228,9 @@ jobs:
           BASELINE_REF: ${{ inputs.baseline_ref }}
         run: |
           set -euo pipefail
+          mkdir -p build-wan-baseline
+          PARENT_SHA="$(git rev-parse HEAD^ 2>/dev/null || true)"
+          REF_SHA="$(git rev-parse "$BASELINE_REF" 2>/dev/null || echo "$BASELINE_REF")"
           git worktree add baseline-src "$BASELINE_REF"
           python3 test/wan_baseline/run_wan_baseline.py \
             --sscp-dir baseline-src \
@@ -236,47 +239,95 @@ jobs:
             --out build-wan-base
           git worktree remove --force baseline-src
           echo "BASELINE_ARGS=--baseline build-wan-base/results.json --baseline-label $BASELINE_REF" >> "$GITHUB_ENV"
+          PARENT_SHA="$PARENT_SHA" REF_SHA="$REF_SHA" BASELINE_REF="$BASELINE_REF" python3 - <<'PY'
+          import json, os, pathlib
+          pathlib.Path("build-wan-baseline/baseline_meta.json").write_text(json.dumps({
+              "parent_sha": os.environ["PARENT_SHA"],
+              "baseline_sha": os.environ["REF_SHA"],
+              "baseline_match": "explicit",
+              "baseline_label": os.environ["BASELINE_REF"],
+          }, indent=2) + "\n", encoding="utf-8")
+          PY
 
-      - name: Download previous main WAN baseline
+      - name: Download parent-commit main WAN baseline
         if: ${{ inputs.baseline_ref == '' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           CUR_RUN_ID: ${{ github.run_id }}
+          CC_INPUT: ${{ inputs.cc || 'all' }}
         run: |
           set -euo pipefail
-          mkdir -p prev-baseline
-          FOUND=""
-          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 15 \
+          mkdir -p prev-baseline build-wan-baseline
+          PARENT_SHA="$(git rev-parse HEAD^ 2>/dev/null || true)"
+          PARENT_SHORT="${PARENT_SHA:0:7}"
+          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 25 \
             --json databaseId,headSha,conclusion \
-            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
-          while read -r PREV_ID PREV_SHA; do
-            [ -z "$PREV_ID" ] && continue
+            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha)\"" 2>/dev/null || true)
+
+          MATCH_KIND="none"
+          MATCH_SHA=""
+          MATCH_LABEL=""
+
+          try_run() {
+            local prev_id="$1"
+            local prev_full="$2"
+            local kind="$3"
+            local prev_short="${prev_full:0:7}"
             rm -rf prev-baseline/*
-            if gh run download "$PREV_ID" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
-              CAND=$(find prev-baseline -type f -path '*/wan/results.json' | head -n 1 || true)
-              if [ -n "$CAND" ]; then
-                echo "BASELINE_ARGS=--baseline $CAND --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
-                FOUND=1
-                break
+            if gh run download "$prev_id" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
+              local cand mf ok_cfg
+              cand=$(find prev-baseline -type f -path '*/wan/results.json' | head -n 1 || true)
+              mf=$(find prev-baseline -type f -name 'manifest.json' | head -n 1 || true)
+              ok_cfg=1
+              if [ -n "$mf" ]; then
+                ok_cfg=$(MF="$mf" CC_INPUT="$CC_INPUT" python3 -c 'import json,os; m=json.load(open(os.environ["MF"])); print(1 if m.get("cc","all")==os.environ["CC_INPUT"] else 0)' 2>/dev/null || echo 1)
+              fi
+              if [ -n "$cand" ] && [ "$ok_cfg" = "1" ]; then
+                MATCH_KIND="$kind"
+                MATCH_SHA="$prev_full"
+                if [ "$kind" = "parent" ]; then
+                  MATCH_LABEL="parent-${prev_short}(run-${prev_id})"
+                else
+                  MATCH_LABEL="fallback-${prev_short}(parent-${PARENT_SHORT:-none}-unavailable,run-${prev_id})"
+                fi
+                echo "BASELINE_ARGS=--baseline $cand --baseline-label $MATCH_LABEL" >> "$GITHUB_ENV"
+                return 0
               fi
             fi
-          done <<< "$RUNS"
-          if [ -z "$FOUND" ]; then
-            LEGACY=$(gh run list --workflow wan-baseline.yml --branch main --status completed --limit 10 \
-              --json databaseId,headSha,conclusion \
-              --jq ".[] | select(.conclusion == \"success\" or .conclusion == \"failure\") | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
-            while read -r PREV_ID PREV_SHA; do
+            return 1
+          }
+
+          if [ -n "$PARENT_SHA" ]; then
+            while read -r PREV_ID PREV_FULL; do
               [ -z "$PREV_ID" ] && continue
-              rm -rf prev-baseline/*
-              if gh run download "$PREV_ID" -n wan-baseline-report -D prev-baseline 2>/dev/null && [ -f prev-baseline/results.json ]; then
-                echo "BASELINE_ARGS=--baseline prev-baseline/results.json --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+              [ "$PREV_FULL" != "$PARENT_SHA" ] && continue
+              if try_run "$PREV_ID" "$PREV_FULL" "parent"; then
                 break
               fi
-            done <<< "$LEGACY"
+            done <<< "$RUNS"
           fi
 
-      - name: Verify WAN link simulator invariants (T1-T8)
+          if [ "$MATCH_KIND" = "none" ]; then
+            while read -r PREV_ID PREV_FULL; do
+              [ -z "$PREV_ID" ] && continue
+              if try_run "$PREV_ID" "$PREV_FULL" "fallback"; then
+                break
+              fi
+            done <<< "$RUNS"
+          fi
+
+          PARENT_SHA="$PARENT_SHA" MATCH_SHA="$MATCH_SHA" MATCH_KIND="$MATCH_KIND" MATCH_LABEL="$MATCH_LABEL" python3 - <<'PY'
+          import json, os, pathlib
+          pathlib.Path("build-wan-baseline/baseline_meta.json").write_text(json.dumps({
+              "parent_sha": os.environ["PARENT_SHA"],
+              "baseline_sha": os.environ["MATCH_SHA"],
+              "baseline_match": os.environ["MATCH_KIND"],
+              "baseline_label": os.environ["MATCH_LABEL"],
+          }, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Verify WAN link simulator invariants (T1-T9)
         shell: bash
         run: |
           set -euo pipefail
@@ -300,6 +351,7 @@ jobs:
             build-wan-baseline/report.md
             build-wan-baseline/results.csv
             build-wan-baseline/results.json
+            build-wan-baseline/baseline_meta.json
           retention-days: 7
 
   quick-sweep:
@@ -308,6 +360,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Build virtual driver
         shell: bash
@@ -316,43 +370,82 @@ jobs:
           cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target sscp_virtual -j2
 
-      - name: Download previous main quick-sweep baseline
+      - name: Download parent-commit main quick-sweep baseline
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           CUR_RUN_ID: ${{ github.run_id }}
+          CC_INPUT: ${{ inputs.cc || 'all' }}
         run: |
           set -euo pipefail
-          mkdir -p prev-baseline
-          FOUND=""
-          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 15 \
+          mkdir -p prev-baseline results/quick
+          PARENT_SHA="$(git rev-parse HEAD^ 2>/dev/null || true)"
+          PARENT_SHORT="${PARENT_SHA:0:7}"
+          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 25 \
             --json databaseId,headSha,conclusion \
-            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
-          while read -r PREV_ID PREV_SHA; do
-            [ -z "$PREV_ID" ] && continue
+            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha)\"" 2>/dev/null || true)
+
+          MATCH_KIND="none"
+          MATCH_SHA=""
+          MATCH_LABEL=""
+
+          try_run() {
+            local prev_id="$1"
+            local prev_full="$2"
+            local kind="$3"
+            local prev_short="${prev_full:0:7}"
             rm -rf prev-baseline/*
-            if gh run download "$PREV_ID" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
-              CAND=$(find prev-baseline -type f -path '*/quick/sweep.csv' | head -n 1 || true)
-              if [ -n "$CAND" ]; then
-                echo "BASELINE_ARGS=--baseline $CAND --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
-                FOUND=1
-                break
+            if gh run download "$prev_id" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
+              local cand mf ok_cfg
+              cand=$(find prev-baseline -type f -path '*/quick/sweep.csv' | head -n 1 || true)
+              mf=$(find prev-baseline -type f -name 'manifest.json' | head -n 1 || true)
+              ok_cfg=1
+              if [ -n "$mf" ]; then
+                ok_cfg=$(MF="$mf" CC_INPUT="$CC_INPUT" python3 -c 'import json,os; m=json.load(open(os.environ["MF"])); print(1 if m.get("cc","all")==os.environ["CC_INPUT"] else 0)' 2>/dev/null || echo 1)
+              fi
+              if [ -n "$cand" ] && [ "$ok_cfg" = "1" ]; then
+                MATCH_KIND="$kind"
+                MATCH_SHA="$prev_full"
+                if [ "$kind" = "parent" ]; then
+                  MATCH_LABEL="parent-${prev_short}(run-${prev_id})"
+                else
+                  MATCH_LABEL="fallback-${prev_short}(parent-${PARENT_SHORT:-none}-unavailable,run-${prev_id})"
+                fi
+                echo "BASELINE_ARGS=--baseline $cand --baseline-label $MATCH_LABEL" >> "$GITHUB_ENV"
+                return 0
               fi
             fi
-          done <<< "$RUNS"
-          if [ -z "$FOUND" ]; then
-            LEGACY=$(gh run list --workflow virtual-network.yml --branch main --status completed --limit 10 \
-              --json databaseId,headSha,conclusion \
-              --jq ".[] | select(.conclusion == \"success\" or .conclusion == \"failure\") | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
-            while read -r PREV_ID PREV_SHA; do
+            return 1
+          }
+
+          if [ -n "$PARENT_SHA" ]; then
+            while read -r PREV_ID PREV_FULL; do
               [ -z "$PREV_ID" ] && continue
-              rm -rf prev-baseline/*
-              if gh run download "$PREV_ID" -n quick-sweep-report -D prev-baseline 2>/dev/null && [ -f prev-baseline/sweep.csv ]; then
-                echo "BASELINE_ARGS=--baseline prev-baseline/sweep.csv --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+              [ "$PREV_FULL" != "$PARENT_SHA" ] && continue
+              if try_run "$PREV_ID" "$PREV_FULL" "parent"; then
                 break
               fi
-            done <<< "$LEGACY"
+            done <<< "$RUNS"
           fi
+
+          if [ "$MATCH_KIND" = "none" ]; then
+            while read -r PREV_ID PREV_FULL; do
+              [ -z "$PREV_ID" ] && continue
+              if try_run "$PREV_ID" "$PREV_FULL" "fallback"; then
+                break
+              fi
+            done <<< "$RUNS"
+          fi
+
+          PARENT_SHA="$PARENT_SHA" MATCH_SHA="$MATCH_SHA" MATCH_KIND="$MATCH_KIND" MATCH_LABEL="$MATCH_LABEL" python3 - <<'PY'
+          import json, os, pathlib
+          pathlib.Path("results/quick/baseline_meta.json").write_text(json.dumps({
+              "parent_sha": os.environ["PARENT_SHA"],
+              "baseline_sha": os.environ["MATCH_SHA"],
+              "baseline_match": os.environ["MATCH_KIND"],
+              "baseline_label": os.environ["MATCH_LABEL"],
+          }, indent=2) + "\n", encoding="utf-8")
+          PY
 
       - name: Run deduplicated quick network sweep
         shell: bash
@@ -372,6 +465,7 @@ jobs:
           path: |
             results/quick/report.md
             results/quick/sweep.csv
+            results/quick/baseline_meta.json
           retention-days: 7
 
   sweep:
@@ -545,14 +639,18 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Compute version metadata
         id: meta
         shell: bash
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
+          PARENT_SHA="$(git rev-parse HEAD^ 2>/dev/null || true)"
           TS_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "parent_sha=$PARENT_SHA" >> "$GITHUB_OUTPUT"
           echo "timestamp_utc=$TS_UTC" >> "$GITHUB_OUTPUT"
           mkdir -p version-archive
 
@@ -600,44 +698,84 @@ jobs:
           merge-multiple: true
           path: sweep-shards
 
-      - name: Download previous main sweep baseline
+      - name: Download parent-commit main sweep baseline
         if: ${{ needs.sweep.result != 'skipped' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           CUR_RUN_ID: ${{ github.run_id }}
+          PARENT_SHA: ${{ steps.meta.outputs.parent_sha }}
+          PROFILE_INPUT: ${{ inputs.profile || 'scenarios' }}
+          CC_INPUT: ${{ inputs.cc || 'all' }}
         run: |
           set -euo pipefail
-          mkdir -p prev-baseline
-          FOUND=""
-          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 15 \
+          mkdir -p prev-baseline version-archive/sweep
+          PARENT_SHORT="${PARENT_SHA:0:7}"
+          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 25 \
             --json databaseId,headSha,conclusion \
-            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
-          while read -r PREV_ID PREV_SHA; do
-            [ -z "$PREV_ID" ] && continue
+            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha)\"" 2>/dev/null || true)
+
+          MATCH_KIND="none"
+          MATCH_SHA=""
+          MATCH_LABEL=""
+
+          try_run() {
+            local prev_id="$1"
+            local prev_full="$2"
+            local kind="$3"
+            local prev_short="${prev_full:0:7}"
             rm -rf prev-baseline/*
-            if gh run download "$PREV_ID" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
-              CAND=$(find prev-baseline -type f -path '*/sweep/sweep.csv' | head -n 1 || true)
-              if [ -n "$CAND" ]; then
-                echo "BASELINE_ARGS=--baseline $CAND --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
-                FOUND=1
-                break
+            if gh run download "$prev_id" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
+              local cand mf ok_cfg
+              cand=$(find prev-baseline -type f -path '*/sweep/sweep.csv' | head -n 1 || true)
+              mf=$(find prev-baseline -type f -name 'manifest.json' | head -n 1 || true)
+              ok_cfg=1
+              if [ -n "$mf" ]; then
+                ok_cfg=$(MF="$mf" PROFILE_INPUT="$PROFILE_INPUT" CC_INPUT="$CC_INPUT" python3 -c 'import json,os; m=json.load(open(os.environ["MF"])); print(1 if (m.get("profile","scenarios")==os.environ["PROFILE_INPUT"] and m.get("cc","all")==os.environ["CC_INPUT"]) else 0)' 2>/dev/null || echo 1)
+              fi
+              if [ -n "$cand" ] && [ "$ok_cfg" = "1" ]; then
+                MATCH_KIND="$kind"
+                MATCH_SHA="$prev_full"
+                if [ "$kind" = "parent" ]; then
+                  MATCH_LABEL="parent-${prev_short}(run-${prev_id})"
+                else
+                  MATCH_LABEL="fallback-${prev_short}(parent-${PARENT_SHORT:-none}-unavailable,run-${prev_id})"
+                fi
+                echo "BASELINE_ARGS=--baseline $cand --baseline-label $MATCH_LABEL" >> "$GITHUB_ENV"
+                return 0
               fi
             fi
-          done <<< "$RUNS"
-          if [ -z "$FOUND" ]; then
-            LEGACY=$(gh run list --workflow nightly.yml --branch main --status completed --limit 10 \
-              --json databaseId,headSha,conclusion \
-              --jq ".[] | select(.conclusion == \"success\" or .conclusion == \"failure\") | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
-            while read -r PREV_ID PREV_SHA; do
+            return 1
+          }
+
+          if [ -n "$PARENT_SHA" ]; then
+            while read -r PREV_ID PREV_FULL; do
               [ -z "$PREV_ID" ] && continue
-              rm -rf prev-baseline/*
-              if gh run download "$PREV_ID" -n network-report -D prev-baseline 2>/dev/null && [ -f prev-baseline/sweep.csv ]; then
-                echo "BASELINE_ARGS=--baseline prev-baseline/sweep.csv --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+              [ "$PREV_FULL" != "$PARENT_SHA" ] && continue
+              if try_run "$PREV_ID" "$PREV_FULL" "parent"; then
                 break
               fi
-            done <<< "$LEGACY"
+            done <<< "$RUNS"
           fi
+
+          if [ "$MATCH_KIND" = "none" ]; then
+            while read -r PREV_ID PREV_FULL; do
+              [ -z "$PREV_ID" ] && continue
+              if try_run "$PREV_ID" "$PREV_FULL" "fallback"; then
+                break
+              fi
+            done <<< "$RUNS"
+          fi
+
+          PARENT_SHA="$PARENT_SHA" MATCH_SHA="$MATCH_SHA" MATCH_KIND="$MATCH_KIND" MATCH_LABEL="$MATCH_LABEL" python3 - <<'PY'
+          import json, os, pathlib
+          pathlib.Path("version-archive/sweep/baseline_meta.json").write_text(json.dumps({
+              "parent_sha": os.environ["PARENT_SHA"],
+              "baseline_sha": os.environ["MATCH_SHA"],
+              "baseline_match": os.environ["MATCH_KIND"],
+              "baseline_label": os.environ["MATCH_LABEL"],
+          }, indent=2) + "\n", encoding="utf-8")
+          PY
 
       - name: Merge sweep shards and archive sweep outputs
         id: merge
@@ -666,9 +804,11 @@ jobs:
           fi
           echo "merge_rc=$MERGE_RC" >> "$GITHUB_OUTPUT"
 
-      - name: Build unified version manifest
+      - name: Build unified version manifest and verify archive integrity
+        id: manifest
         env:
           SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          PARENT_SHA: ${{ steps.meta.outputs.parent_sha }}
           TIMESTAMP_UTC: ${{ steps.meta.outputs.timestamp_utc }}
           SCOPE: ${{ inputs.scope || 'full' }}
           PROFILE: ${{ inputs.profile || 'scenarios' }}
@@ -699,6 +839,35 @@ jobs:
           if jobs["sweep"] != "skipped":
               jobs["sweep-merge"] = "success" if os.environ["MERGE_RC"] == "0" else "failure"
 
+          required = []
+          if jobs["verify"] != "skipped":
+              required.append("verify/status.json")
+          if jobs["coverage"] != "skipped":
+              required += ["coverage/summary.json", "coverage/lines.txt"]
+          if jobs["wan-baseline"] != "skipped":
+              required += ["wan/results.json", "wan/results.csv", "wan/report.md"]
+          if jobs["quick-sweep"] != "skipped":
+              required += ["quick/sweep.csv", "quick/report.md"]
+          if jobs["sweep"] != "skipped":
+              required += ["sweep/sweep.csv", "sweep/report.md"]
+          if jobs["netns-arena"] != "skipped":
+              required += ["arena/results.json", "arena/report.md"]
+
+          missing = [rel for rel in required if not (root / rel).exists()]
+          if jobs["scale-stress"] != "skipped":
+              if not list((root / "transfers" / "stress").glob("*.json")):
+                  missing.append("transfers/stress/*.json")
+              if not list((root / "transfers" / "transfers").glob("*/report.md")):
+                  missing.append("transfers/transfers/*/report.md")
+
+          jobs["archive-integrity"] = "success" if not missing else "failure"
+
+          baselines = {}
+          for mod in ("wan", "quick", "sweep"):
+              bm = root / mod / "baseline_meta.json"
+              if bm.exists():
+                  baselines[mod] = json.loads(bm.read_text(encoding="utf-8"))
+
           metrics = {}
           vpath = root / "verify" / "status.json"
           if vpath.exists():
@@ -720,8 +889,11 @@ jobs:
               if spath.exists():
                   with spath.open(encoding="utf-8") as f:
                       rows = list(csv.DictReader(f))
-                  passed = sum(1 for r in rows if str(r.get("success", "")).lower() == "true")
-                  metrics[name] = {"passed": passed, "total": len(rows)}
+                  counts = {"PASS": 0, "FAIL": 0, "TIMEOUT": 0, "INVALID": 0}
+                  for r in rows:
+                      st = r.get("status") or ("PASS" if str(r.get("success", "")).lower() == "true" else "FAIL")
+                      counts[st] = counts.get(st, 0) + 1
+                  metrics[name] = {"passed": counts["PASS"], "total": len(rows), "counts": counts}
 
           wpath = root / "wan" / "results.json"
           if wpath.exists():
@@ -732,6 +904,7 @@ jobs:
                       "scenarios": len(results),
                       "ccs": wdata.get("ccs", []),
                       "total_runs": sum(len(v) for v in results.values() if isinstance(v, dict)),
+                      "failed_tasks": len(wdata.get("failed", [])),
                   }
 
           apath = root / "arena" / "results.json"
@@ -743,11 +916,14 @@ jobs:
                   "passed": sum(1 for c in cases if c.get("status") == "PASS"),
                   "skipped": sum(1 for c in cases if c.get("status") == "SKIP"),
                   "failed": sum(1 for c in cases if c.get("status") == "FAIL"),
+                  "timeout": sum(1 for c in cases if c.get("status") == "TIMEOUT"),
+                  "invalid": sum(1 for c in cases if c.get("status") == "INVALID"),
               }
 
           manifest = {
               "commit": os.environ["GITHUB_SHA"],
               "short_sha": os.environ["SHORT_SHA"],
+              "parent_sha": os.environ["PARENT_SHA"],
               "ref": os.environ["GITHUB_REF"],
               "event": os.environ["GITHUB_EVENT_NAME"],
               "run_id": os.environ["GITHUB_RUN_ID"],
@@ -757,12 +933,17 @@ jobs:
               "profile": os.environ["PROFILE"],
               "cc": os.environ["CC"],
               "baseline_ref": os.environ["BASELINE_REF"],
+              "baselines": baselines,
               "jobs": jobs,
+              "archive_missing": missing,
               "metrics": metrics,
           }
           (root / "manifest.json").write_text(
               json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
           )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+              gh_out.write(f"archive_ok={'true' if not missing else 'false'}\n")
+              gh_out.write(f"archive_missing={','.join(missing)}\n")
           PY
 
       - uses: actions/upload-artifact@v4
@@ -787,14 +968,33 @@ jobs:
           parts = []
 
           parts.append(f"# SSCP CI Version Report (`{os.environ['SHORT_SHA']}`)\n")
+          parent_short = (manifest.get("parent_sha") or "")[:7] or "none"
           parts.append(
-              f"- **Commit**: `{manifest['commit']}` | **Ref**: `{manifest['ref']}` | "
-              f"**Scope**: `{manifest['scope']}` | **UTC**: `{manifest['timestamp_utc']}`\n"
+              f"- **Commit**: `{manifest['commit']}` | **Parent**: `{parent_short}` | "
+              f"**Ref**: `{manifest['ref']}` | **Scope**: `{manifest['scope']}` | "
+              f"**UTC**: `{manifest['timestamp_utc']}`\n"
           )
           if os.environ.get("ARCHIVE_URL"):
               parts.append(
                   f"- **Unified Version Archive (90d)**: "
                   f"[Download `sscp-version-{os.environ['SHORT_SHA']}`]({os.environ['ARCHIVE_URL']})\n"
+              )
+
+          if manifest.get("baselines"):
+              parts.append("\n### Baseline Provenance\n")
+              parts.append("| Module | Match | Baseline SHA | Label |")
+              parts.append("|:---|:---:|:---|:---|")
+              for mod, info in manifest["baselines"].items():
+                  bsha = (info.get("baseline_sha") or "")[:7] or "none"
+                  parts.append(
+                      f"| `{mod}` | `{info.get('baseline_match', 'none')}` | "
+                      f"`{bsha}` | `{info.get('baseline_label', '') or '-'}` |"
+                  )
+
+          if manifest.get("archive_missing"):
+              parts.append(
+                  "\n> [!CAUTION]\n> Missing required archive artifacts: `"
+                  + "`, `".join(manifest["archive_missing"]) + "`\n"
               )
 
           badge = {
@@ -887,6 +1087,8 @@ jobs:
           RES_SCALE: ${{ needs.scale-stress.result }}
           RES_ARENA: ${{ needs.netns-arena.result }}
           MERGE_RC: ${{ steps.merge.outputs.merge_rc || '0' }}
+          ARCHIVE_OK: ${{ steps.manifest.outputs.archive_ok || 'false' }}
+          ARCHIVE_MISSING: ${{ steps.manifest.outputs.archive_missing || '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -907,6 +1109,9 @@ jobs:
           check_job "netns-arena" "$RES_ARENA"
           if [ "$RES_SWEEP" != "skipped" ] && [ "$MERGE_RC" != "0" ]; then
             FAILED+=("sweep-merge=rc:${MERGE_RC}")
+          fi
+          if [ "$ARCHIVE_OK" != "true" ]; then
+            FAILED+=("archive-integrity=missing:${ARCHIVE_MISSING}")
           fi
           if [ "${#FAILED[@]}" -gt 0 ]; then
             echo "ERROR: CI failed modules: ${FAILED[*]}"
