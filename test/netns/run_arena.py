@@ -111,20 +111,25 @@ def parse_window_mbps(log_text, t_start_ms, t_end_ms):
     """Compute goodput over the fixed shared [t_start_ms, t_end_ms] denominator.
 
     Returns (mbps, sample_status):
-      - (None, 'missing_samples') when the receiver produced no samples at all.
-      - (0.0, 'zero_delivery') when samples exist but zero bytes arrived in window.
+      - (None, 'missing_samples') when no samples exist inside the measurement window.
+      - (None, 'incomplete_samples') when sampling starts too late or stops early.
+      - (0.0, 'zero_delivery') when samples cover the full window with zero bytes.
       - (mbps, 'ok') otherwise.
     """
     window_s = (t_end_ms - t_start_ms) / 1000.0
     if window_s <= 0.1:
         return None, "invalid_window"
-    pts = [(int(m.group(1)), int(m.group(2))) for m in SAMPLE_RE.finditer(log_text)]
+    pts = sorted((int(m.group(1)), int(m.group(2))) for m in SAMPLE_RE.finditer(log_text))
     if not pts:
         return None, "missing_samples"
+    in_win = [p for p in pts if t_start_ms <= p[0] <= t_end_ms]
+    if not in_win:
+        return None, "missing_samples"
+    # Require sampling to cover both the start and the end of the window (within 1.5 s slack).
+    if pts[0][0] > t_start_ms + 1500 or pts[-1][0] < t_end_ms - 1500:
+        return None, "incomplete_samples"
     before = [p for p in pts if p[0] <= t_start_ms]
     after = [p for p in pts if p[0] <= t_end_ms]
-    if not after:
-        return None, "missing_samples"
     b0 = before[-1][1] if before else 0
     b1 = after[-1][1]
     delta = max(0, b1 - b0)
@@ -166,19 +171,48 @@ def run_case(name, env, flows, duration, warmup, sscp_udp, tcp_bench, caps):
     t_meas_end = t_meas_start + int((duration - warmup) * 1000)
 
     flow_results = []
-    failed = False
+    any_fail = False
+    any_timeout = False
+    any_invalid = False
     any_missing = False
     for f, rx, tx in procs:
-        tx_out, _ = tx.communicate(timeout=duration + 40)
-        rx_out, _ = rx.communicate(timeout=duration + 40)
+        timed_out = False
+        try:
+            tx_out, _ = tx.communicate(timeout=duration + 40)
+        except subprocess.TimeoutExpired:
+            tx.kill()
+            tx_out, _ = tx.communicate()
+            timed_out = True
+        try:
+            rx_out, _ = rx.communicate(timeout=duration + 40)
+        except subprocess.TimeoutExpired:
+            rx.kill()
+            rx_out, _ = rx.communicate()
+            timed_out = True
         mbps, sample_status = parse_window_mbps(rx_out, t_meas_start, t_meas_end)
-        ok = tx.returncode == 0 and rx.returncode == 0 and mbps is not None
-        if not ok:
-            failed = True
+        early_disc = (tx.returncode == 2 or rx.returncode == 2
+                      or '"early_disconnect"' in tx_out or '"early_disconnect"' in rx_out)
+        if timed_out:
+            any_timeout = True
+            flow_status = "TIMEOUT"
+        elif early_disc:
+            any_invalid = True
+            flow_status = "INVALID"
+            sample_status = "early_disconnect"
+            mbps = None
+        elif tx.returncode != 0 or rx.returncode != 0:
+            any_fail = True
+            flow_status = "FAIL"
+        elif mbps is None:
+            any_invalid = True
+            flow_status = "INVALID"
+        else:
+            flow_status = "PASS"
         if mbps is None:
             any_missing = True
         flow_results.append({
             "proto": f["proto"],
+            "status": flow_status,
             "goodput_mbps": mbps,
             "sample_status": sample_status,
             "tx_rc": tx.returncode,
@@ -187,15 +221,23 @@ def run_case(name, env, flows, duration, warmup, sscp_udp, tcp_bench, caps):
     vals = [r["goodput_mbps"] for r in flow_results if r["goodput_mbps"] is not None]
     s = sum(vals)
     s2 = sum(v * v for v in vals)
-    if any_missing or s2 <= 0.0:
+    if any_missing or any_invalid or any_fail or any_timeout or s2 <= 0.0:
         jain = None
     elif len(vals) > 1:
         jain = round((s * s) / (len(vals) * s2), 4)
     else:
         jain = 1.0
+    if any_fail:
+        case_status = "FAIL"
+    elif any_timeout:
+        case_status = "TIMEOUT"
+    elif any_invalid:
+        case_status = "INVALID"
+    else:
+        case_status = "PASS"
     return {
         "name": name,
-        "status": "FAIL" if failed else "PASS",
+        "status": case_status,
         "total_mbps": round(s, 3),
         "jain": jain,
         "flows": flow_results,
@@ -263,8 +305,8 @@ def main():
             j_str = "N/A" if r["jain"] is None else str(r["jain"])
             lines.append(f"| {r['name']} | {r['status']} | {r['total_mbps']} | {j_str} | {pf} |")
     (args.out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    any_fail = any(r["status"] == "FAIL" for r in results)
-    sys.exit(1 if any_fail else 0)
+    any_bad = any(r["status"] in ("FAIL", "TIMEOUT", "INVALID") for r in results)
+    sys.exit(1 if any_bad else 0)
 
 
 if __name__ == "__main__":
