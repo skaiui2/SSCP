@@ -49,6 +49,15 @@ if(SSCP_TEST_TRANSFER)
   else()
     target_link_libraries(test_protocol PRIVATE m)
   endif()
+  add_executable(sscp_virtual_defaults virtual/case_transfer.c virtual/vnet.c common/transfer.c ${SSCP_DATASTRUCT})
+  target_compile_definitions(sscp_virtual_defaults PRIVATE SSCP_TICK_SCALE=${SSCP_TEST_TICK_SCALE}U)
+  target_include_directories(sscp_virtual_defaults PRIVATE .. ../lib/include)
+  if(WIN32)
+    target_include_directories(sscp_virtual_defaults PRIVATE virtual/compat)
+    target_link_libraries(sscp_virtual_defaults PRIVATE ws2_32)
+  else()
+    target_link_libraries(sscp_virtual_defaults PRIVATE m)
+  endif()
   if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_protocol PRIVATE -UNDEBUG)
   endif()
@@ -103,7 +112,8 @@ if(SSCP_TEST_TRANSFER)
     ${CMAKE_CURRENT_BINARY_DIR}/results/fixed-feedback
     ${CMAKE_CURRENT_BINARY_DIR}/results/multiflow
     ${CMAKE_CURRENT_BINARY_DIR}/results/reorder
-    ${CMAKE_CURRENT_BINARY_DIR}/results/blackout)
+    ${CMAKE_CURRENT_BINARY_DIR}/results/blackout
+    ${CMAKE_CURRENT_BINARY_DIR}/results/defaults)
   add_test(NAME transfer_smoke COMMAND sscp_virtual --bytes 8388625)
   set_tests_properties(transfer_smoke PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/smoke LABELS virtual)
@@ -131,4 +141,7 @@ if(SSCP_TEST_TRANSFER)
   add_test(NAME transfer_blackout COMMAND sscp_virtual --bytes 2097152 --cc 0 --mbps 100 --delay-ms 25 --blackout-start-ms 500 --blackout-ms 1000)
   set_tests_properties(transfer_blackout PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/blackout LABELS virtual)
+  add_test(NAME transfer_defaults COMMAND sscp_virtual_defaults --bytes 4194304 --cc 0 --mbps 100 --delay-ms 25 --loss-ppm 5000 --seed 7)
+  set_tests_properties(transfer_defaults PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/defaults LABELS virtual)
 endif()
