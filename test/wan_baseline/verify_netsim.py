@@ -275,7 +275,34 @@ def main():
         check("T8", "Real v2 Traces (R43 split, R44 i.i.d., R08 CTMC-GE)", t8_ok,
               f"R43 dn/up={kv_r43['dn_loss']*100:.2f}%/{kv_r43['up_loss']*100:.2f}%, R44@1ms={r44_1ms*100:.1f}%, R08@1ms={r08_1ms*100:.1f}%")
 
-        print(f"\n[verify_netsim] {8 - failures}/8 PASSED")
+        # T9: Outer wan_bench clamps zero-order-hold downward delay steps to preserve per-flow FIFO
+        from run_wan_baseline import build_bench, parse_kv
+        bench_exe = build_bench(work, tick_scale=10)
+        step_trace = work / "t9_zoh_step_v2.csv"
+        trace_lines = ["# v2 synthetic delay-step trace seed=0x12345678\n", "t_ms,dn_ms,up_ms,p_dn,p_up,blk_dn,blk_up\n"]
+        for step in range(40):
+            t_ms = step * 50.0
+            # Alternating 140 ms -> 30 ms delay steps would fabricate reordering without per-flow FIFO clamp
+            dn_d = 140.0 if (step % 2 == 0) else 30.0
+            trace_lines.append(f"{t_ms:.1f},{dn_d:.1f},40.0,0.0,0.0,0,0\n")
+        step_trace.write_text("".join(trace_lines), encoding="utf-8")
+        t9_res = subprocess.run(
+            [str(bench_exe), "single", str(step_trace), "3", "50", "aimd"],
+            capture_output=True, text=True, check=True,
+        )
+        t9_kv = {}
+        for line in t9_res.stdout.splitlines():
+            if line.startswith("RESULT "):
+                t9_kv = parse_kv(line)
+                break
+        t9_clamped = int(t9_kv.get("fifo_clamped", 0))
+        t9_gp = float(t9_kv.get("goodput_mbps", 0.0))
+        t9_qdrops = int(t9_kv.get("qdrops", 0))
+        check("T9", "Outer wan_bench Per-Flow FIFO Clamps ZOH Delay Steps",
+              t9_clamped > 0 and t9_gp > 0.0 and t9_qdrops == 0,
+              f"fifo_clamped={t9_clamped}, aimd_goodput={t9_gp:.2f}M, qdrops={t9_qdrops}")
+
+        print(f"\n[verify_netsim] {9 - failures}/9 PASSED")
         return 1 if failures else 0
     finally:
         if tmp_ctx is not None:

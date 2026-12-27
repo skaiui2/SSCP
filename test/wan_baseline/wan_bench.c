@@ -45,7 +45,15 @@ static struct pkt_ev *g_pool = NULL, *g_free_head = NULL;
 static struct pkt_ev *g_wheel_head[WHEEL_SIZE], *g_wheel_tail[WHEEL_SIZE];
 
 static struct netsim_link g_link;
+/*
+ * Per-flow FIFO delivery horizon: netsim_lookup_slot() uses zero-order hold
+ * over sparse trace samples, so downward delay steps across slot boundaries
+ * violate dD/dt >= -1 and fabricate unphysical single-path reordering.
+ * Keeping netsim's cross-flow enforce_fifo_order=0 while clamping per-(dir,fid)
+ * here preserves single-path FIFO causality without coupling independent flows.
+ */
 static uint64_t g_last_deliv[2][MAX_F];
+static uint64_t g_fifo_clamped;
 
 static void pool_reset(void) {
     memset(g_wheel_head, 0, sizeof(g_wheel_head));
@@ -56,6 +64,7 @@ static void pool_reset(void) {
         g_free_head = &g_pool[i];
     }
     memset(g_last_deliv, 0, sizeof(g_last_deliv));
+    g_fifo_clamped = 0;
 }
 
 struct ep { int dir; int fid; };
@@ -74,7 +83,10 @@ static int link_send(void *user, const void *buf, size_t len) {
 
     uint64_t deliv = (uint64_t)(deliv_ms * (double)SSCP_TICK_SCALE + 0.5);
     if (deliv <= g_now_tick) deliv = g_now_tick + 1;
-    if (deliv < g_last_deliv[dir][fid]) deliv = g_last_deliv[dir][fid];
+    if (deliv < g_last_deliv[dir][fid]) {
+        deliv = g_last_deliv[dir][fid];
+        ++g_fifo_clamped;
+    }
     g_last_deliv[dir][fid] = deliv;
 
     struct pkt_ev *ev = g_free_head;
@@ -214,8 +226,10 @@ static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, int staggere
     double wire = tot_all ? (double)g_link.ch[0].tx_bytes / (double)tot_all : 0.0;
     double jain = (nflows > 1 && sum_r2 > 1e-12) ? (sum_r * sum_r) / ((double)nflows * sum_r2) : 1.0;
 
-    printf("RESULT goodput_mbps=%.2f q50_ms=%.2f q95_ms=%.2f wire_amp=%.3f jain=%.4f min_flow_mbps=%.2f qdrops=%llu\n",
-           mbps, q50, q95, wire, jain, (nflows > 1 ? min_r : mbps), (unsigned long long)g_link.ch[0].q_drops);
+    printf("RESULT goodput_mbps=%.2f q50_ms=%.2f q95_ms=%.2f wire_amp=%.3f jain=%.4f min_flow_mbps=%.2f qdrops=%llu fifo_clamped=%llu\n",
+           mbps, q50, q95, wire, jain, (nflows > 1 ? min_r : mbps),
+           (unsigned long long)g_link.ch[0].q_drops,
+           (unsigned long long)g_fifo_clamped);
     return 0;
 }
 

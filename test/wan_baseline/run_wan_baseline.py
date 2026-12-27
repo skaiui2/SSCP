@@ -190,11 +190,23 @@ def _agg_metrics(res_map: dict, cc: str) -> dict:
     }
 
 
-def render_markdown(results: dict, ccs: list, baseline: Optional[dict], base_label: str, rev: str):
+def render_markdown(results: dict, ccs: list, baseline: Optional[dict], base_label: str, rev: str, failed_tasks=None):
+    failed_tasks = failed_tasks or []
     lines = [
         f'## Real-WAN Dataset Benchmark (`commit {rev}`, tuning-free Form B `prob`)',
         '',
     ]
+    if failed_tasks:
+        lines += [
+            f'> [!CAUTION]\n> {len(failed_tasks)} scenario run(s) failed; partial results are preserved below.',
+            '',
+            '| Scenario | CC | Error |',
+            '|:---|:---|:---|',
+        ]
+        for ft in failed_tasks:
+            err = str(ft['error']).replace('\n', ' ').replace('|', '/')
+            lines.append(f"| **{ft['scenario']}** | `{ft['cc']}` | `{err}` |")
+        lines.append('')
     if baseline:
         lines.append(
             f'Baseline comparison against **{base_label}** '
@@ -233,7 +245,10 @@ def render_markdown(results: dict, ccs: list, baseline: Optional[dict], base_lab
         row = [f'**{sid}**', sc['desc']]
         k_m = 'long_mbps' if sc['kind'] == 'mixed' else 'goodput_mbps'
         for cc in ccs:
-            d = results[sid][cc]
+            d = results.get(sid, {}).get(cc)
+            if not d:
+                row.append('`FAIL`')
+                continue
             delta = ''
             if baseline:
                 prev = baseline.get('results', {}).get(sid, {}).get(cc)
@@ -248,7 +263,7 @@ def render_markdown(results: dict, ccs: list, baseline: Optional[dict], base_lab
                             if cc == ccs[0]:
                                 primary_regressions.append(msg)
                     else:
-                        delta = f' ({p_val:.1f}→{c_val:.1f}M)'
+                        delta = f' ({p_val:.1f}->{c_val:.1f}M)'
                 else:
                     delta = ' (new)'
 
@@ -290,29 +305,41 @@ def main():
     tasks = [(sc, cc, build_args(exe, sc, cc)) for sc in SCENARIOS for cc in ccs]
     t1 = time.time()
     results = {}
+    failed_tasks = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        for sid, cc, kv in ex.map(run_job, tasks):
-            results.setdefault(sid, {})[cc] = kv
+        fut_map = {ex.submit(run_job, t): t for t in tasks}
+        for fut in concurrent.futures.as_completed(fut_map):
+            sc, cc, _ = fut_map[fut]
+            try:
+                sid, cc_mode, kv = fut.result()
+                results.setdefault(sid, {})[cc_mode] = kv
+            except Exception as exc:
+                failed_tasks.append({'scenario': sc['id'], 'cc': cc, 'error': str(exc)})
+                print(f'[wan-baseline] ERROR {sc["id"]}/{cc}: {exc}', file=sys.stderr, flush=True)
     elapsed = time.time() - t1
-    print(f'[wan-baseline] Completed {len(tasks)} runs in {elapsed:.1f}s', flush=True)
+    print(f'[wan-baseline] Completed {len(tasks) - len(failed_tasks)}/{len(tasks)} runs in {elapsed:.1f}s ({len(failed_tasks)} failed)', flush=True)
 
     rev = git_rev(sscp_dir)
     payload = {
         'commit': rev,
         'ccs': ccs,
         'results': results,
+        'failed': failed_tasks,
     }
     (out_dir / 'results.json').write_text(json.dumps(payload, indent=2), encoding='utf-8')
 
     with open(out_dir / 'results.csv', 'w', newline='', encoding='utf-8') as fp:
         wr = csv.writer(fp)
-        wr.writerow(['scenario', 'cc', 'goodput_mbps', 'q95_ms', 'wire_amp', 'jain', 'fct_p50_ms', 'fct_p95_ms', 'short_comp'])
+        wr.writerow(['scenario', 'cc', 'status', 'goodput_mbps', 'q95_ms', 'wire_amp', 'jain', 'fct_p50_ms', 'fct_p95_ms', 'short_comp'])
         for sc in SCENARIOS:
             sid = sc['id']
             for cc in ccs:
-                d = results[sid][cc]
+                d = results.get(sid, {}).get(cc)
+                if not d:
+                    wr.writerow([sid, cc, 'FAIL', '', '', '', '', '', '', ''])
+                    continue
                 wr.writerow([
-                    sid, cc,
+                    sid, cc, 'PASS',
                     d.get('long_mbps', d.get('goodput_mbps', '')),
                     d.get('q95_ms', ''),
                     d.get('wire_amp', ''),
@@ -326,10 +353,13 @@ def main():
     if args.baseline and Path(args.baseline).exists():
         baseline = json.loads(Path(args.baseline).read_text(encoding='utf-8'))
 
-    md, regs = render_markdown(results, ccs, baseline, args.baseline_label, rev)
+    md, regs = render_markdown(results, ccs, baseline, args.baseline_label, rev, failed_tasks=failed_tasks)
     (out_dir / 'report.md').write_text(md, encoding='utf-8')
     print('\n' + md)
 
+    if failed_tasks:
+        print(f'[wan-baseline] FAIL: {len(failed_tasks)} task(s) failed', file=sys.stderr)
+        return 1
     if args.strict_gate and regs:
         print(f'[wan-baseline] FAIL: {len(regs)} regression(s) exceeded -15% threshold', file=sys.stderr)
         return 1
