@@ -194,6 +194,9 @@ int main(int argc, char **argv)
     uint32_t reorder_ppm = 0, reorder_delay_ms = 0;
     uint32_t policer_burst = 0, blackout_start_ms = 0, blackout_ms = 0;
     const char *trace_dir = NULL;
+    const char *record_path = NULL;
+    const char *replay_path = NULL;
+    FILE *rec_fp = NULL;
     int cc = SSCP_CC_AIMD;
     int cc_list[MAX_FLOWS];
     int cc_list_len = 0;
@@ -215,6 +218,14 @@ int main(int argc, char **argv)
         if (i + 1 >= argc) return 2;
         if (!strcmp(argv[i], "--trace-dir")) {
             trace_dir = argv[i + 1];
+            continue;
+        }
+        if (!strcmp(argv[i], "--record-events")) {
+            record_path = argv[i + 1];
+            continue;
+        }
+        if (!strcmp(argv[i], "--replay-events")) {
+            replay_path = argv[i + 1];
             continue;
         }
         if (!strcmp(argv[i], "--cc-list")) {
@@ -291,6 +302,11 @@ int main(int argc, char **argv)
     if (blackout_ms)
         vnet_blackout(blackout_start_ms, blackout_ms);
     vnet_observe(observe);
+    if (record_path) {
+        rec_fp = fopen(record_path, "wb");
+        if (!rec_fp) return 2;
+        vnet_record(rec_fp);
+    }
 
     if (sscp_init((size_t)flows * 4U + 16U)) return 2;
     for (f = 0; f < flows; ++f) {
@@ -298,7 +314,9 @@ int main(int argc, char **argv)
         int fd_b = f * 2 + 2;
         uint64_t target = seconds ? (UINT64_MAX / 2ULL) : total;
         ep_a[f].direction = 0;
+        ep_a[f].fid = (uint32_t)f;
         ep_b[f].direction = 1;
+        ep_b[f].fid = (uint32_t)f;
         ta[f].send = vnet_send; ta[f].user = &ep_a[f];
         tb[f].send = vnet_send; tb[f].user = &ep_b[f];
         if (transfer_init(&b[f], &tb[f], fd_b, fd_a, 0, target, cc_list[f]) ||
@@ -328,7 +346,26 @@ int main(int argc, char **argv)
            flows, total, seconds, rate ? "serialized link" : "fixed delay without serialization",
            rate, delay, loss, seed);
 
-    {
+    if (replay_path) {
+        FILE *rfp = fopen(replay_path, "rb");
+        int rr = 0;
+        if (!rfp) {
+            aborted = 1;
+        } else {
+            while ((rr = vnet_replay_step(rfp)) > 0) {
+                steps = sscp_now_time();
+                for (f = 0; f < flows; ++f) {
+                    if (transfer_step(&a[f]) || transfer_step(&b[f])) { aborted = 1; break; }
+                }
+                if (aborted) break;
+            }
+            fclose(rfp);
+            if (rr < 0) aborted = 1;
+        }
+        steps = sscp_now_time();
+        if (!aborted && sequence_ok)
+            ok = 1;
+    } else {
         uint64_t events = 0;
         while (steps < max_steps) {
             uint64_t target = max_steps;
@@ -461,7 +498,20 @@ int main(int argc, char **argv)
 
     printf("%s: flows=%d received=%" PRIu64 " virtual_ms=%.3f jain=%.4f wire=%.3fx dropped=%" PRIu64 "\n",
            ok ? "PASS" : "FAIL", flows, sum_recv, (double)steps / SSCP_TICK_SCALE, jain, wire_amp, vnet_dropped);
+    if (!ok) {
+        FILE *repro = fopen("fail.repro", "w");
+        if (repro) {
+            fprintf(repro, "tick_scale=%u mtu=%u cwnd_win_max=%u\n",
+                    (unsigned)SSCP_TICK_SCALE, (unsigned)MTU, (unsigned)CWND_WIN_MAX);
+            fprintf(repro, "cmd=");
+            for (i = 0; i < argc; ++i)
+                fprintf(repro, "%s%s", i ? " " : "", argv[i]);
+            fprintf(repro, "\n");
+            fclose(repro);
+        }
+    }
     fclose(summary);
+    if (rec_fp) fclose(rec_fp);
     if (g_pkt_csv) fclose(g_pkt_csv);
     if (g_state_csv) fclose(g_state_csv);
     if (g_deliv_csv) fclose(g_deliv_csv);

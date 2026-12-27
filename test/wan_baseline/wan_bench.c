@@ -1,11 +1,8 @@
 /*
- * wan_bench.c — Portable Real-WAN Trace & Torture Benchmark Harness for SSCP CI
- *
- * Directly #includes ../../sscp.c so it works identically on main and feature
- * branches across Linux (gcc/clang) and Windows (MinGW).
+ * wan_bench.c — Real-WAN Trace & Torture Benchmark Harness on unified test/sim/vnet
  *
  * Modes:
- *   single    <trace_csv> <dur_s> <cap_mbps> <cc:prob|cubic|aimd>
+ *   single    <trace_csv> <dur_s> <cap_mbps> <cc:prob|cubic|aimd> [--hard-slot]
  *   policer   <nflows> <dur_s> <cap_mbps> <rtt_ms> <burst_kb> <cc>
  *   shallow   <nflows> <dur_s> <cap_mbps> <rtt_ms> <maxq_ms> <cc>
  *   mixed     <trace_csv> <dur_s> <cap_mbps> <cc>
@@ -18,421 +15,576 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #endif
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
 #include <string.h>
-#include <math.h>
 
 #include "sscp.h"
-#include "netsim.h"
-
-static uint64_t g_now_tick = 0;
-uint64_t sscp_now_time(void) { return g_now_tick; }
+#include "vnet.h"
 
 #define SSCP_CORE_INCLUDED
 #include "sscp.c"
 
-enum { MAX_F = 128, WHEEL_SIZE = 65536, WHEEL_MASK = 65535, POOL_CAP = 65536 };
+#define WAN_WIRE_OVERHEAD 42U
+#define WAN_MAX_FLOWS     32
+#define WAN_MIX_LONG      8
+#define WAN_MIX_SHORT     50
+#define WAN_SHORT_BYTES   (256U * 1024U)
+#define WAN_NS_PER_TICK   (1000000ULL / (uint64_t)SSCP_TICK_SCALE)
 
-struct pkt_ev {
-    struct pkt_ev *next;
-    size_t len;
-    uint8_t data[MTU + 64];
-};
-
-static struct pkt_ev *g_pool = NULL, *g_free_head = NULL;
-static struct pkt_ev *g_wheel_head[WHEEL_SIZE], *g_wheel_tail[WHEEL_SIZE];
-
-static struct netsim_link g_link;
-/*
- * Per-flow FIFO delivery horizon: netsim_lookup_slot() uses zero-order hold
- * over sparse trace samples, so downward delay steps across slot boundaries
- * violate dD/dt >= -1 and fabricate unphysical single-path reordering.
- * Keeping netsim's cross-flow enforce_fifo_order=0 while clamping per-(dir,fid)
- * here preserves single-path FIFO causality without coupling independent flows.
- */
-static uint64_t g_last_deliv[2][MAX_F];
-static uint64_t g_fifo_clamped;
-
-static void pool_reset(void) {
-    memset(g_wheel_head, 0, sizeof(g_wheel_head));
-    memset(g_wheel_tail, 0, sizeof(g_wheel_tail));
-    g_free_head = NULL;
-    for (int i = POOL_CAP - 1; i >= 0; --i) {
-        g_pool[i].next = g_free_head;
-        g_free_head = &g_pool[i];
-    }
-    memset(g_last_deliv, 0, sizeof(g_last_deliv));
-    g_fifo_clamped = 0;
+static uint64_t ms_to_ns_u64(double ms)
+{
+    if (ms <= 0.0)
+        return 0ULL;
+    return (uint64_t)(ms * 1000000.0 + 0.5);
 }
 
-struct ep { int dir; int fid; };
+static int cmp_dbl(const void *a, const void *b)
+{
+    double x;
+    double y;
 
-static int link_send(void *user, const void *buf, size_t len) {
-    struct ep *e = (struct ep *)user;
-    int dir = e->dir;
-    int fid = e->fid & (MAX_F - 1);
-    double now = (double)g_now_tick / (double)SSCP_TICK_SCALE;
-    double wire_len = (double)len + 42.0;
-    double deliv_ms = 0.0, q_ms = 0.0;
-    int reason = 0;
-
-    if (!netsim_transmit(&g_link, dir, now, wire_len, &deliv_ms, &q_ms, &reason))
-        return (int)len;
-
-    uint64_t deliv = (uint64_t)(deliv_ms * (double)SSCP_TICK_SCALE + 0.5);
-    if (deliv <= g_now_tick) deliv = g_now_tick + 1;
-    if (deliv < g_last_deliv[dir][fid]) {
-        deliv = g_last_deliv[dir][fid];
-        ++g_fifo_clamped;
-    }
-    g_last_deliv[dir][fid] = deliv;
-
-    struct pkt_ev *ev = g_free_head;
-    if (!ev || len > sizeof(ev->data)) return (int)len;
-    g_free_head = ev->next;
-    ev->next = NULL;
-    ev->len = len;
-    memcpy(ev->data, buf, len);
-    uint32_t slot = (uint32_t)deliv & WHEEL_MASK;
-    if (!g_wheel_head[slot]) g_wheel_head[slot] = g_wheel_tail[slot] = ev;
-    else { g_wheel_tail[slot]->next = ev; g_wheel_tail[slot] = ev; }
-    return (int)len;
-}
-
-static int cmp_dbl(const void *a, const void *b) {
-    double x = *(const double *)a, y = *(const double *)b;
+    x = *(const double *)a;
+    y = *(const double *)b;
     return (x > y) - (x < y);
 }
 
-static enum sscp_cc_id parse_cc(const char *s) {
-    if (strcmp(s, "cubic") == 0) return SSCP_CC_CUBIC;
-    if (strcmp(s, "aimd") == 0) return SSCP_CC_AIMD;
+static enum sscp_cc_id parse_cc(const char *s)
+{
+    if (strcmp(s, "cubic") == 0)
+        return SSCP_CC_CUBIC;
+    if (strcmp(s, "aimd") == 0)
+        return SSCP_CC_AIMD;
     return SSCP_CC_PROB;
 }
 
-static void pump_wheel(uint64_t t) {
-    uint32_t slot = (uint32_t)t & WHEEL_MASK;
-    struct pkt_ev *ev = g_wheel_head[slot];
-    g_wheel_head[slot] = g_wheel_tail[slot] = NULL;
-    while (ev) {
-        struct pkt_ev *nxt = ev->next;
-        sscp_input(NULL, ev->data, ev->len);
-        ev->next = g_free_head;
-        g_free_head = ev;
-        ev = nxt;
-    }
-    sscp_timer_process();
+static uint64_t next_timer_or(uint64_t limit)
+{
+    uint64_t exp;
+
+    if (!sscp_timer_tree.first_node)
+        return limit;
+    exp = container_of(sscp_timer_tree.first_node, struct sscp_timer, node)->expire;
+    if (exp < limit)
+        return exp;
+    return limit;
 }
 
-static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, int staggered) {
-    if (nflows > 32) nflows = 32;
-    sscp_init(128);
+static double sample_fwd_q_ms(uint64_t t)
+{
+    struct netlink_ch *ch0;
+    uint64_t now_ns;
 
-    static struct ep ep_tx[32], ep_rx[32];
-    static struct sscp_transport_class tr_tx[32], tr_rx[32];
-    int sid_tx[32], sid_rx[32], started[32];
-    uint64_t starts[32];
-    uint64_t rx_all[32], rx_ss[32];
-    uint64_t tpm = (uint64_t)SSCP_TICK_SCALE;
-    uint64_t tps = 1000ULL * tpm;
+    ch0 = vnet_channel(0);
+    now_ns = t * WAN_NS_PER_TICK;
+    if (ch0->bn_mode == NETLINK_BN_FIFO && ch0->next_tx_free_ns > now_ns)
+        return (double)(ch0->next_tx_free_ns - now_ns) * 1e-6;
+    return 0.0;
+}
+
+static void feed_long_flow(struct sscp_stream *st, struct sscp_stream *sr,
+                           int sid_tx, int sid_rx, uint8_t *sbuf, size_t slen,
+                           uint8_t *rbuf, size_t rlen, uint64_t t, uint64_t m_after,
+                           uint64_t *rx_all, uint64_t *rx_ss)
+{
+    int k;
+
+    if (st && st->state == SSCP_ESTABLISHED) {
+        for (k = 0; k < 16; ++k) {
+            if (st->snd_seq_q - st->snd_nxt >= 6U * 1024U * 1024U)
+                break;
+            if (sscp_send(sid_tx, sbuf, slen) != 0)
+                break;
+        }
+    }
+    if (sr && sr->state == SSCP_ESTABLISHED) {
+        for (k = 0; k < 16; ++k) {
+            int n;
+
+            n = sscp_recv(sid_rx, rbuf, rlen);
+            if (n <= 0)
+                break;
+            *rx_all += (uint64_t)n;
+            if (t >= m_after)
+                *rx_ss += (uint64_t)n;
+        }
+    }
+}
+
+static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, int staggered)
+{
+    static struct vnet_endpoint ep_tx[WAN_MAX_FLOWS];
+    static struct vnet_endpoint ep_rx[WAN_MAX_FLOWS];
+    static struct sscp_transport_class tr_tx[WAN_MAX_FLOWS];
+    static struct sscp_transport_class tr_rx[WAN_MAX_FLOWS];
+    static uint8_t sbuf[4096];
+    static uint8_t rbuf[16384];
+    struct sscp_stream *st[WAN_MAX_FLOWS];
+    struct sscp_stream *sr[WAN_MAX_FLOWS];
+    int sid_tx[WAN_MAX_FLOWS];
+    int sid_rx[WAN_MAX_FLOWS];
+    int started[WAN_MAX_FLOWS];
+    uint64_t starts[WAN_MAX_FLOWS];
+    uint64_t rx_all[WAN_MAX_FLOWS];
+    uint64_t rx_ss[WAN_MAX_FLOWS];
+    uint64_t tpm;
+    uint64_t tps;
+    uint64_t dur_ticks;
+    uint64_t m_after;
+    uint64_t sample_step;
+    uint64_t next_sample;
+    uint64_t t;
+    double *qs;
+    size_t nq;
+    double q50;
+    double q95;
+    uint64_t tot_all;
+    uint64_t tot_ss;
+    double sum_r;
+    double sum_r2;
+    double min_r;
+    double ss_s;
+    double mbps;
+    double wire;
+    double jain;
+    struct netlink_ch *ch0;
+    struct netlink_ch *ch1;
+    int i;
+
+    if (nflows > WAN_MAX_FLOWS)
+        nflows = WAN_MAX_FLOWS;
+    sscp_init(128);
+    memset(st, 0, sizeof(st));
+    memset(sr, 0, sizeof(sr));
     memset(started, 0, sizeof(started));
     memset(rx_all, 0, sizeof(rx_all));
     memset(rx_ss, 0, sizeof(rx_ss));
-
-    for (int i = 0; i < nflows; ++i) {
-        ep_tx[i].dir = 0; ep_tx[i].fid = i;
-        ep_rx[i].dir = 1; ep_rx[i].fid = i;
-        memset(&tr_tx[i], 0, sizeof(tr_tx[i]));
-        memset(&tr_rx[i], 0, sizeof(tr_rx[i]));
-        tr_tx[i].send = link_send; tr_tx[i].user = &ep_tx[i];
-        tr_rx[i].send = link_send; tr_rx[i].user = &ep_rx[i];
-        sid_tx[i] = 100 + i * 2;
-        sid_rx[i] = 101 + i * 2;
-        starts[i] = staggered ? ((uint64_t)(i / (nflows >= 4 ? (nflows / 4) : 1)) * 15000ULL * tpm) : 0U;
-    }
-
-    static uint8_t sbuf[4096], rbuf[16384];
     memset(sbuf, 0x5A, sizeof(sbuf));
 
-    uint64_t dur_ticks = (uint64_t)(dur_s * (double)tps);
-    uint64_t m_after = staggered ? (55000ULL * tpm) : ((dur_ticks > 15000ULL * tpm) ? (5000ULL * tpm) : 0ULL);
-    if (m_after >= dur_ticks) m_after = dur_ticks / 2;
+    tpm = (uint64_t)SSCP_TICK_SCALE;
+    tps = 1000ULL * tpm;
+    for (i = 0; i < nflows; ++i) {
+        int grp;
 
-    double *qs = (double *)malloc((size_t)(dur_s * 100.0 + 32.0) * sizeof(double));
-    size_t nq = 0;
+        ep_tx[i] = (struct vnet_endpoint) { .direction = 0U, .fid = (uint32_t)i };
+        ep_rx[i] = (struct vnet_endpoint) { .direction = 1U, .fid = (uint32_t)i };
+        memset(&tr_tx[i], 0, sizeof(tr_tx[i]));
+        memset(&tr_rx[i], 0, sizeof(tr_rx[i]));
+        tr_tx[i].send = vnet_send;
+        tr_tx[i].user = &ep_tx[i];
+        tr_rx[i].send = vnet_send;
+        tr_rx[i].user = &ep_rx[i];
+        sid_tx[i] = 100 + i * 2;
+        sid_rx[i] = 101 + i * 2;
+        grp = (nflows >= 4) ? (nflows / 4) : 1;
+        starts[i] = staggered ? ((uint64_t)(i / grp) * 15000ULL * tpm) : 0ULL;
+    }
 
-    for (uint64_t t = 0; t < dur_ticks; ++t) {
-        g_now_tick = (uint64_t)t;
-        for (int i = 0; i < nflows; ++i) {
+    dur_ticks = (uint64_t)(dur_s * (double)tps);
+    if (staggered)
+        m_after = 55000ULL * tpm;
+    else if (dur_ticks > 15000ULL * tpm)
+        m_after = 5000ULL * tpm;
+    else
+        m_after = 0ULL;
+    if (m_after >= dur_ticks)
+        m_after = dur_ticks / 2ULL;
+
+    sample_step = 10ULL * tpm;
+    next_sample = m_after;
+    qs = (double *)malloc((size_t)(dur_s * 100.0 + 32.0) * sizeof(*qs));
+    nq = 0U;
+    t = 0ULL;
+
+    for (;;) {
+        uint64_t target;
+
+        for (i = 0; i < nflows; ++i) {
             if (!started[i] && t >= starts[i]) {
-                sscp_stream_alloc(&tr_tx[i], sid_tx[i], sid_rx[i]);
-                sscp_stream_alloc(&tr_rx[i], sid_rx[i], sid_tx[i]);
+                st[i] = sscp_stream_alloc(&tr_tx[i], sid_tx[i], sid_rx[i]);
+                sr[i] = sscp_stream_alloc(&tr_rx[i], sid_rx[i], sid_tx[i]);
                 sscp_set_cc(sid_tx[i], cc);
                 sscp_set_cc(sid_rx[i], SSCP_CC_AIMD);
                 sscp_connect(sid_tx[i], 0, NULL, 0);
                 started[i] = 1;
             }
-        }
-        pump_wheel((uint64_t)t);
-        for (int i = 0; i < nflows; ++i) {
-            if (!started[i]) continue;
-            struct sscp_stream *st = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)sid_tx[i]);
-            if (st && st->state == SSCP_ESTABLISHED) {
-                for (int k = 0; k < 16; ++k) {
-                    if (st->snd_seq_q - st->snd_nxt >= 6 * 1024 * 1024) break;
-                    if (sscp_send(sid_tx[i], sbuf, sizeof(sbuf)) != 0) break;
-                }
-            }
-            struct sscp_stream *sr = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)sid_rx[i]);
-            if (sr && sr->state == SSCP_ESTABLISHED) {
-                for (int k = 0; k < 16; ++k) {
-                    int n = sscp_recv(sid_rx[i], rbuf, sizeof(rbuf));
-                    if (n <= 0) break;
-                    rx_all[i] += (uint64_t)n;
-                    if (t >= m_after) rx_ss[i] += (uint64_t)n;
-                }
+            if (started[i]) {
+                feed_long_flow(st[i], sr[i], sid_tx[i], sid_rx[i],
+                               sbuf, sizeof(sbuf), rbuf, sizeof(rbuf),
+                               t, m_after, &rx_all[i], &rx_ss[i]);
             }
         }
-        if ((t % (10ULL * tpm)) == 0ULL && t >= m_after) {
-            double now_ms = (double)t / (double)tpm;
-            double qn = (g_link.ch[0].bn_mode == NETSIM_BN_FIFO && g_link.ch[0].next_tx_ms > now_ms)
-                            ? (g_link.ch[0].next_tx_ms - now_ms) : 0.0;
-            qs[nq++] = qn;
+        while (next_sample <= t && next_sample < dur_ticks) {
+            qs[nq++] = sample_fwd_q_ms(next_sample);
+            next_sample += sample_step;
         }
+        if (t >= dur_ticks)
+            break;
+
+        target = dur_ticks;
+        if (next_sample < target)
+            target = next_sample;
+        for (i = 0; i < nflows; ++i) {
+            if (!started[i] && starts[i] < target)
+                target = starts[i];
+        }
+        target = next_timer_or(target);
+        vnet_step_to(target);
+        t = sscp_now_time();
     }
 
-    qsort(qs, nq, sizeof(double), cmp_dbl);
-    double q50 = nq ? qs[nq / 2] : 0.0;
-    double q95 = nq ? qs[(size_t)(nq * 0.95)] : 0.0;
+    qsort(qs, nq, sizeof(*qs), cmp_dbl);
+    q50 = nq ? qs[nq / 2U] : 0.0;
+    q95 = nq ? qs[(size_t)((double)nq * 0.95)] : 0.0;
     free(qs);
 
-    uint64_t tot_all = 0, tot_ss = 0;
-    double sum_r = 0.0, sum_r2 = 0.0, min_r = 1e9;
-    double ss_s = (double)(dur_ticks - m_after) / (double)tps;
-    for (int i = 0; i < nflows; ++i) {
+    tot_all = 0ULL;
+    tot_ss = 0ULL;
+    sum_r = 0.0;
+    sum_r2 = 0.0;
+    min_r = 1e9;
+    ss_s = (double)(dur_ticks - m_after) / (double)tps;
+    for (i = 0; i < nflows; ++i) {
+        double r;
+
         tot_all += rx_all[i];
         tot_ss += rx_ss[i];
-        double r = (double)rx_ss[i] * 8.0 / (ss_s * 1e6);
-        sum_r += r; sum_r2 += r * r;
-        if (r < min_r) min_r = r;
-        struct sscp_stream *st = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)sid_tx[i]);
-        struct sscp_stream *sr = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)sid_rx[i]);
-        if (st) sscp_stream_free(st);
-        if (sr) sscp_stream_free(sr);
+        r = (double)rx_ss[i] * 8.0 / (ss_s * 1e6);
+        sum_r += r;
+        sum_r2 += r * r;
+        if (r < min_r)
+            min_r = r;
+        if (st[i])
+            sscp_stream_free(st[i]);
+        if (sr[i])
+            sscp_stream_free(sr[i]);
     }
-    double mbps = (double)tot_ss * 8.0 / (ss_s * 1e6);
-    double wire = tot_all ? (double)g_link.ch[0].tx_bytes / (double)tot_all : 0.0;
-    double jain = (nflows > 1 && sum_r2 > 1e-12) ? (sum_r * sum_r) / ((double)nflows * sum_r2) : 1.0;
+
+    ch0 = vnet_channel(0);
+    ch1 = vnet_channel(1);
+    mbps = (double)tot_ss * 8.0 / (ss_s * 1e6);
+    wire = tot_all ? ((double)ch0->tx_bytes / (double)tot_all) : 0.0;
+    jain = (nflows > 1 && sum_r2 > 1e-12) ? ((sum_r * sum_r) / ((double)nflows * sum_r2)) : 1.0;
 
     printf("RESULT goodput_mbps=%.2f q50_ms=%.2f q95_ms=%.2f wire_amp=%.3f jain=%.4f min_flow_mbps=%.2f qdrops=%llu fifo_clamped=%llu\n",
            mbps, q50, q95, wire, jain, (nflows > 1 ? min_r : mbps),
-           (unsigned long long)g_link.ch[0].q_drops,
-           (unsigned long long)g_fifo_clamped);
+           (unsigned long long)ch0->q_drops,
+           (unsigned long long)(ch0->fifo_clamped + ch1->fifo_clamped));
     return 0;
 }
 
-static int run_mixed(double dur_s, enum sscp_cc_id cc) {
-    const int NL = 8, NS = 50;
-    const uint32_t SHORT_BYTES = 256U * 1024U;
-    sscp_init(160);
+static int run_mixed(double dur_s, enum sscp_cc_id cc)
+{
+    static struct vnet_endpoint ep_ltx[WAN_MIX_LONG];
+    static struct vnet_endpoint ep_lrx[WAN_MIX_LONG];
+    static struct vnet_endpoint ep_stx[WAN_MIX_SHORT];
+    static struct vnet_endpoint ep_srx[WAN_MIX_SHORT];
+    static struct sscp_transport_class tr_ltx[WAN_MIX_LONG];
+    static struct sscp_transport_class tr_lrx[WAN_MIX_LONG];
+    static struct sscp_transport_class tr_stx[WAN_MIX_SHORT];
+    static struct sscp_transport_class tr_srx[WAN_MIX_SHORT];
+    static uint8_t sbuf[4096];
+    static uint8_t rbuf[16384];
+    struct sscp_stream *lst[WAN_MIX_LONG];
+    struct sscp_stream *lsr[WAN_MIX_LONG];
+    struct sscp_stream *sst[WAN_MIX_SHORT];
+    struct sscp_stream *ssr[WAN_MIX_SHORT];
+    uint64_t l_rx[WAN_MIX_LONG];
+    uint64_t l_rx_ss[WAN_MIX_LONG];
+    uint64_t s_start[WAN_MIX_SHORT];
+    uint32_t s_sent[WAN_MIX_SHORT];
+    uint32_t s_recv[WAN_MIX_SHORT];
+    double s_done_ms[WAN_MIX_SHORT];
+    int s_active[WAN_MIX_SHORT];
+    int s_done[WAN_MIX_SHORT];
+    uint64_t tpm;
+    uint64_t tps;
+    uint64_t dur_ticks;
+    uint64_t m_after;
+    uint64_t sample_step;
+    uint64_t next_sample;
+    uint64_t t;
+    double *qs;
+    size_t nq;
+    double q95;
+    double s1;
+    double s2;
+    double min_l;
+    double ss_s;
+    double jain;
+    double fcts[WAN_MIX_SHORT];
+    int nf;
+    double p50;
+    double p95;
+    int i;
+    int j;
 
-    static struct ep ep_ltx[8], ep_lrx[8], ep_stx[50], ep_srx[50];
-    static struct sscp_transport_class tr_ltx[8], tr_lrx[8], tr_stx[50], tr_srx[50];
-    uint64_t l_rx[8], l_rx_ss[8];
+    sscp_init(160);
     memset(l_rx, 0, sizeof(l_rx));
     memset(l_rx_ss, 0, sizeof(l_rx_ss));
-
-    for (int i = 0; i < NL; ++i) {
-        ep_ltx[i].dir = 0; ep_ltx[i].fid = i;
-        ep_lrx[i].dir = 1; ep_lrx[i].fid = i;
-        memset(&tr_ltx[i], 0, sizeof(tr_ltx[i]));
-        memset(&tr_lrx[i], 0, sizeof(tr_lrx[i]));
-        tr_ltx[i].send = link_send; tr_ltx[i].user = &ep_ltx[i];
-        tr_lrx[i].send = link_send; tr_lrx[i].user = &ep_lrx[i];
-        sscp_stream_alloc(&tr_ltx[i], 100 + i * 2, 101 + i * 2);
-        sscp_stream_alloc(&tr_lrx[i], 101 + i * 2, 100 + i * 2);
-        sscp_set_cc(100 + i * 2, cc);
-        sscp_set_cc(101 + i * 2, SSCP_CC_AIMD);
-        sscp_connect(100 + i * 2, 0, NULL, 0);
-    }
-
-    uint64_t tpm = (uint64_t)SSCP_TICK_SCALE;
-    uint64_t tps = 1000ULL * tpm;
-    uint64_t s_start[50];
-    uint32_t s_sent[50], s_recv[50];
-    double s_done_ms[50];
-    int s_active[50], s_done[50];
+    memset(sst, 0, sizeof(sst));
+    memset(ssr, 0, sizeof(ssr));
     memset(s_sent, 0, sizeof(s_sent));
     memset(s_recv, 0, sizeof(s_recv));
     memset(s_done_ms, 0, sizeof(s_done_ms));
     memset(s_active, 0, sizeof(s_active));
     memset(s_done, 0, sizeof(s_done));
-    for (int j = 0; j < NS; ++j) {
-        s_start[j] = (uint64_t)((10000ULL + (uint64_t)j * 2000ULL) * tpm);
-        ep_stx[j].dir = 0; ep_stx[j].fid = NL + j;
-        ep_srx[j].dir = 1; ep_srx[j].fid = NL + j;
-        memset(&tr_stx[j], 0, sizeof(tr_stx[j]));
-        memset(&tr_srx[j], 0, sizeof(tr_srx[j]));
-        tr_stx[j].send = link_send; tr_stx[j].user = &ep_stx[j];
-        tr_srx[j].send = link_send; tr_srx[j].user = &ep_srx[j];
-    }
-
-    static uint8_t sbuf[4096], rbuf[16384];
     memset(sbuf, 0x5A, sizeof(sbuf));
 
-    uint64_t dur_ticks = (uint64_t)(dur_s * (double)tps);
-    uint64_t m_after = 10000ULL * tpm;
-    double *qs = (double *)malloc((size_t)(dur_s * 100.0 + 32.0) * sizeof(double));
-    size_t nq = 0;
+    for (i = 0; i < WAN_MIX_LONG; ++i) {
+        ep_ltx[i] = (struct vnet_endpoint) { .direction = 0U, .fid = (uint32_t)i };
+        ep_lrx[i] = (struct vnet_endpoint) { .direction = 1U, .fid = (uint32_t)i };
+        memset(&tr_ltx[i], 0, sizeof(tr_ltx[i]));
+        memset(&tr_lrx[i], 0, sizeof(tr_lrx[i]));
+        tr_ltx[i].send = vnet_send;
+        tr_ltx[i].user = &ep_ltx[i];
+        tr_lrx[i].send = vnet_send;
+        tr_lrx[i].user = &ep_lrx[i];
+        lst[i] = sscp_stream_alloc(&tr_ltx[i], 100 + i * 2, 101 + i * 2);
+        lsr[i] = sscp_stream_alloc(&tr_lrx[i], 101 + i * 2, 100 + i * 2);
+        sscp_set_cc(100 + i * 2, cc);
+        sscp_set_cc(101 + i * 2, SSCP_CC_AIMD);
+        sscp_connect(100 + i * 2, 0, NULL, 0);
+    }
 
-    for (uint64_t t = 0; t < dur_ticks; ++t) {
-        g_now_tick = (uint64_t)t;
-        for (int j = 0; j < NS; ++j) {
+    tpm = (uint64_t)SSCP_TICK_SCALE;
+    tps = 1000ULL * tpm;
+    for (j = 0; j < WAN_MIX_SHORT; ++j) {
+        s_start[j] = (10000ULL + (uint64_t)j * 2000ULL) * tpm;
+        ep_stx[j] = (struct vnet_endpoint) { .direction = 0U, .fid = (uint32_t)(WAN_MIX_LONG + j) };
+        ep_srx[j] = (struct vnet_endpoint) { .direction = 1U, .fid = (uint32_t)(WAN_MIX_LONG + j) };
+        memset(&tr_stx[j], 0, sizeof(tr_stx[j]));
+        memset(&tr_srx[j], 0, sizeof(tr_srx[j]));
+        tr_stx[j].send = vnet_send;
+        tr_stx[j].user = &ep_stx[j];
+        tr_srx[j].send = vnet_send;
+        tr_srx[j].user = &ep_srx[j];
+    }
+
+    dur_ticks = (uint64_t)(dur_s * (double)tps);
+    m_after = 10000ULL * tpm;
+    sample_step = 10ULL * tpm;
+    next_sample = m_after;
+    qs = (double *)malloc((size_t)(dur_s * 100.0 + 32.0) * sizeof(*qs));
+    nq = 0U;
+    t = 0ULL;
+
+    for (;;) {
+        uint64_t target;
+
+        for (j = 0; j < WAN_MIX_SHORT; ++j) {
             if (!s_active[j] && !s_done[j] && t >= s_start[j]) {
-                int sfd = 300 + j * 2, rfd = 301 + j * 2;
-                sscp_stream_alloc(&tr_stx[j], sfd, rfd);
-                sscp_stream_alloc(&tr_srx[j], rfd, sfd);
+                int sfd;
+                int rfd;
+
+                sfd = 300 + j * 2;
+                rfd = 301 + j * 2;
+                sst[j] = sscp_stream_alloc(&tr_stx[j], sfd, rfd);
+                ssr[j] = sscp_stream_alloc(&tr_srx[j], rfd, sfd);
                 sscp_set_cc(sfd, cc);
                 sscp_set_cc(rfd, SSCP_CC_AIMD);
                 sscp_connect(sfd, 0, NULL, 0);
                 s_active[j] = 1;
             }
         }
-        pump_wheel((uint64_t)t);
-        for (int i = 0; i < NL; ++i) {
-            int sfd = 100 + i * 2, rfd = 101 + i * 2;
-            struct sscp_stream *st = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)sfd);
-            if (st && st->state == SSCP_ESTABLISHED) {
-                for (int k = 0; k < 16; ++k) {
-                    if (st->snd_seq_q - st->snd_nxt >= 6 * 1024 * 1024) break;
-                    if (sscp_send(sfd, sbuf, sizeof(sbuf)) != 0) break;
-                }
-            }
-            struct sscp_stream *sr = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)rfd);
-            if (sr && sr->state == SSCP_ESTABLISHED) {
-                for (int k = 0; k < 16; ++k) {
-                    int n = sscp_recv(rfd, rbuf, sizeof(rbuf));
-                    if (n <= 0) break;
-                    l_rx[i] += (uint64_t)n;
-                    if (t >= m_after) l_rx_ss[i] += (uint64_t)n;
-                }
-            }
+        for (i = 0; i < WAN_MIX_LONG; ++i) {
+            feed_long_flow(lst[i], lsr[i], 100 + i * 2, 101 + i * 2,
+                           sbuf, sizeof(sbuf), rbuf, sizeof(rbuf),
+                           t, m_after, &l_rx[i], &l_rx_ss[i]);
         }
-        for (int j = 0; j < NS; ++j) {
-            if (!s_active[j] || s_done[j]) continue;
-            int sfd = 300 + j * 2, rfd = 301 + j * 2;
-            struct sscp_stream *st = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)sfd);
-            if (st && st->state == SSCP_ESTABLISHED && s_sent[j] < SHORT_BYTES) {
-                for (int k = 0; k < 16 && s_sent[j] < SHORT_BYTES; ++k) {
-                    uint32_t rem = SHORT_BYTES - s_sent[j];
-                    uint32_t ch = rem < sizeof(sbuf) ? rem : (uint32_t)sizeof(sbuf);
-                    if (sscp_send(sfd, sbuf, ch) != 0) break;
-                    s_sent[j] += ch;
+        for (j = 0; j < WAN_MIX_SHORT; ++j) {
+            int sfd;
+            int rfd;
+            int k;
+
+            if (!s_active[j] || s_done[j])
+                continue;
+            sfd = 300 + j * 2;
+            rfd = 301 + j * 2;
+            if (sst[j] && sst[j]->state == SSCP_ESTABLISHED && s_sent[j] < WAN_SHORT_BYTES) {
+                for (k = 0; k < 16 && s_sent[j] < WAN_SHORT_BYTES; ++k) {
+                    uint32_t rem;
+                    uint32_t chunk;
+
+                    rem = WAN_SHORT_BYTES - s_sent[j];
+                    chunk = (rem < sizeof(sbuf)) ? rem : (uint32_t)sizeof(sbuf);
+                    if (sscp_send(sfd, sbuf, chunk) != 0)
+                        break;
+                    s_sent[j] += chunk;
                 }
             }
-            struct sscp_stream *sr = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)rfd);
-            if (sr && sr->state == SSCP_ESTABLISHED) {
-                for (int k = 0; k < 16; ++k) {
-                    int n = sscp_recv(rfd, rbuf, sizeof(rbuf));
-                    if (n <= 0) break;
+            if (ssr[j] && ssr[j]->state == SSCP_ESTABLISHED) {
+                for (k = 0; k < 16; ++k) {
+                    int n;
+
+                    n = sscp_recv(rfd, rbuf, sizeof(rbuf));
+                    if (n <= 0)
+                        break;
                     s_recv[j] += (uint32_t)n;
                 }
-                if (s_recv[j] >= SHORT_BYTES) {
+                if (s_recv[j] >= WAN_SHORT_BYTES) {
                     s_done[j] = 1;
                     s_active[j] = 0;
                     s_done_ms[j] = (double)(t - s_start[j]) / (double)tpm;
-                    struct sscp_stream *ct = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)sfd);
-                    struct sscp_stream *cr = (struct sscp_stream *)hashmap_get(&sscp_stream_map, (void *)(uintptr_t)rfd);
-                    if (ct) sscp_stream_free(ct);
-                    if (cr) sscp_stream_free(cr);
+                    if (sst[j])
+                        sscp_stream_free(sst[j]);
+                    if (ssr[j])
+                        sscp_stream_free(ssr[j]);
+                    sst[j] = NULL;
+                    ssr[j] = NULL;
                 }
             }
         }
-        if ((t % (10ULL * tpm)) == 0ULL && t >= m_after) {
-            double now_ms = (double)t / (double)tpm;
-            double qn = (g_link.ch[0].bn_mode == NETSIM_BN_FIFO && g_link.ch[0].next_tx_ms > now_ms)
-                            ? (g_link.ch[0].next_tx_ms - now_ms) : 0.0;
-            qs[nq++] = qn;
+        while (next_sample <= t && next_sample < dur_ticks) {
+            qs[nq++] = sample_fwd_q_ms(next_sample);
+            next_sample += sample_step;
         }
+        if (t >= dur_ticks)
+            break;
+
+        target = dur_ticks;
+        if (next_sample < target)
+            target = next_sample;
+        for (j = 0; j < WAN_MIX_SHORT; ++j) {
+            if (!s_active[j] && !s_done[j] && s_start[j] < target)
+                target = s_start[j];
+        }
+        target = next_timer_or(target);
+        vnet_step_to(target);
+        t = sscp_now_time();
     }
 
-    qsort(qs, nq, sizeof(double), cmp_dbl);
-    double q95 = nq ? qs[(size_t)(nq * 0.95)] : 0.0;
+    qsort(qs, nq, sizeof(*qs), cmp_dbl);
+    q95 = nq ? qs[(size_t)((double)nq * 0.95)] : 0.0;
     free(qs);
 
-    double s1 = 0.0, s2 = 0.0, min_l = 1e9;
-    double ss_s = (double)(dur_ticks - m_after) / (double)tps;
-    for (int i = 0; i < NL; ++i) {
-        double r = (double)l_rx_ss[i] * 8.0 / (ss_s * 1e6);
-        s1 += r; s2 += r * r;
-        if (r < min_l) min_l = r;
-    }
-    double jain = (s2 > 1e-12) ? (s1 * s1) / ((double)NL * s2) : 0.0;
+    s1 = 0.0;
+    s2 = 0.0;
+    min_l = 1e9;
+    ss_s = (double)(dur_ticks - m_after) / (double)tps;
+    for (i = 0; i < WAN_MIX_LONG; ++i) {
+        double r;
 
-    double fcts[50];
-    int nf = 0;
-    for (int j = 0; j < NS; ++j) if (s_done[j]) fcts[nf++] = s_done_ms[j];
-    qsort(fcts, (size_t)nf, sizeof(double), cmp_dbl);
-    double p50 = nf ? fcts[nf / 2] : 99999.0;
-    double p95 = nf ? fcts[(size_t)(nf * 0.95)] : 99999.0;
+        r = (double)l_rx_ss[i] * 8.0 / (ss_s * 1e6);
+        s1 += r;
+        s2 += r * r;
+        if (r < min_l)
+            min_l = r;
+        if (lst[i])
+            sscp_stream_free(lst[i]);
+        if (lsr[i])
+            sscp_stream_free(lsr[i]);
+    }
+    for (j = 0; j < WAN_MIX_SHORT; ++j) {
+        if (sst[j])
+            sscp_stream_free(sst[j]);
+        if (ssr[j])
+            sscp_stream_free(ssr[j]);
+    }
+
+    jain = (s2 > 1e-12) ? ((s1 * s1) / ((double)WAN_MIX_LONG * s2)) : 0.0;
+    nf = 0;
+    for (j = 0; j < WAN_MIX_SHORT; ++j) {
+        if (s_done[j])
+            fcts[nf++] = s_done_ms[j];
+    }
+    qsort(fcts, (size_t)nf, sizeof(*fcts), cmp_dbl);
+    p50 = nf ? fcts[nf / 2] : 99999.0;
+    p95 = nf ? fcts[(size_t)((double)nf * 0.95)] : 99999.0;
 
     printf("MIXED long_mbps=%.2f long_jain=%.4f min_long_mbps=%.2f short_comp=%d/%d fct_p50_ms=%.0f fct_p95_ms=%.0f q95_ms=%.2f\n",
-           s1, jain, min_l, nf, NS, p50, p95, q95);
+           s1, jain, min_l, nf, WAN_MIX_SHORT, p50, p95, q95);
     return 0;
 }
 
-int main(int argc, char **argv) {
+static void setup_wan_base(double rtt_ms, const struct sim_trace *tr, int hard_slot)
+{
+    struct netlink_ch *ch0;
+    struct netlink_ch *ch1;
+    uint64_t prop_ns;
+
+    vnet_init(0U, 0U, 0U, 1U);
+    ch0 = vnet_channel(0);
+    ch1 = vnet_channel(1);
+    prop_ns = ms_to_ns_u64(0.5 * rtt_ms);
+    ch0->base_prop_ns = prop_ns;
+    ch1->base_prop_ns = prop_ns;
+    ch0->wire_overhead = WAN_WIRE_OVERHEAD;
+    ch1->wire_overhead = WAN_WIRE_OVERHEAD;
+    ch0->enforce_flow_fifo = 1;
+    ch1->enforce_flow_fifo = 1;
+    ch0->hard_slot_legacy = hard_slot;
+    ch1->hard_slot_legacy = hard_slot;
+    netlink_ch_reseed(ch0, NETLINK_DEFAULT_SEED);
+    netlink_ch_reseed(ch1, NETLINK_DEFAULT_SEED);
+    if (tr) {
+        netlink_ch_set_trace(ch0, tr);
+        netlink_ch_set_trace(ch1, tr);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    struct sim_trace tr;
+    int has_trace;
+    int rc;
+
     if (argc < 5) {
         fprintf(stderr, "Usage: wan_bench single|policer|shallow|mixed|multiflow ...\n");
         return 1;
     }
-    g_pool = (struct pkt_ev *)calloc(POOL_CAP, sizeof(*g_pool));
-    pool_reset();
 
-    int rc = 0;
+    memset(&tr, 0, sizeof(tr));
+    has_trace = 0;
+    rc = 0;
+
     if (strcmp(argv[1], "single") == 0 && argc >= 6) {
-        netsim_init(&g_link, 180.0, 0x9E3779B97F4A7C15ULL);
-        g_link.ch[0].enforce_fifo_order = 0;
-        g_link.ch[1].enforce_fifo_order = 0;
-        if (argc >= 7 && strcmp(argv[6], "--hard-slot") == 0)
-            g_link.hard_slot_legacy = 1;
-        if (netsim_load_trace(&g_link, argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
-        netsim_set_fifo(&g_link, 0, atof(argv[4]), 250.0);
+        int hard_slot;
+
+        hard_slot = (argc >= 7 && strcmp(argv[6], "--hard-slot") == 0) ? 1 : 0;
+        if (sim_trace_load(&tr, argv[2]) != 0) {
+            fprintf(stderr, "trace load err: %s\n", argv[2]);
+            return 2;
+        }
+        has_trace = 1;
+        setup_wan_base(180.0, &tr, hard_slot);
+        netlink_ch_set_fifo(vnet_channel(0), atof(argv[4]), ms_to_ns_u64(250.0));
         rc = run_nflows(1, atof(argv[3]), parse_cc(argv[5]), 0);
     } else if (strcmp(argv[1], "policer") == 0 && argc >= 8) {
-        netsim_init(&g_link, atof(argv[5]), 0x9E3779B97F4A7C15ULL);
-        g_link.ch[0].enforce_fifo_order = 0;
-        g_link.ch[1].enforce_fifo_order = 0;
-        netsim_set_policer(&g_link, 0, atof(argv[4]), atof(argv[6]));
+        setup_wan_base(atof(argv[5]), NULL, 0);
+        netlink_ch_set_policer(vnet_channel(0), atof(argv[4]), atof(argv[6]) * 1024.0);
         rc = run_nflows(atoi(argv[2]), atof(argv[3]), parse_cc(argv[7]), 0);
     } else if (strcmp(argv[1], "shallow") == 0 && argc >= 8) {
-        netsim_init(&g_link, atof(argv[5]), 0x9E3779B97F4A7C15ULL);
-        g_link.ch[0].enforce_fifo_order = 0;
-        g_link.ch[1].enforce_fifo_order = 0;
-        netsim_set_fifo(&g_link, 0, atof(argv[4]), atof(argv[6]));
+        setup_wan_base(atof(argv[5]), NULL, 0);
+        netlink_ch_set_fifo(vnet_channel(0), atof(argv[4]), ms_to_ns_u64(atof(argv[6])));
         rc = run_nflows(atoi(argv[2]), atof(argv[3]), parse_cc(argv[7]), 0);
     } else if (strcmp(argv[1], "mixed") == 0 && argc >= 6) {
-        netsim_init(&g_link, 180.0, 0x9E3779B97F4A7C15ULL);
-        g_link.ch[0].enforce_fifo_order = 0;
-        g_link.ch[1].enforce_fifo_order = 0;
-        if (netsim_load_trace(&g_link, argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
-        netsim_set_fifo(&g_link, 0, atof(argv[4]), 250.0);
+        if (sim_trace_load(&tr, argv[2]) != 0) {
+            fprintf(stderr, "trace load err: %s\n", argv[2]);
+            return 2;
+        }
+        has_trace = 1;
+        setup_wan_base(180.0, &tr, 0);
+        netlink_ch_set_fifo(vnet_channel(0), atof(argv[4]), ms_to_ns_u64(250.0));
         rc = run_mixed(atof(argv[3]), parse_cc(argv[5]));
     } else if (strcmp(argv[1], "multiflow") == 0 && argc >= 7) {
-        netsim_init(&g_link, 180.0, 0x9E3779B97F4A7C15ULL);
-        g_link.ch[0].enforce_fifo_order = 0;
-        g_link.ch[1].enforce_fifo_order = 0;
-        if (netsim_load_trace(&g_link, argv[2]) != 0) { fprintf(stderr, "trace load err: %s\n", argv[2]); return 2; }
-        netsim_set_fifo(&g_link, 0, atof(argv[5]), 250.0);
+        if (sim_trace_load(&tr, argv[2]) != 0) {
+            fprintf(stderr, "trace load err: %s\n", argv[2]);
+            return 2;
+        }
+        has_trace = 1;
+        setup_wan_base(180.0, &tr, 0);
+        netlink_ch_set_fifo(vnet_channel(0), atof(argv[5]), ms_to_ns_u64(250.0));
         rc = run_nflows(atoi(argv[3]), atof(argv[4]), parse_cc(argv[6]), 1);
     } else {
         fprintf(stderr, "Invalid arguments\n");
         rc = 1;
     }
 
-    netsim_free(&g_link);
-    free(g_pool);
+    vnet_free();
+    if (has_trace)
+        sim_trace_free(&tr);
     return rc;
 }

@@ -81,9 +81,10 @@ def build_bench(out_dir: Path, tick_scale: int, sscp_dir: Path = REPO) -> Path:
     cc = find_cc()
     ext = '.exe' if platform.system() == 'Windows' else ''
     exe = out_dir / f'wan_bench{ext}'
+    sim_dir = REPO / 'test' / 'sim'
     cmd = [
         cc, '-std=gnu99', '-O3', '-DNDEBUG',
-        f'-I{sscp_dir}', f'-I{sscp_dir / "lib" / "include"}', f'-I{HERE}',
+        f'-I{sscp_dir}', f'-I{sscp_dir / "lib" / "include"}', f'-I{sim_dir}',
         f'-DSSCP_TICK_SCALE={tick_scale}U',
         '-DMTU=1280', '-DCWND_WIN_MAX=67108864U', '-DSSCP_RECV_LIMIT=134217728U',
         '-DSEND_WIN_INIT=SSCP_RECV_LIMIT', '-DRECV_WIN_INIT=SSCP_RECV_LIMIT',
@@ -92,6 +93,9 @@ def build_bench(out_dir: Path, tick_scale: int, sscp_dir: Path = REPO) -> Path:
         cmd.append(f'-I{REPO / "test" / "virtual" / "compat"}')
     cmd += [
         str(HERE / 'wan_bench.c'),
+        str(sim_dir / 'trace.c'),
+        str(sim_dir / 'netlink.c'),
+        str(sim_dir / 'vnet.c'),
         str(sscp_dir / 'lib' / 'src' / 'hashmap.c'),
         str(sscp_dir / 'lib' / 'src' / 'link_list.c'),
         str(sscp_dir / 'lib' / 'src' / 'queue.c'),
@@ -289,7 +293,7 @@ def main():
     ap.add_argument('--out', default=str(HERE / 'out'), help='Output directory')
     ap.add_argument('--baseline', default='', help='Previous results.json path for regression diff')
     ap.add_argument('--baseline-label', default='previous baseline', help='Baseline label')
-    ap.add_argument('--tick-scale', type=int, default=10, help='Ticks per millisecond (1=1ms, 10=100us, 100=10us)')
+    ap.add_argument('--tick-scale', type=int, default=1000, help='Ticks per millisecond (1=1ms, 10=100us, 100=10us, 1000=1us)')
     ap.add_argument('--strict-gate', action='store_true', help='Exit non-zero if primary CC regresses >15%% vs baseline')
     args = ap.parse_args()
 

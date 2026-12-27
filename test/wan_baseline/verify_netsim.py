@@ -47,9 +47,15 @@ def build_probe(out_dir: Path) -> Path:
     cc = find_cc()
     ext = ".exe" if platform.system() == "Windows" else ""
     exe = out_dir / f"netsim_probe{ext}"
+    sim_dir = HERE.parent / "sim"
     cmd = [
         cc, "-std=gnu99", "-O3", "-Wall", "-Wextra", "-Werror",
-        str(HERE / "netsim_probe.c"), "-lm", "-o", str(exe),
+        "-Wdeclaration-after-statement",
+        f"-I{sim_dir}",
+        str(HERE / "netsim_probe.c"),
+        str(sim_dir / "trace.c"),
+        str(sim_dir / "netlink.c"),
+        "-lm", "-o", str(exe),
     ]
     env = os.environ.copy()
     if platform.system() == "Windows":
@@ -277,7 +283,7 @@ def main():
 
         # T9: Outer wan_bench clamps zero-order-hold downward delay steps to preserve per-flow FIFO
         from run_wan_baseline import build_bench, parse_kv
-        bench_exe = build_bench(work, tick_scale=10)
+        bench_exe = build_bench(work, tick_scale=1000)
         step_trace = work / "t9_zoh_step_v2.csv"
         trace_lines = ["# v2 synthetic delay-step trace seed=0x12345678\n", "t_ms,dn_ms,up_ms,p_dn,p_up,blk_dn,blk_up\n"]
         for step in range(40):

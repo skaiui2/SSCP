@@ -304,41 +304,34 @@ Assuming non-preemptive packet transmission:
 
 # Part 2 — Summary of Current Implementation
 
-SSCP currently maintains two simulation environments, both running [sscp.c](../../sscp.c) directly. They were built incrementally for testing and **implement only a subset of the models in Part 1**.
+SSCP unifies both synthetic virtual-network testing and WAN trace replay on a **single simulation engine under [`test/sim/`](../../test/sim/vnet.h)**, driving [sscp.c](../../sscp.c) directly. The engine currently implements the **core subset of Part 1**, with remaining extensions to be added as needed.
 
 ## 8. Model Coverage Summary
 
-| Part 1 Model | WAN Trace Replay ([`netsim.h`](../../test/wan_baseline/netsim.h) + [`wan_bench.c`](../../test/wan_baseline/wan_bench.c)) | Synthetic Virtual Network ([`vnet.c`](../../test/virtual/vnet.c)) |
+| Part 1 Model | Unified Engine ([`trace.c`](../../test/sim/trace.c) + [`netlink.c`](../../test/sim/netlink.c) + [`vnet.c`](../../test/sim/vnet.c)) | Typical Scenario Settings |
 |---|---|---|
-| 1. Baseline FIFO & DropTail | **Implemented** (forward serial egress, time limit $H$, default $250\text{ ms}$; reverse unthrottled) | **Implemented** (independent per-direction serial egress, packet limit $K$, $0$ = unlimited) |
-| 2. Queueing-theoretic models | Driven by live protocol callbacks (Section 2 serves as analytical reference) | Same |
-| 3. Delay jitter & ordering | **Implemented (single-path FIFO)**: zero-order hold bidirectional trace delay + outer per-flow delivery horizon to prevent step-induced false reordering | **Implemented (explicit reordering)**: fixed propagation delay + filter/random extra delay, ordered by due time, allowing overtaking |
-| 4. Exogenous loss & blackout | **Implemented (pre-bottleneck)**: blackout, Bernoulli, and forward CTMC-GE burst loss | **Implemented (blackout pre-bottleneck, random loss post-bottleneck)**: no built-in 2-state chain |
-| 5. Time-varying bandwidth | **Partially implemented**: Mahimahi discrete opportunities (used in self-checks); **continuous $B(t)$ not yet implemented** | **Not yet implemented** (fixed rate per run) |
-| 6. Token bucket | **Policer implemented** (forward zero-buffer); **Shaper not yet implemented** | **Policer implemented** (bidirectional zero-buffer, replaces fixed-rate FIFO when enabled); **Shaper not yet implemented** |
-| 7. AQM & scheduling | Shared FIFO DropTail across flows; **RED / CoDel / PIE / SP / WFQ / DRR / FQ-CoDel not yet implemented** | Same |
+| 1. Baseline FIFO & DropTail | **Implemented**: independent per-direction serial egress with internal `uint64_t` nanosecond timing; supports time limit $H$, byte limit $Q$, and packet limit $K$ (lightweight circular `finish_ns` ring) | WAN defaults to forward $H=250\text{ ms}$, unthrottled reverse; synthetic defaults to symmetric links with packet limit $K$ |
+| 2. Queueing-theoretic models | Driven by live protocol callbacks (Section 2 serves as analytical reference and probe oracle) | Same |
+| 3. Delay jitter & ordering | **Implemented (both modes)**: zero-order hold trace lookup, explicit extra-delay injection, and per-direction per-flow FIFO toggle `enforce_flow_fifo` | WAN enables per-flow FIFO to suppress trace step-down reordering; synthetic disables it to allow explicit reordering |
+| 4. Exogenous loss & blackout | **Implemented (pre- and post-bottleneck)**: per-direction, per-mechanism SplitMix64 RNGs; blackout, pre-bottleneck Bernoulli / CTMC-GE, and post-bottleneck random loss | WAN applies exogenous loss pre-bottleneck; synthetic applies random loss post-bottleneck by default |
+| 5. Time-varying bandwidth | **Partially implemented**: Mahimahi discrete opportunities (used in physics self-checks); **continuous $B(t)$ not yet implemented** | Standard suites use fixed rate per run |
+| 6. Token bucket | **Policer implemented** (independent per-direction zero-buffer); **Shaper not yet implemented** | Enabled per scenario in WAN or synthetic runs |
+| 7. AQM & scheduling | Shared FIFO DropTail per direction; **RED / CoDel / PIE / SP / WFQ / DRR / FQ-CoDel not yet implemented** | Same |
 
-## 9. How the Two Simulators Run
+## 9. Unified Engine Architecture
 
-### 9.1 WAN Trace Replay (`netsim.h` + `wan_bench.c`)
+### 9.1 Two-Layer Split
 
-Evaluates congestion control algorithms across measured trans-Pacific and wireless traces (34 benchmark scenarios in [run_wan_baseline.py](../../test/wan_baseline/run_wan_baseline.py)).
+1. **Pure link physics ([`trace.c`](../../test/sim/trace.c) + [`netlink.c`](../../test/sim/netlink.c), zero SSCP dependency)**:
+   - `trace` loads v2/v1 CSV traces and performs $O(1)$ monotone zero-order hold lookup;
+   - `netlink_step()` executes the Part 1 pipeline directly per packet: trace/static lookup → pre-bottleneck loss → egress service (FIFO / Policer / Mahimahi) → post-bottleneck loss → propagation and optional per-flow ordering, returning exact `deliver_ns` or drop reason. The standalone physics verifier [netsim_probe.c](../../test/wan_baseline/netsim_probe.c) tests this layer directly.
+2. **Event-driven shell ([`vnet.c`](../../test/sim/vnet.c), SSCP harness)**:
+   - Reuses `lib/rbtree` as the propagation queue keyed by `deliver_ns` (FIFO-stable for equal keys, $O(1)$ earliest-event lookup via `first_node`);
+   - [`vnet_step_to()`](../../test/sim/vnet.c#L338) jumps directly to the earliest packet arrival or target tick at a default $1\text{ }\mu\text{s}$ clock, draining forward arrivals, then reverse arrivals, then running protocol timers;
+   - Supports deterministic event recording (`vnet_record`) and step-by-step replay (`vnet_replay_step`); [case_transfer.c](../../test/virtual/case_transfer.c) automatically writes `fail.repro` on test failure.
 
-- **Clock & loop**: Advances in fixed $0.1\text{ ms}$ ticks using a $65536$-slot timing wheel; each tick starts scheduled flows, delivers packets due in the current slot, runs protocol timers, and steps application send/receive.
-- **Per-packet flow**: Send callback enters [`netsim_transmit`](../../test/wan_baseline/netsim.h#L373) (charging callback length $+42$ bytes) → looks up the latest trace sample (zero-order hold) → evaluates blackout and exogenous Bernoulli/CTMC-GE loss (before bottleneck) → applies forward shared FIFO (or Policer), while reverse traffic skips bottleneck queueing → returns to [`link_send`](../../test/wan_baseline/wan_bench.c#L72), quantizes to the nearest tick, applies the per-`(dir, flow)` FIFO delivery horizon, and inserts into the timing wheel.
-- **Why ordering is clamped in the outer harness**: Disabling cross-flow clamping inside `netsim` and clamping per flow in `wan_bench` prevents trace step-downs from fabricating single-path reordering without blocking other flows or inflating bottleneck occupancy.
+### 9.2 Drivers & Accounting Conventions
 
-### 9.2 Synthetic Virtual Network (`vnet.c`)
-
-Supports controlled single-factor experiments (tail drop, random loss, blackout, reordering, policers, and protocol correctness; main harness in [case_transfer.c](../../test/virtual/case_transfer.c)).
-
-- **Clock & loop**: Default $1\text{ }\mu\text{s}$ resolution; [`vnet_step_to`](../../test/virtual/vnet.c#L392) jumps directly to the earliest of next packet arrival, next protocol timer, or deadline, draining forward arrivals then reverse arrivals, followed by timers and applications.
-- **Per-packet flow**: Send callback enters [`vnet_send`](../../test/virtual/vnet.c#L266) (charging raw callback length, without $+42$) → runs optional filter and bidirectional blackout → applies either zero-buffer Policer or fixed-rate FIFO (`buffer_queue` tracks unfinished packets for packet-limit DropTail) → evaluates independent random loss afterward (egress time/tokens remain consumed) → adds fixed propagation delay and optional reorder delay, inserting into `wire_queue` sorted by due time.
-
-### 9.3 Accounting Differences to Keep in Mind
-
-When comparing results across the two simulators, note four deliberate conventions:
-1. **Wire length**: WAN replay adds $42$ bytes for transport/network/link headers; `vnet` charges raw SSCP packet length.
-2. **Random-loss placement**: WAN drops exogenous loss before the bottleneck (no bandwidth consumed); `vnet` drops random loss after egress scheduling (egress time consumed).
-3. **Delivery ordering**: WAN enforces per-flow in-order delivery; `vnet` delivers by due time and produces genuine reordering when extra delay is enabled.
-4. **Metrics**: Goodput counts deduplicated bytes read by the receiving application; queueing delay reflects remaining bottleneck work, excluding transport retransmission wait or per-flow ordering holdback.
+- **Synthetic virtual suite** ([case_transfer.c](../../test/virtual/case_transfer.c) and `test/virtual/` cases): default $1\text{ }\mu\text{s}$ clock, `wire_overhead = 0`, used for protocol correctness and single-factor experiments.
+- **WAN trace baseline** ([wan_bench.c](../../test/wan_baseline/wan_bench.c) + [run_wan_baseline.py](../../test/wan_baseline/run_wan_baseline.py)): loads measured traces on the same `vnet` engine with `wire_overhead = 42` and per-flow FIFO enabled across 34 benchmark scenarios.
+- **Comparing across suites**: wire overhead (`+42` vs `+0`), loss placement (pre- vs post-bottleneck), and ordering mode are explicit per-channel fields; check these settings when comparing metrics across experiments.
