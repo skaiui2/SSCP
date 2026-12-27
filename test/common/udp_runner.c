@@ -118,11 +118,11 @@ static int udp_input(struct udp_link *link, struct transfer *app)
 static int fairness_step(struct transfer *app, uint64_t *count, int feed)
 {
     unsigned char buf[65536];
-    int n;
+    int n = 0;
     if (app->started && sscp_is_closed(app->fd)) return 0;
-    if (app->stream->state != SSCP_ESTABLISHED) return 0;
-    app->established = 1;
     if (app->sender) {
+        if (app->stream->state != SSCP_ESTABLISHED) return 0;
+        app->established = 1;
         if (!feed || app->stream->snd_seq_q - app->stream->snd_nxt >= 4194304) return 0;
         memset(buf, app->fd, sizeof(buf));
         n = sscp_send(app->fd, buf, sizeof(buf));
@@ -130,8 +130,11 @@ static int fairness_step(struct transfer *app, uint64_t *count, int feed)
         if (n) return -1;
         *count += sizeof(buf);
     } else {
-        while ((n = sscp_recv(app->fd, buf, sizeof(buf))) > 0) *count += (uint32_t)n;
-        if (n < 0) return -1;
+        if (!app->started) return 0;
+        if (app->stream->state == SSCP_ESTABLISHED) app->established = 1;
+        while (!sscp_is_closed(app->fd) && (n = sscp_recv(app->fd, buf, sizeof(buf))) > 0)
+            *count += (uint32_t)n;
+        if (!sscp_is_closed(app->fd) && n < 0) return -1;
     }
     return 0;
 }
@@ -170,7 +173,7 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
     }
     start = last_report = last_sample = sscp_now_time();
     while ((uint64_t)(sscp_now_time() - start) <
-           (seconds ? (uint64_t)(seconds + 120U) * ticks_per_sec : 36000ULL * ticks_per_sec)) {
+           (seconds ? (uint64_t)(seconds + 360U) * ticks_per_sec : 36000ULL * ticks_per_sec)) {
         uint64_t now;
         int done = 0;
         sscp_timer_process();

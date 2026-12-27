@@ -18,7 +18,7 @@ on:
         description: Full network sweep profile
         type: choice
         default: scenarios
-        options: [scenarios, scenarios-1g, broad, large, stress, shallow-stress]
+        options: [scenarios, multiflow, scenarios-1g, broad, large, stress, shallow-stress]
       cc:
         description: Congestion control algorithm(s) (both = aimd + cubic)
         type: choice
@@ -182,6 +182,7 @@ jobs:
           set -euo pipefail
           mkdir -p results/coverage
           "$RUNNER_TEMP/gcovr/bin/gcovr" --root . --filter 'lib/' --filter 'sscp\.c$' \
+            --gcov-suspicious-hits-threshold 0 \
             --html-details results/coverage/index.html \
             --json-summary results/coverage/summary.json \
             --txt results/coverage/lines.txt \
@@ -355,9 +356,9 @@ jobs:
           retention-days: 7
 
   quick-sweep:
-    name: Quick Sweep (39 cases)
+    name: Quick Sweep (Single + 1..256 Multi-Flow)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -572,7 +573,12 @@ jobs:
             fi
           }
           run_case prob_8f_fifo --flows 8 --cc 0 --seconds 10 --mbps 100 --delay-ms 25 --queue-packets 100
+          run_case prob_16f_fifo --flows 16 --cc 0 --seconds 8 --mbps 100 --delay-ms 25 --queue-packets 256
+          run_case prob_64f_fifo --flows 64 --cc 0 --seconds 6 --mbps 200 --delay-ms 25 --queue-packets 512
+          run_case prob_128f_fifo --flows 128 --cc 0 --seconds 6 --mbps 500 --delay-ms 25 --queue-packets 1024
+          run_case prob_256f_fifo --flows 256 --cc 0 --seconds 6 --mbps 500 --delay-ms 25 --queue-packets 2048
           run_case prob_cubic_4f --flows 4 --cc-list prob,prob,cubic,cubic --seconds 10 --mbps 100 --delay-ms 25 --queue-packets 100
+          run_case prob_8f_loss1pct --flows 8 --cc 0 --seconds 10 --mbps 100 --delay-ms 25 --queue-packets 200 --loss-ppm 10000 --seed 7
           run_case prob_4f_policer --flows 4 --cc 0 --seconds 10 --mbps 100 --delay-ms 25 --policer-burst 32768
           run_case prob_reorder_loss --bytes 8388608 --cc 0 --mbps 100 --delay-ms 25 --reorder-ppm 300000 --reorder-delay-ms 15 --loss-ppm 50000 --seed 7
           run_case prob_blackout_3s --bytes 4194304 --cc 0 --mbps 100 --delay-ms 50 --blackout-start-ms 500 --blackout-ms 3000
@@ -604,10 +610,10 @@ jobs:
           fi
 
   netns-arena:
-    name: Linux netns Arena (vs CUBIC/BBR)
+    name: Linux netns Arena (Dataset & Multi-CC vs TCP)
     if: ${{ inputs.scope != 'fast' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -622,7 +628,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo python3 test/netns/run_arena.py build/sscp_udp --out results/arena
+          sudo python3 test/netns/run_arena.py build/sscp_udp --profile full --out results/arena
 
       - uses: actions/upload-artifact@v4
         if: always()

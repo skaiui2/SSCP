@@ -1,10 +1,10 @@
 # Real-WAN Golden Dataset Baseline (`test/wan_baseline/`)
 
-Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`4.31 MB` total across 29 curated 130–315 s slices harvested Dec 3–26, 2026) plus 5 synthetic policer / shallow-buffer / mixed-FCT / multi-flow checks, wired into GitHub Actions (`.github/workflows/wan-baseline.yml`).
+Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`4.31 MB` total across 29 curated 130–315 s slices harvested Dec 3–26, 2026) plus 5 synthetic policer / shallow-buffer / mixed-FCT / multi-flow checks, wired into GitHub Actions (`.github/workflows/ci.yml`, `wan-baseline` job).
 
-On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 34 scenarios across `prob`, `cubic`, and `aimd`, automatically downloads the previous `main` run's `wan-baseline-report` artifact (`results.json`) for per-CC inline regression diffs, and publishes the Markdown scorecard plus CSV/JSON artifacts.
+On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 34 scenarios across `prob`, `cubic`, and `aimd`, automatically downloads the previous `main` run's `sscp-version-*` archive (`wan/results.json`) for per-CC inline regression diffs, and publishes the Markdown scorecard plus CSV/JSON artifacts.
 
-The simulator (`netsim.h`) models per-packet stochastic loss, continuous-time Gilbert-Elliott bursts, explicit long outages, and separate uplink/downlink loss rather than hard-slot replay (calibrated by `verify_netsim.py` and the RFC 6534 bi-packet probe under `tools/wan-probe/`).
+The unified 1 µs simulator under `test/sim/` (`trace.c` + `netlink.c` + `vnet.c`, see [Simulation Network Model](../../docs/English/SimulationNetworkModel.md)) models per-packet stochastic loss, continuous-time Gilbert-Elliott bursts, explicit long outages, per-flow FIFO delivery clamping, and separate uplink/downlink loss rather than hard-slot replay (calibrated by `verify_netsim.py` invariants T1–T9 and the RFC 6534 bi-packet probe under `tools/wan-probe/`).
 
 ## Suite Contents (34 Cases)
 

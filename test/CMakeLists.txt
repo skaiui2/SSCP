@@ -112,7 +112,16 @@ if(SSCP_TEST_TRANSFER)
     ${CMAKE_CURRENT_BINARY_DIR}/results/cubic
     ${CMAKE_CURRENT_BINARY_DIR}/results/cubic-loss
     ${CMAKE_CURRENT_BINARY_DIR}/results/fixed-feedback
-    ${CMAKE_CURRENT_BINARY_DIR}/results/multiflow
+    ${CMAKE_CURRENT_BINARY_DIR}/results/mf-2
+    ${CMAKE_CURRENT_BINARY_DIR}/results/mf-4-mixed
+    ${CMAKE_CURRENT_BINARY_DIR}/results/mf-4-policer
+    ${CMAKE_CURRENT_BINARY_DIR}/results/mf-8-loss
+    ${CMAKE_CURRENT_BINARY_DIR}/results/mf-8-cubic
+    ${CMAKE_CURRENT_BINARY_DIR}/results/mf-16
+    ${CMAKE_CURRENT_BINARY_DIR}/results/mf-32
+    ${CMAKE_CURRENT_BINARY_DIR}/results/mf-64
+    ${CMAKE_CURRENT_BINARY_DIR}/results/mf-128
+    ${CMAKE_CURRENT_BINARY_DIR}/results/mf-256
     ${CMAKE_CURRENT_BINARY_DIR}/results/reorder
     ${CMAKE_CURRENT_BINARY_DIR}/results/blackout
     ${CMAKE_CURRENT_BINARY_DIR}/results/defaults)
@@ -134,9 +143,36 @@ if(SSCP_TEST_TRANSFER)
   add_test(NAME transfer_cubic_loss COMMAND sscp_virtual --bytes 8388625 --cc 2 --loss-ppm 1000 --seed 7)
   set_tests_properties(transfer_cubic_loss PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/cubic-loss LABELS virtual)
-  add_test(NAME transfer_multiflow COMMAND sscp_virtual --flows 4 --cc-list 0,0,2,2 --seconds 3 --mbps 100 --delay-ms 25 --queue-packets 100)
-  set_tests_properties(transfer_multiflow PROPERTIES
-    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/multiflow LABELS virtual)
+  add_test(NAME transfer_mf_2 COMMAND sscp_virtual --flows 2 --cc 0 --seconds 3 --mbps 100 --delay-ms 25 --queue-packets 100)
+  set_tests_properties(transfer_mf_2 PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/mf-2 LABELS "virtual;multiflow")
+  add_test(NAME transfer_mf_4_mixed COMMAND sscp_virtual --flows 4 --cc-list 0,0,2,2 --seconds 3 --mbps 100 --delay-ms 25 --queue-packets 100)
+  set_tests_properties(transfer_mf_4_mixed PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/mf-4-mixed LABELS "virtual;multiflow")
+  add_test(NAME transfer_mf_4_policer COMMAND sscp_virtual --flows 4 --cc 0 --seconds 3 --mbps 100 --delay-ms 25 --policer-burst 32768)
+  set_tests_properties(transfer_mf_4_policer PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/mf-4-policer LABELS "virtual;multiflow")
+  add_test(NAME transfer_mf_8_loss COMMAND sscp_virtual --flows 8 --cc 0 --seconds 3 --mbps 100 --delay-ms 25 --queue-packets 200 --loss-ppm 10000 --seed 7)
+  set_tests_properties(transfer_mf_8_loss PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/mf-8-loss LABELS "virtual;multiflow")
+  add_test(NAME transfer_mf_8_cubic COMMAND sscp_virtual --flows 8 --cc 2 --seconds 3 --mbps 100 --delay-ms 25 --queue-packets 200)
+  set_tests_properties(transfer_mf_8_cubic PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/mf-8-cubic LABELS "virtual;multiflow")
+  add_test(NAME transfer_mf_16 COMMAND sscp_virtual --flows 16 --cc 0 --seconds 3 --mbps 100 --delay-ms 25 --queue-packets 256)
+  set_tests_properties(transfer_mf_16 PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/mf-16 LABELS "virtual;multiflow")
+  add_test(NAME transfer_mf_32 COMMAND sscp_virtual --flows 32 --cc 0 --seconds 3 --mbps 200 --delay-ms 25 --queue-packets 512)
+  set_tests_properties(transfer_mf_32 PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/mf-32 LABELS "virtual;multiflow")
+  add_test(NAME transfer_mf_64 COMMAND sscp_virtual --flows 64 --cc 0 --seconds 3 --mbps 200 --delay-ms 25 --queue-packets 512)
+  set_tests_properties(transfer_mf_64 PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/mf-64 LABELS "virtual;multiflow" TIMEOUT 120)
+  add_test(NAME transfer_mf_128 COMMAND sscp_virtual --flows 128 --cc 0 --seconds 3 --mbps 500 --delay-ms 25 --queue-packets 1024)
+  set_tests_properties(transfer_mf_128 PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/mf-128 LABELS "virtual;multiflow" TIMEOUT 120)
+  add_test(NAME transfer_mf_256 COMMAND sscp_virtual --flows 256 --cc 0 --seconds 3 --mbps 500 --delay-ms 25 --queue-packets 2048)
+  set_tests_properties(transfer_mf_256 PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/mf-256 LABELS "virtual;multiflow" TIMEOUT 180)
   add_test(NAME transfer_reorder COMMAND sscp_virtual --bytes 2097152 --cc 0 --mbps 100 --delay-ms 25 --reorder-ppm 200000 --reorder-delay-ms 15 --seed 7)
   set_tests_properties(transfer_reorder PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/reorder LABELS virtual)

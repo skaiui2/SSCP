@@ -65,10 +65,11 @@ config = json.loads(args.config.read_text())
 settings = config["defaults"]
 cc_list = CC_CHOICES[str(args.cc).lower()]
 cases = []
-fields = ("mbps", "delay_ms", "loss_ppm", "bytes", "seed", "queue_packets")
+fields = ("mbps", "delay_ms", "loss_ppm", "bytes", "seconds", "flows", "seed", "queue_packets", "policer_burst")
+defaults_by_field = {"flows": 1, "seconds": 0, "bytes": 0, "policer_burst": 0, "queue_packets": 0}
 for cc_id in cc_list:
     for grid in config["profiles"][args.profile]:
-        for values in itertools.product(*(grid.get(k, [0]) for k in fields)):
+        for values in itertools.product(*(grid.get(k, [defaults_by_field.get(k, 0)]) for k in fields)):
             item = dict(zip(fields, values), cc=cc_id, cc_name=CC_NAMES[cc_id],
                         scenario=grid.get("scenario", "network"),
                         require_zero_rto=grid.get("require_zero_rto", False))
@@ -91,16 +92,26 @@ metadata = dict(settings=settings, cases=cases, total_cases=total_cases, profile
 (out / "plan.json").write_text(json.dumps(metadata, indent=2))
 
 def run(case):
-    rate, delay, loss, size, seed, cc_id = (case[k] for k in ("mbps", "delay_ms", "loss_ppm", "bytes", "seed", "cc"))
+    rate, delay, loss, size, seconds, flows, seed, cc_id, pburst = (
+        case[k] for k in ("mbps", "delay_ms", "loss_ppm", "bytes", "seconds", "flows", "seed", "cc", "policer_burst")
+    )
     cc_tag = case.get("cc_name", CC_NAMES.get(cc_id, "CC")).lower()
-    directory = out / (case.get("scenario", "network") + f"_{cc_tag}_" + f"bytes{size}_rate{rate}_delay{delay}_loss{loss}_queue{case['queue_packets']}_seed{seed}")
+    dur_tag = f"sec{seconds}" if seconds else f"bytes{size}"
+    pol_tag = f"_pol{pburst}" if pburst else ""
+    directory = out / (case.get("scenario", "network") + f"_{cc_tag}_f{flows}_{dur_tag}_rate{rate}_delay{delay}_loss{loss}_queue{case['queue_packets']}{pol_tag}_seed{seed}")
     directory.mkdir(exist_ok=True)
     row = dict(case)
-    command = [str(exe), "--bytes", str(size), "--mbps", str(rate),
+    command = [str(exe), "--flows", str(flows), "--mbps", str(rate),
                "--delay-ms", str(delay), "--loss-ppm", str(loss), "--seed", str(seed),
                "--timeout-ms", str(settings["simulated_timeout_ms"]),
                "--queue-packets", str(case["queue_packets"]),
                "--cc", str(cc_id)]
+    if seconds:
+        command += ["--seconds", str(seconds)]
+    else:
+        command += ["--bytes", str(size)]
+    if pburst:
+        command += ["--policer-burst", str(pburst)]
     row["repro_command"] = ("& " + subprocess.list2cmdline(command)) if os.name == "nt" else shlex.join(command)
     (directory / "config.json").write_text(json.dumps(row, indent=2))
     summary = directory / "summary.json"
@@ -184,12 +195,16 @@ def run(case):
         (directory / "failure.log").unlink(missing_ok=True)
     ms = row.get("simulated_ms", 0)
     retrans = row.get("retrans_packets", 0)
-    new_pkts = (size + 1429) // 1430
+    eff_bytes = row.get("received_bytes", 0) if seconds else (size * flows)
+    new_pkts = (eff_bytes + 1429) // 1430 if eff_bytes else 0
     row["time_s"] = round(ms / 1000, 3) if ms else 0
     row["goodput_mbps"] = round(row.get("received_bytes", 0) * 8 / (ms * 1000), 2) if ms else 0
     row["util_pct"] = round(row["goodput_mbps"] / rate * 100, 1) if rate and ms else 0
     row["retrans_pct"] = round(retrans / (new_pkts + retrans) * 100, 2) if (new_pkts + retrans) else 0
-    print(f"{row['status']} {directory.name} {row['time_s']}s {row['goodput_mbps']} Mbps ({row['util_pct']}%) retrans={row['retrans_pct']}% rto={row.get('timeouts', 0)}", flush=True)
+    jain_v = row.get("jain_index")
+    jain_tag = f" jain={jain_v:.3f}" if isinstance(jain_v, (int, float)) and flows > 1 else ""
+    zero_tag = f" zero={row.get('zero_delivery_flows', 0)}" if flows > 1 else ""
+    print(f"{row['status']} {directory.name} {row['time_s']}s {row['goodput_mbps']} Mbps ({row['util_pct']}%){jain_tag}{zero_tag} retrans={row['retrans_pct']}% rto={row.get('timeouts', 0)}", flush=True)
     return row
 
 with ThreadPoolExecutor(max_workers=args.jobs) as pool:

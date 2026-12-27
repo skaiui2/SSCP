@@ -6,7 +6,7 @@
 #include <string.h>
 #include <inttypes.h>
 
-#define MAX_FLOWS 64
+#define MAX_FLOWS 256
 
 static int64_t core_live;
 static void *count_malloc(size_t size)
@@ -190,6 +190,7 @@ int main(int argc, char **argv)
     uint64_t total = UINT64_C(1073741824), steps = 0, max_steps;
     uint32_t delay = 10, rate = 100, loss = 0, seed = 1, timeout = 36000000;
     uint32_t backlog = TRANSFER_SEND_BACKLOG_BYTES;
+    int backlog_explicit = 0;
     uint32_t queue_packets = 0, seconds = 0;
     uint32_t reorder_ppm = 0, reorder_delay_ms = 0;
     uint32_t policer_burst = 0, blackout_start_ms = 0, blackout_ms = 0;
@@ -256,6 +257,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--send-backlog-bytes")) {
             if (value < MSS || value > UINT32_MAX) return 2;
             backlog = (uint32_t)value;
+            backlog_explicit = 1;
         }
         else return 2;
     }
@@ -263,6 +265,8 @@ int main(int argc, char **argv)
     if (flows < 1 || flows > MAX_FLOWS || (!total && !seconds) ||
         loss > 1000000 || !timeout)
         return 2;
+    if (!backlog_explicit && flows >= 32)
+        backlog = 65536U;
     if (!cc_list_len) {
         if (cc != SSCP_CC_AIMD && cc != SSCP_CC_PROB && cc != SSCP_CC_CUBIC)
             return 2;

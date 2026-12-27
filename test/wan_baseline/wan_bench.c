@@ -28,7 +28,7 @@
 #include "sscp.c"
 
 #define WAN_WIRE_OVERHEAD 42U
-#define WAN_MAX_FLOWS     32
+#define WAN_MAX_FLOWS     256
 #define WAN_MIX_LONG      8
 #define WAN_MIX_SHORT     50
 #define WAN_SHORT_BYTES   (256U * 1024U)
@@ -155,7 +155,7 @@ static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, int staggere
 
     if (nflows > WAN_MAX_FLOWS)
         nflows = WAN_MAX_FLOWS;
-    sscp_init(128);
+    sscp_init((size_t)nflows * 4U + 32U);
     memset(st, 0, sizeof(st));
     memset(sr, 0, sizeof(sr));
     memset(started, 0, sizeof(started));

@@ -9,7 +9,7 @@
 #include <arpa/inet.h>
 #endif
 
-#define VNET_MAX_FDS     256
+#define VNET_MAX_FDS     1024
 #define VNET_NS_PER_TICK (1000000ULL / (uint64_t)SSCP_TICK_SCALE)
 #define VNET_REC_MAGIC   0x564E4556U
 

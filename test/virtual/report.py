@@ -45,10 +45,13 @@ def case_key(row):
     return (
         cc_label(row),
         row.get("scenario", "network"),
+        ival(row, "flows", 1),
         ival(row, "mbps"),
         ival(row, "delay_ms"),
         ival(row, "queue_packets"),
+        ival(row, "policer_burst"),
         ival(row, "bytes"),
+        ival(row, "seconds"),
         ival(row, "loss_ppm"),
         ival(row, "seed"),
     )
@@ -58,10 +61,13 @@ def env_key(row):
     return (
         cc_label(row),
         row.get("scenario", "network"),
+        ival(row, "flows", 1),
         ival(row, "mbps"),
         ival(row, "delay_ms"),
         ival(row, "queue_packets"),
+        ival(row, "policer_burst"),
         ival(row, "bytes"),
+        ival(row, "seconds"),
         ival(row, "loss_ppm"),
     )
 
@@ -157,22 +163,27 @@ def write_report(root, rows, expected=None, baseline_rows=None, baseline_label="
     lines += [
         title,
         "",
-        "| Scenario (Link / RTT / Queue) | Loss % | CC | Pass | Time (s) [med (Δ) / max] | Goodput Mbps (Δ) | Retrans % (Δ) | RTOs [med (Δ) / max] | SRTT ms [avg (Δ) / max] |",
-        "|:---|---:|:---|:---:|---:|---:|---:|---:|---:|",
+        "| Scenario (Flows / Link / RTT / Queue) | Loss % | CC | Pass | Time (s) [med (Δ) / max] | Goodput Mbps (Δ) | Jain | ZeroF | Retrans % (Δ) | RTOs [med (Δ) / max] | SRTT ms [avg (Δ) / max] |",
+        "|:---|---:|:---|:---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     by_scen = sorted(groups.items(), key=lambda kv: (kv[0][1:], kv[0][0]))
     for key, group in by_scen:
-        cc_name, scen, mbps, delay, q, size, loss_ppm = key
+        cc_name, scen, flows, mbps, delay, q, pburst, size, seconds, loss_ppm = key
         ok_by_seed = {ival(r, "seed"): r for r in group if passed(r)}
         ok_group = list(ok_by_seed.values())
         active = ok_group or group
-        label = f"{scen} ({mbps}M / {2 * delay}ms / q{q})"
+        q_str = f"pol{pburst}" if pburst else f"q{q}"
+        label = f"{scen} ({flows}F / {mbps}M / {2 * delay}ms / {q_str})"
         loss_str = f"{loss_ppm / 10000:g}%"
         pass_str = f"{len(ok_group)}/{len(group)}"
 
         med_t = median(fval(r, "time_s") for r in active)
         max_t = max(fval(r, "time_s") for r in active)
         med_g = median(fval(r, "goodput_mbps") for r in active)
+        j_vals = [fval(r, "jain_index", -1.0) for r in active if r.get("jain_index") not in (None, "", "null")]
+        jain_str = f"{median(j_vals):.3f}" if (flows > 1 and j_vals) else "-"
+        zero_max = max(ival(r, "zero_delivery_flows") for r in active)
+        zero_str = str(zero_max) if flows > 1 else "-"
         med_ret = median(fval(r, "retrans_pct") for r in active)
         med_rto = int(median(ival(r, "timeouts") for r in active))
         max_rto = max(ival(r, "timeouts") for r in active)
@@ -218,6 +229,7 @@ def write_report(root, rows, expected=None, baseline_rows=None, baseline_label="
             f"| {label} | {loss_str} | {cc_name} | {pass_str} "
             f"| {med_t:.2f}{dt} / {max_t:.2f} "
             f"| {med_g:.2f}{dg} "
+            f"| {jain_str} | {zero_str} "
             f"| {med_ret:.2f}%{dret} "
             f"| {med_rto}{drto} / {max_rto} "
             f"| {med_srtt:.1f}{dsrtt} / {max_srtt:.1f} |"
@@ -227,20 +239,26 @@ def write_report(root, rows, expected=None, baseline_rows=None, baseline_label="
         "",
         f"<details><summary>All individual runs ({len(rows)} cases)</summary>",
         "",
-        "| Scenario | MiB | Link / RTT / Queue | Loss % | CC | Seed | Result | Time (s) (Δ) | Goodput Mbps (Δ) | Retrans % (Δ) | RTOs (Δ) | SRTT ms [avg / max] |",
-        "|:---|---:|:---|---:|:---|---:|:---:|---:|---:|---:|---:|---:|",
+        "| Scenario | Flows | Target | Link / RTT / Queue | Loss % | CC | Seed | Result | Time (s) (Δ) | Goodput Mbps (Δ) | Jain | Retrans % (Δ) | RTOs (Δ) | SRTT ms [avg / max] |",
+        "|:---|---:|---:|:---|---:|:---|---:|:---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for r in sorted(rows, key=lambda x: (x.get("scenario", ""), ival(x, "loss_ppm"), cc_label(x), ival(x, "seed"))):
+    for r in sorted(rows, key=lambda x: (x.get("scenario", ""), ival(x, "flows", 1), ival(x, "loss_ppm"), cc_label(x), ival(x, "seed"))):
         ok = passed(r)
         st = row_status(r)
-        mib = f"{ival(r, 'bytes') / 2**20:g}"
+        flows = ival(r, "flows", 1)
+        secs = ival(r, "seconds")
+        target = f"{secs}s" if secs else f"{ival(r, 'bytes') / 2**20:g} MiB"
         mbps = ival(r, "mbps")
-        env = f"{mbps}M / {ival(r, 'delay_ms') * 2}ms / q{ival(r, 'queue_packets')}"
+        pburst = ival(r, "policer_burst")
+        q_str = f"pol{pburst}" if pburst else f"q{ival(r, 'queue_packets')}"
+        env = f"{mbps}M / {ival(r, 'delay_ms') * 2}ms / {q_str}"
         loss_str = f"{ival(r, 'loss_ppm') / 10000:g}%"
         cur_t = fval(r, "time_s")
         cur_g = fval(r, "goodput_mbps")
         cur_ret = fval(r, "retrans_pct")
         cur_rto = ival(r, "timeouts")
+        j_raw = r.get("jain_index")
+        j_str = f"{float(j_raw):.3f}" if (flows > 1 and j_raw not in (None, "", "null")) else "-"
 
         b = base_cases.get(case_key(r))
         can_diff = ok and b is not None and passed(b)
@@ -250,8 +268,8 @@ def write_report(root, rows, expected=None, baseline_rows=None, baseline_label="
         drto = fmt_delta_i(cur_rto, ival(b, "timeouts")) if can_diff else ""
 
         lines.append(
-            f"| {r.get('scenario', 'network')} | {mib} | {env} | {loss_str} | {cc_label(r)} | {ival(r, 'seed')} "
-            f"| {st} | {cur_t:.2f}{dt} | {cur_g:.2f}{dg} "
+            f"| {r.get('scenario', 'network')} | {flows} | {target} | {env} | {loss_str} | {cc_label(r)} | {ival(r, 'seed')} "
+            f"| {st} | {cur_t:.2f}{dt} | {cur_g:.2f}{dg} | {j_str} "
             f"| {cur_ret:.2f}%{dret} | {cur_rto}{drto} "
             f"| {fval(r, 'srtt_avg_ms'):.1f} / {fval(r, 'srtt_max_ms'):.1f} |"
         )
