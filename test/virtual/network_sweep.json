@@ -10,7 +10,8 @@
       {"scenario": "multiflow-loss", "flows": [2, 8, 32], "seconds": [5], "mbps": [100], "delay_ms": [25], "loss_ppm": [10000], "seed": [7], "queue_packets": [256]},
       {"scenario": "multiflow-policer", "flows": [2, 8, 32], "seconds": [5], "mbps": [100], "delay_ms": [25], "loss_ppm": [0], "seed": [1], "policer_burst": [32768]},
       {"scenario": "jitter-exp-ooo", "flows": [1, 4], "seconds": [5], "mbps": [100], "delay_ms": [25], "loss_ppm": [0], "jitter_mode": ["exp"], "jitter_ms": [15], "preserve_order": [0], "seed": [7], "queue_packets": [200]},
-      {"scenario": "jitter-uni-ooo", "flows": [1, 4], "seconds": [5], "mbps": [100], "delay_ms": [25], "loss_ppm": [0], "jitter_mode": ["uniform"], "jitter_ms": [20], "preserve_order": [0], "seed": [7], "queue_packets": [200]}
+      {"scenario": "jitter-uni-ooo", "flows": [1, 4], "seconds": [5], "mbps": [100], "delay_ms": [25], "loss_ppm": [0], "jitter_mode": ["uniform"], "jitter_ms": [20], "preserve_order": [0], "seed": [7], "queue_packets": [200]},
+      {"scenario": "bw-step", "flows": [1, 4], "seconds": [5], "mbps": [100], "delay_ms": [25], "loss_ppm": [0], "bw_schedule": ["0:100,1500:20,3500:80"], "seed": [1], "queue_packets": [200]}
     ],
     "multiflow": [
       {"scenario": "mf-fifo-clean", "flows": [1, 2, 4, 8, 16, 32], "seconds": [8], "mbps": [100], "delay_ms": [25], "loss_ppm": [0], "seed": [1], "queue_packets": [256]},
@@ -43,7 +44,8 @@
       {"scenario": "mf-intercont", "flows": [1, 2, 4, 8, 16, 32, 64, 128, 256], "seconds": [8], "mbps": [200], "delay_ms": [90], "loss_ppm": [0, 10000, 50000], "seed": [1, 7], "queue_packets": [1024]},
       {"scenario": "mf-policer", "flows": [1, 2, 4, 8, 16, 32, 64, 128, 256], "seconds": [8], "mbps": [100], "delay_ms": [25], "loss_ppm": [0], "seed": [1], "policer_burst": [32768]},
       {"scenario": "jitter-exp-ooo", "flows": [1, 4, 16], "seconds": [8], "mbps": [100], "delay_ms": [25], "loss_ppm": [0, 10000], "jitter_mode": ["exp"], "jitter_ms": [15], "preserve_order": [0], "seed": [7], "queue_packets": [256]},
-      {"scenario": "jitter-uni-ooo", "flows": [1, 4, 16], "seconds": [8], "mbps": [100], "delay_ms": [25], "loss_ppm": [0, 10000], "jitter_mode": ["uniform"], "jitter_ms": [20], "preserve_order": [0], "seed": [7], "queue_packets": [256]}
+      {"scenario": "jitter-uni-ooo", "flows": [1, 4, 16], "seconds": [8], "mbps": [100], "delay_ms": [25], "loss_ppm": [0, 10000], "jitter_mode": ["uniform"], "jitter_ms": [20], "preserve_order": [0], "seed": [7], "queue_packets": [256]},
+      {"scenario": "bw-step", "flows": [1, 4, 16], "seconds": [8], "mbps": [100], "delay_ms": [25], "loss_ppm": [0, 10000], "bw_schedule": ["0:100,2500:20,5500:80"], "seed": [7], "queue_packets": [256]}
     ],
     "scenarios-1g": [
       {"scenario": "wan", "bytes": [1073741824], "mbps": [100], "delay_ms": [25], "loss_ppm": [0, 1000, 10000, 30000], "seed": [1, 7, 42], "queue_packets": [100]},

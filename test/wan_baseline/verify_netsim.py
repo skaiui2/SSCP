@@ -324,7 +324,26 @@ def main():
               f"exp_mean={je['mean_ms']:.2f}ms(p95={je['p95_ms']:.1f}), "
               f"fifo_ooo={int(jf['ooo'])}(clamped={int(jf['fifo_clamped'])})")
 
-        print(f"\n[verify_netsim] {10 - failures}/10 PASSED")
+        # T11: Piecewise time-varying B(t) (Sec 5.2 80ms overflow + 3-step + >1024-period wrap)
+        bd = run_probe(exe, ["bwstep", "drop52"])
+        bs = run_probe(exe, ["bwstep", "step3"])
+        bp = run_probe(exe, ["bwstep", "periodic"])
+        b1 = sum(bs[f"s{s}"] for s in range(2, 9)) / 7.0
+        b2 = sum(bs[f"s{s}"] for s in range(12, 19)) / 7.0
+        b3 = sum(bs[f"s{s}"] for s in range(22, 29)) / 7.0
+        t11_ok = (
+            78.0 <= bd["first_drop_ms"] <= 82.0 and abs(bd["ss_mbps"] - 20.0) < 0.4
+            and bd["q_drops"] > 0
+            and abs(b1 - 20.0) < 0.6 and abs(b2 - 60.0) < 0.6 and abs(b3 - 10.0) < 0.6
+            and int(bp["rc1"]) == 0 and abs(bp["ser1_ms"] - 1168.0) < 0.01
+            and int(bp["rc2"]) == 0 and abs(bp["ser2_ms"] - 1167.5) < 0.01
+        )
+        check("T11", "Piecewise Time-Varying B(t) Integral Conservation", t11_ok,
+              f"drop52={bd['first_drop_ms']:.1f}ms(ss={bd['ss_mbps']:.2f}M), "
+              f"step3={b1:.2f}M/{b2:.2f}M/{b3:.2f}M, "
+              f"per={bp['ser1_ms']:.1f}ms/{bp['ser2_ms']:.1f}ms")
+
+        print(f"\n[verify_netsim] {11 - failures}/11 PASSED")
         return 1 if failures else 0
     finally:
         if tmp_ctx is not None:

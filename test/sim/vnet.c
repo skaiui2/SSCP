@@ -158,6 +158,34 @@ void vnet_queue_limit(uint32_t packets)
     }
 }
 
+void vnet_queue_bytes(uint64_t bytes)
+{
+    unsigned d;
+
+    for (d = 0; d < 2U; ++d) {
+        struct netlink_ch *c;
+
+        c = &g_vnet.ch[d].link;
+        if (bytes > 0ULL && c->bn_mode == NETLINK_BN_NONE)
+            c->bn_mode = NETLINK_BN_FIFO;
+        c->max_q_bytes = bytes;
+    }
+}
+
+void vnet_queue_ms(uint32_t ms)
+{
+    unsigned d;
+
+    for (d = 0; d < 2U; ++d) {
+        struct netlink_ch *c;
+
+        c = &g_vnet.ch[d].link;
+        if (ms > 0U && c->bn_mode == NETLINK_BN_NONE)
+            c->bn_mode = NETLINK_BN_FIFO;
+        c->max_q_ns = (uint64_t)ms * 1000000ULL;
+    }
+}
+
 void vnet_reorder(uint32_t reorder_ppm, uint32_t extra_delay_ms)
 {
     unsigned d;
@@ -190,6 +218,14 @@ void vnet_policer(uint32_t mbps, uint32_t burst_bytes)
 
     for (d = 0; d < 2U; ++d)
         netlink_ch_set_policer(&g_vnet.ch[d].link, (double)mbps, (double)burst_bytes);
+}
+
+void vnet_bw_schedule(const struct netlink_bw_seg *segs, size_t n, uint64_t period_ns)
+{
+    unsigned d;
+
+    for (d = 0; d < 2U; ++d)
+        netlink_ch_set_bw_schedule(&g_vnet.ch[d].link, segs, n, period_ns);
 }
 
 void vnet_blackout(uint32_t start_ms, uint32_t duration_ms)

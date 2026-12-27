@@ -49,10 +49,14 @@ def case_key(row):
         ival(row, "mbps"),
         ival(row, "delay_ms"),
         ival(row, "queue_packets"),
+        ival(row, "queue_bytes", 0),
+        ival(row, "queue_ms", 0),
         ival(row, "policer_burst"),
         row.get("jitter_mode") or "none",
         ival(row, "jitter_ms", 0),
         ival(row, "preserve_order", 0),
+        row.get("bw_schedule") or "",
+        ival(row, "bw_period_ms", 0),
         ival(row, "bytes"),
         ival(row, "seconds"),
         ival(row, "loss_ppm"),
@@ -68,10 +72,14 @@ def env_key(row):
         ival(row, "mbps"),
         ival(row, "delay_ms"),
         ival(row, "queue_packets"),
+        ival(row, "queue_bytes", 0),
+        ival(row, "queue_ms", 0),
         ival(row, "policer_burst"),
         row.get("jitter_mode") or "none",
         ival(row, "jitter_ms", 0),
         ival(row, "preserve_order", 0),
+        row.get("bw_schedule") or "",
+        ival(row, "bw_period_ms", 0),
         ival(row, "bytes"),
         ival(row, "seconds"),
         ival(row, "loss_ppm"),
@@ -174,13 +182,14 @@ def write_report(root, rows, expected=None, baseline_rows=None, baseline_label="
     ]
     by_scen = sorted(groups.items(), key=lambda kv: (kv[0][1:], kv[0][0]))
     for key, group in by_scen:
-        cc_name, scen, flows, mbps, delay, q, pburst, jmode, jms, pord, size, seconds, loss_ppm = key
+        cc_name, scen, flows, mbps, delay, q, qbytes, qms, pburst, jmode, jms, pord, bwsched, bwper, size, seconds, loss_ppm = key
         ok_by_seed = {ival(r, "seed"): r for r in group if passed(r)}
         ok_group = list(ok_by_seed.values())
         active = ok_group or group
-        q_str = f"pol{pburst}" if pburst else f"q{q}"
+        q_str = f"pol{pburst}" if pburst else (f"qb{qbytes}" if qbytes else (f"qm{qms}" if qms else f"q{q}"))
         jit_str = f" / {jmode}:{jms}ms" if jms and jmode != "none" else ""
-        label = f"{scen} ({flows}F / {mbps}M / {2 * delay}ms / {q_str}{jit_str})"
+        bw_str = (f" / bw[{bwsched}]/p{bwper}" if bwper else f" / bw[{bwsched}]") if bwsched else ""
+        label = f"{scen} ({flows}F / {mbps}M / {2 * delay}ms / {q_str}{jit_str}{bw_str})"
         loss_str = f"{loss_ppm / 10000:g}%"
         pass_str = f"{len(ok_group)}/{len(group)}"
 

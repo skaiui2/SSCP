@@ -124,6 +124,8 @@ if(SSCP_TEST_TRANSFER)
     ${CMAKE_CURRENT_BINARY_DIR}/results/mf-256
     ${CMAKE_CURRENT_BINARY_DIR}/results/mf-4-jitter
     ${CMAKE_CURRENT_BINARY_DIR}/results/jitter-exp
+    ${CMAKE_CURRENT_BINARY_DIR}/results/mf-4-bw-step
+    ${CMAKE_CURRENT_BINARY_DIR}/results/bw-step
     ${CMAKE_CURRENT_BINARY_DIR}/results/reorder
     ${CMAKE_CURRENT_BINARY_DIR}/results/blackout
     ${CMAKE_CURRENT_BINARY_DIR}/results/defaults
@@ -182,6 +184,12 @@ if(SSCP_TEST_TRANSFER)
   add_test(NAME transfer_jitter_exp COMMAND sscp_virtual --bytes 4194304 --cc 0 --mbps 100 --delay-ms 25 --jitter-mode exp --jitter-ms 15 --preserve-order 0 --seed 7)
   set_tests_properties(transfer_jitter_exp PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/jitter-exp LABELS virtual)
+  add_test(NAME transfer_mf_4_bw_step COMMAND sscp_virtual --flows 4 --cc 0 --seconds 5 --mbps 100 --delay-ms 25 --queue-packets 200 --bw-schedule 0:100,1500:20,3500:80)
+  set_tests_properties(transfer_mf_4_bw_step PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/mf-4-bw-step LABELS "virtual;multiflow")
+  add_test(NAME transfer_bw_step COMMAND sscp_virtual --flows 1 --cc 0 --seconds 5 --mbps 100 --delay-ms 25 --queue-packets 200 --bw-schedule 0:100,1500:20,3500:80)
+  set_tests_properties(transfer_bw_step PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/bw-step LABELS virtual)
   add_test(NAME transfer_reorder COMMAND sscp_virtual --bytes 2097152 --cc 0 --mbps 100 --delay-ms 25 --reorder-ppm 200000 --reorder-delay-ms 15 --seed 7)
   set_tests_properties(transfer_reorder PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/reorder LABELS virtual)

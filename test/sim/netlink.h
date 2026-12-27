@@ -29,6 +29,11 @@ enum netlink_drop_reason {
     NETLINK_DROP_POST   = 5,
 };
 
+struct netlink_bw_seg {
+    uint64_t start_ns;
+    uint64_t rate_bps;
+};
+
 struct netlink_ge {
     int enabled;
     int inited;
@@ -72,6 +77,10 @@ struct netlink_ch {
     uint32_t ring_head;
     uint32_t ring_count;
 
+    struct netlink_bw_seg *bw_segs;
+    size_t bw_n;
+    uint64_t bw_period_ns;
+
     double tb_burst_bytes;
     double tb_tokens_bytes;
     uint64_t tb_last_ns;
@@ -105,6 +114,8 @@ void netlink_ch_set_jitter(struct netlink_ch *c, enum netlink_jitter_mode mode, 
 void netlink_ch_set_fifo(struct netlink_ch *c, double cap_mbps, uint64_t max_q_ns);
 int netlink_ch_set_pkt_limit(struct netlink_ch *c, uint32_t max_pkts);
 void netlink_ch_set_policer(struct netlink_ch *c, double cap_mbps, double burst_bytes);
+int netlink_ch_set_bw_schedule(struct netlink_ch *c, const struct netlink_bw_seg *segs,
+                               size_t n, uint64_t period_ns);
 int netlink_ch_set_mahimahi(struct netlink_ch *c, const uint64_t *opps_ns,
                             size_t n, uint64_t period_ns, uint64_t max_q_ns);
 

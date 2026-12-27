@@ -66,9 +66,12 @@ settings = config["defaults"]
 cc_list = CC_CHOICES[str(args.cc).lower()]
 cases = []
 fields = ("mbps", "delay_ms", "loss_ppm", "bytes", "seconds", "flows", "seed",
-          "queue_packets", "policer_burst", "jitter_mode", "jitter_ms", "preserve_order")
+          "queue_packets", "queue_bytes", "queue_ms", "policer_burst",
+          "jitter_mode", "jitter_ms", "preserve_order", "bw_schedule", "bw_period_ms")
 defaults_by_field = {"flows": 1, "seconds": 0, "bytes": 0, "policer_burst": 0,
-                     "queue_packets": 0, "jitter_mode": "none", "jitter_ms": 0, "preserve_order": 0}
+                     "queue_packets": 0, "queue_bytes": 0, "queue_ms": 0,
+                     "jitter_mode": "none", "jitter_ms": 0, "preserve_order": 0,
+                     "bw_schedule": "", "bw_period_ms": 0}
 for cc_id in cc_list:
     for grid in config["profiles"][args.profile]:
         for values in itertools.product(*(grid.get(k, [defaults_by_field.get(k, 0)]) for k in fields)):
@@ -93,16 +96,55 @@ metadata = dict(settings=settings, cases=cases, total_cases=total_cases, profile
                 source_dirty=bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=source, text=True).strip()))
 (out / "plan.json").write_text(json.dumps(metadata, indent=2))
 
+def effective_rate_mbps(base_mbps, bw_schedule, bw_period_ms, sim_ms):
+    if not bw_schedule or sim_ms <= 0:
+        return float(base_mbps)
+    segs = []
+    for part in str(bw_schedule).split(","):
+        t_s, r_s = part.strip().split(":", 1)
+        segs.append((float(t_s), float(r_s)))
+    if not segs:
+        return float(base_mbps)
+
+    def integral_up_to(limit_ms):
+        area = 0.0
+        cur_t = 0.0
+        cur_r = float(base_mbps)
+        for t_ms, r_mbps in segs:
+            if t_ms >= limit_ms:
+                break
+            if t_ms > cur_t:
+                area += cur_r * (t_ms - cur_t)
+                cur_t = t_ms
+            cur_r = r_mbps
+        if limit_ms > cur_t:
+            area += cur_r * (limit_ms - cur_t)
+        return area
+
+    period = float(bw_period_ms) if bw_period_ms else 0.0
+    if period > 0.0:
+        full = int(sim_ms // period)
+        rem = sim_ms - full * period
+        total = full * integral_up_to(period) + integral_up_to(rem)
+    else:
+        total = integral_up_to(sim_ms)
+    return total / sim_ms
+
+
 def run(case):
-    rate, delay, loss, size, seconds, flows, seed, cc_id, pburst, jmode, jms, pord = (
+    rate, delay, loss, size, seconds, flows, seed, cc_id, pburst, jmode, jms, pord, qbytes, qms, bwsched, bwper = (
         case[k] for k in ("mbps", "delay_ms", "loss_ppm", "bytes", "seconds", "flows", "seed",
-                          "cc", "policer_burst", "jitter_mode", "jitter_ms", "preserve_order")
+                          "cc", "policer_burst", "jitter_mode", "jitter_ms", "preserve_order",
+                          "queue_bytes", "queue_ms", "bw_schedule", "bw_period_ms")
     )
     cc_tag = case.get("cc_name", CC_NAMES.get(cc_id, "CC")).lower()
     dur_tag = f"sec{seconds}" if seconds else f"bytes{size}"
     pol_tag = f"_pol{pburst}" if pburst else ""
     jit_tag = f"_jit{jmode}{jms}o{pord}" if jms and jmode != "none" else ""
-    directory = out / (case.get("scenario", "network") + f"_{cc_tag}_f{flows}_{dur_tag}_rate{rate}_delay{delay}_loss{loss}_queue{case['queue_packets']}{pol_tag}{jit_tag}_seed{seed}")
+    bw_tag = "_bw" + bwsched.replace(":", "-").replace(",", "_") + (f"_p{bwper}" if bwper else "") if bwsched else ""
+    qb_tag = f"_qb{qbytes}" if qbytes else ""
+    qm_tag = f"_qm{qms}" if qms else ""
+    directory = out / (case.get("scenario", "network") + f"_{cc_tag}_f{flows}_{dur_tag}_rate{rate}_delay{delay}_loss{loss}_queue{case['queue_packets']}{qb_tag}{qm_tag}{pol_tag}{jit_tag}{bw_tag}_seed{seed}")
     directory.mkdir(exist_ok=True)
     row = dict(case)
     command = [str(exe), "--flows", str(flows), "--mbps", str(rate),
@@ -114,10 +156,18 @@ def run(case):
         command += ["--seconds", str(seconds)]
     else:
         command += ["--bytes", str(size)]
+    if qbytes:
+        command += ["--queue-bytes", str(qbytes)]
+    if qms:
+        command += ["--queue-ms", str(qms)]
     if pburst:
         command += ["--policer-burst", str(pburst)]
     if jms and jmode != "none":
         command += ["--jitter-mode", str(jmode), "--jitter-ms", str(jms), "--preserve-order", str(pord)]
+    if bwsched:
+        command += ["--bw-schedule", str(bwsched)]
+        if bwper:
+            command += ["--bw-period-ms", str(bwper)]
     row["repro_command"] = ("& " + subprocess.list2cmdline(command)) if os.name == "nt" else shlex.join(command)
     (directory / "config.json").write_text(json.dumps(row, indent=2))
     summary = directory / "summary.json"
@@ -201,12 +251,18 @@ def run(case):
         (directory / "failure.log").unlink(missing_ok=True)
     ms = row.get("simulated_ms", 0)
     retrans = row.get("retrans_packets", 0)
+    data_tx = row.get("data_tx_packets", 0)
+    eff_rate = effective_rate_mbps(rate, bwsched, bwper, ms)
     eff_bytes = row.get("received_bytes", 0) if seconds else (size * flows)
     new_pkts = (eff_bytes + 1429) // 1430 if eff_bytes else 0
     row["time_s"] = round(ms / 1000, 3) if ms else 0
     row["goodput_mbps"] = round(row.get("received_bytes", 0) * 8 / (ms * 1000), 2) if ms else 0
-    row["util_pct"] = round(row["goodput_mbps"] / rate * 100, 1) if rate and ms else 0
-    row["retrans_pct"] = round(retrans / (new_pkts + retrans) * 100, 2) if (new_pkts + retrans) else 0
+    row["effective_mbps"] = round(eff_rate, 2) if eff_rate else 0
+    row["util_pct"] = round(row["goodput_mbps"] / eff_rate * 100, 1) if eff_rate and ms else 0
+    if data_tx:
+        row["retrans_pct"] = round(retrans / data_tx * 100, 2)
+    else:
+        row["retrans_pct"] = round(retrans / (new_pkts + retrans) * 100, 2) if (new_pkts + retrans) else 0
     jain_v = row.get("jain_index")
     jain_tag = f" jain={jain_v:.3f}" if isinstance(jain_v, (int, float)) and flows > 1 else ""
     zero_tag = f" zero={row.get('zero_delivery_flows', 0)}" if flows > 1 else ""

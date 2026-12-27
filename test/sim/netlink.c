@@ -92,6 +92,159 @@ static uint64_t work_bytes_of(uint64_t wait_ns, uint64_t rate_bps)
     return sec * rate_bps + (rem * rate_bps) / NS_PER_SEC;
 }
 
+static uint64_t bw_seg_at(const struct netlink_ch *c, uint64_t t_ns, uint64_t *seg_end_ns)
+{
+    uint64_t base;
+    uint64_t t_mod;
+    size_t k;
+
+    base = 0ULL;
+    t_mod = t_ns;
+    if (c->bw_period_ns > 0ULL) {
+        uint64_t wraps;
+
+        wraps = t_ns / c->bw_period_ns;
+        base = wraps * c->bw_period_ns;
+        t_mod = t_ns - base;
+    }
+
+    if (t_mod < c->bw_segs[0].start_ns) {
+        *seg_end_ns = base + c->bw_segs[0].start_ns;
+        return c->rate_bps;
+    }
+    k = 0U;
+    while (k + 1U < c->bw_n && c->bw_segs[k + 1U].start_ns <= t_mod)
+        k++;
+    if (k + 1U < c->bw_n)
+        *seg_end_ns = base + c->bw_segs[k + 1U].start_ns;
+    else if (c->bw_period_ns > 0ULL)
+        *seg_end_ns = base + c->bw_period_ns;
+    else
+        *seg_end_ns = UINT64_MAX;
+    return c->bw_segs[k].rate_bps;
+}
+
+static double bw_period_cap(const struct netlink_ch *c)
+{
+    double cap;
+    size_t k;
+    uint64_t t0;
+
+    if (c->bw_period_ns == 0ULL || c->bw_n == 0U)
+        return 0.0;
+    cap = 0.0;
+    t0 = 0ULL;
+    if (c->bw_segs[0].start_ns > 0ULL) {
+        cap += (double)c->rate_bps * (double)c->bw_segs[0].start_ns * 1e-9;
+        t0 = c->bw_segs[0].start_ns;
+    }
+    for (k = 0U; k < c->bw_n; ++k) {
+        uint64_t end;
+
+        end = (k + 1U < c->bw_n) ? c->bw_segs[k + 1U].start_ns : c->bw_period_ns;
+        if (end > t0) {
+            cap += (double)c->bw_segs[k].rate_bps * (double)(end - t0) * 1e-9;
+            t0 = end;
+        }
+    }
+    return cap;
+}
+
+static uint64_t bw_ser_ns(const struct netlink_ch *c, uint64_t start_ns, uint64_t wire_bytes)
+{
+    uint64_t t;
+    double rem;
+    size_t limit;
+    size_t step;
+
+    if (wire_bytes == 0ULL)
+        return 0ULL;
+    if (c->bw_n == 0U)
+        return calc_ser_ns(wire_bytes, c->rate_bps);
+
+    t = start_ns;
+    rem = (double)wire_bytes;
+    if (c->bw_period_ns > 0ULL) {
+        double pcap;
+
+        pcap = bw_period_cap(c);
+        if (pcap <= 0.0)
+            return UINT64_MAX;
+        if (rem > pcap) {
+            uint64_t full;
+
+            full = (uint64_t)((rem - 1e-9) / pcap);
+            if (full > (UINT64_MAX - t) / c->bw_period_ns)
+                return UINT64_MAX;
+            t += full * c->bw_period_ns;
+            rem -= (double)full * pcap;
+        }
+    }
+
+    limit = (c->bw_n + 2U) * 3U;
+    for (step = 0U; step < limit && rem > 1e-9; ++step) {
+        uint64_t seg_end;
+        uint64_t r;
+        uint64_t avail_ns;
+        double cap;
+
+        r = bw_seg_at(c, t, &seg_end);
+        if (seg_end == UINT64_MAX) {
+            if (r == 0ULL)
+                return UINT64_MAX;
+            t += (uint64_t)(rem * 1e9 / (double)r + 0.5);
+            return t - start_ns;
+        }
+        avail_ns = seg_end - t;
+        cap = (double)r * (double)avail_ns * 1e-9;
+        if (r > 0ULL && rem <= cap + 1e-12) {
+            t += (uint64_t)(rem * 1e9 / (double)r + 0.5);
+            return t - start_ns;
+        }
+        rem -= cap;
+        t = seg_end;
+    }
+    return rem > 1e-9 ? UINT64_MAX : (t - start_ns);
+}
+
+static uint64_t bw_bytes_between(const struct netlink_ch *c, uint64_t t0_ns, uint64_t t1_ns)
+{
+    uint64_t t;
+    double sum;
+    size_t limit;
+    size_t step;
+
+    if (t1_ns <= t0_ns)
+        return 0ULL;
+    if (c->bw_n == 0U)
+        return work_bytes_of(t1_ns - t0_ns, c->rate_bps);
+
+    t = t0_ns;
+    sum = 0.0;
+    if (c->bw_period_ns > 0ULL) {
+        uint64_t full;
+
+        full = (t1_ns - t0_ns) / c->bw_period_ns;
+        if (full > 0ULL) {
+            sum += (double)full * bw_period_cap(c);
+            t += full * c->bw_period_ns;
+        }
+    }
+
+    limit = (c->bw_n + 2U) * 2U;
+    for (step = 0U; step < limit && t < t1_ns; ++step) {
+        uint64_t seg_end;
+        uint64_t r;
+        uint64_t end;
+
+        r = bw_seg_at(c, t, &seg_end);
+        end = (seg_end < t1_ns) ? seg_end : t1_ns;
+        sum += (double)r * (double)(end - t) * 1e-9;
+        t = end;
+    }
+    return (uint64_t)(sum + 0.5);
+}
+
 static double ctmc_ge_prob(struct netlink_ge *ge, uint64_t now_ns, double p_bar)
 {
     double now;
@@ -156,20 +309,24 @@ static int apply_fifo(struct netlink_ch *c, uint64_t now_ns, uint64_t wire_bytes
     if (c->next_tx_free_ns > start)
         start = c->next_tx_free_ns;
     wait_ns = start - now_ns;
-    ser_ns = calc_ser_ns(wire_bytes, c->rate_bps);
+    ser_ns = bw_ser_ns(c, start, wire_bytes);
+    if (ser_ns == UINT64_MAX) {
+        c->q_drops++;
+        return NETLINK_DROP_QUEUE;
+    }
 
     if (c->max_q_ns > 0ULL && wait_ns + ser_ns > c->max_q_ns) {
         c->q_drops++;
         return NETLINK_DROP_QUEUE;
     }
     if (c->max_q_bytes > 0ULL &&
-        work_bytes_of(wait_ns, c->rate_bps) + wire_bytes > c->max_q_bytes) {
+        bw_bytes_between(c, now_ns, start) + wire_bytes > c->max_q_bytes) {
         c->q_drops++;
         return NETLINK_DROP_QUEUE;
     }
 
     fin_ns = start + ser_ns;
-    if (c->rate_bps > 0ULL)
+    if (c->rate_bps > 0ULL || c->bw_n > 0U)
         c->next_tx_free_ns = fin_ns;
     if (c->max_q_pkts > 0U)
         ring_push(c, fin_ns);
@@ -290,6 +447,7 @@ void netlink_ch_init(struct netlink_ch *c, int dir, uint64_t base_prop_ns, uint6
 void netlink_ch_free(struct netlink_ch *c)
 {
     free(c->pkt_fin_ring);
+    free(c->bw_segs);
     free(c->mm_opps_ns);
     free(c->flow_last_deliv_ns);
     memset(c, 0, sizeof(*c));
@@ -370,9 +528,41 @@ void netlink_ch_set_policer(struct netlink_ch *c, double cap_mbps, double burst_
 {
     c->bn_mode = NETLINK_BN_POLICER;
     c->rate_bps = (cap_mbps > 0.0) ? (uint64_t)(cap_mbps * 125000.0 + 0.5) : 0ULL;
+    c->bw_n = 0U;
+    c->bw_period_ns = 0ULL;
     c->tb_burst_bytes = burst_bytes;
     c->tb_tokens_bytes = burst_bytes;
     c->tb_last_ns = 0ULL;
+}
+
+int netlink_ch_set_bw_schedule(struct netlink_ch *c, const struct netlink_bw_seg *segs,
+                               size_t n, uint64_t period_ns)
+{
+    size_t i;
+
+    free(c->bw_segs);
+    c->bw_segs = NULL;
+    c->bw_n = 0U;
+    c->bw_period_ns = 0ULL;
+    if (n == 0U || !segs)
+        return 0;
+
+    for (i = 1U; i < n; ++i) {
+        if (segs[i].start_ns <= segs[i - 1U].start_ns)
+            return -1;
+    }
+    if (period_ns > 0ULL && period_ns <= segs[n - 1U].start_ns)
+        return -1;
+
+    c->bw_segs = (struct netlink_bw_seg *)malloc(n * sizeof(*c->bw_segs));
+    if (!c->bw_segs)
+        return -1;
+    memcpy(c->bw_segs, segs, n * sizeof(*c->bw_segs));
+    c->bw_n = n;
+    c->bw_period_ns = period_ns;
+    if (c->bn_mode == NETLINK_BN_NONE)
+        c->bn_mode = NETLINK_BN_FIFO;
+    return 0;
 }
 
 int netlink_ch_set_mahimahi(struct netlink_ch *c, const uint64_t *opps_ns,

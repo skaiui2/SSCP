@@ -56,10 +56,13 @@ void vnet_attach_flow_with(int fd, struct transfer *t, vnet_transfer_fn fn);
 #define vnet_attach_flow(fd, t)    vnet_attach_flow_with((fd), (t), transfer_input)
 
 void vnet_queue_limit(uint32_t packets);
+void vnet_queue_bytes(uint64_t bytes);
+void vnet_queue_ms(uint32_t ms);
 void vnet_reorder(uint32_t reorder_ppm, uint32_t extra_delay_ms);
 void vnet_jitter(enum netlink_jitter_mode mode, uint32_t param_ms);
 void vnet_preserve_order(int enable);
 void vnet_policer(uint32_t mbps, uint32_t burst_bytes);
+void vnet_bw_schedule(const struct netlink_bw_seg *segs, size_t n, uint64_t period_ns);
 void vnet_blackout(uint32_t start_ms, uint32_t duration_ms);
 
 int vnet_send(void *user, const void *buf, size_t len);

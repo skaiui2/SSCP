@@ -27,6 +27,7 @@ static void count_free(void *p)
 #undef free
 
 static uint64_t retrans_packets;
+static uint64_t data_tx_packets;
 static uint64_t timeouts_a[MAX_FLOWS], timeouts_b[MAX_FLOWS];
 static uint64_t srtt_samples, srtt_sum;
 static uint32_t srtt_max;
@@ -96,6 +97,7 @@ static void observe(unsigned direction, int event, const void *buf, size_t len, 
         wire_total_tx_bytes += len;
 
     if (event == VNET_SEND && (flags & SSCP_FLAG_DATA)) {
+        ++data_tx_packets;
         if (!data_seen[fid][direction]) {
             highest_seq[fid][direction] = seq;
             data_seen[fid][direction] = 1;
@@ -205,17 +207,65 @@ static const char *jitter_mode_name(enum netlink_jitter_mode mode)
     return "none";
 }
 
+static int parse_bw_schedule(const char *arg, struct netlink_bw_seg *out, size_t max_n)
+{
+    char buf[512];
+    char *p;
+    size_t n = 0U;
+
+    if (strlen(arg) >= sizeof(buf))
+        return -1;
+    strcpy(buf, arg);
+    p = buf;
+    while (*p) {
+        char *colon;
+        char *comma;
+        char *end1;
+        char *end2;
+        uint64_t ms;
+        double mbps;
+
+        if (n >= max_n)
+            return -1;
+        comma = strchr(p, ',');
+        if (comma)
+            *comma = '\0';
+        colon = strchr(p, ':');
+        if (!colon)
+            return -1;
+        *colon = '\0';
+        ms = strtoull(p, &end1, 10);
+        mbps = strtod(colon + 1, &end2);
+        if (end1 == p || *end1 || end2 == colon + 1 || *end2 || mbps < 0.0)
+            return -1;
+        if (n > 0U && ms * 1000000ULL <= out[n - 1U].start_ns)
+            return -1;
+        out[n].start_ns = ms * 1000000ULL;
+        out[n].rate_bps = (uint64_t)(mbps * 125000.0 + 0.5);
+        n++;
+        if (!comma)
+            break;
+        p = comma + 1;
+    }
+    return n > 0U ? (int)n : -1;
+}
+
 int main(int argc, char **argv)
 {
     uint64_t total = UINT64_C(1073741824), steps = 0, max_steps;
     uint32_t delay = 10, rate = 100, loss = 0, seed = 1, timeout = 36000000;
     uint32_t backlog = TRANSFER_SEND_BACKLOG_BYTES;
     int backlog_explicit = 0;
-    uint32_t queue_packets = 0, seconds = 0;
+    uint32_t queue_packets = 0, queue_ms = 0, seconds = 0;
+    uint64_t queue_bytes = 0ULL;
     uint32_t reorder_ppm = 0, reorder_delay_ms = 0;
     enum netlink_jitter_mode jitter_mode = NETLINK_JITTER_NONE;
     uint32_t jitter_ms = 0;
     int preserve_order = 0;
+    struct netlink_bw_seg bw_segs[64];
+    int bw_n = 0;
+    uint32_t bw_period_ms = 0;
+    const char *bw_schedule_str = "";
     uint32_t policer_burst = 0, blackout_start_ms = 0, blackout_ms = 0;
     const char *trace_dir = NULL;
     const char *record_path = NULL;
@@ -264,6 +314,12 @@ int main(int argc, char **argv)
             jitter_mode = (enum netlink_jitter_mode)jm;
             continue;
         }
+        if (!strcmp(argv[i], "--bw-schedule")) {
+            bw_n = parse_bw_schedule(argv[i + 1], bw_segs, 64U);
+            if (bw_n < 0) return 2;
+            bw_schedule_str = argv[i + 1];
+            continue;
+        }
         value = strtoull(argv[i + 1], &end, 10);
         if (*end) return 2;
         if (!strcmp(argv[i], "--bytes")) total = value;
@@ -277,6 +333,9 @@ int main(int argc, char **argv)
             if (value > UINT32_MAX) return 2;
             queue_packets = (uint32_t)value;
         }
+        else if (!strcmp(argv[i], "--queue-bytes")) queue_bytes = value;
+        else if (!strcmp(argv[i], "--queue-ms")) queue_ms = (uint32_t)value;
+        else if (!strcmp(argv[i], "--bw-period-ms")) bw_period_ms = (uint32_t)value;
         else if (!strcmp(argv[i], "--reorder-ppm")) reorder_ppm = (uint32_t)value;
         else if (!strcmp(argv[i], "--reorder-delay-ms")) reorder_delay_ms = (uint32_t)value;
         else if (!strcmp(argv[i], "--jitter-ms")) jitter_ms = (uint32_t)value;
@@ -295,7 +354,8 @@ int main(int argc, char **argv)
     }
 
     if (flows < 1 || flows > MAX_FLOWS || (!total && !seconds) ||
-        loss > 1000000 || !timeout || (record_path && replay_path))
+        loss > 1000000 || !timeout || (record_path && replay_path) ||
+        (bw_n > 0 && policer_burst) || (bw_period_ms && bw_n == 0))
         return 2;
     if (!backlog_explicit && flows >= 32)
         backlog = 65536U;
@@ -331,6 +391,16 @@ int main(int argc, char **argv)
 
     vnet_init(delay, rate, loss, seed);
     vnet_queue_limit(queue_packets);
+    if (queue_bytes)
+        vnet_queue_bytes(queue_bytes);
+    if (queue_ms)
+        vnet_queue_ms(queue_ms);
+    if (bw_n > 0) {
+        if (bw_period_ms > 0U &&
+            (uint64_t)bw_period_ms * 1000000ULL <= bw_segs[bw_n - 1].start_ns)
+            return 2;
+        vnet_bw_schedule(bw_segs, (size_t)bw_n, (uint64_t)bw_period_ms * 1000000ULL);
+    }
     if (reorder_ppm && reorder_delay_ms)
         vnet_reorder(reorder_ppm, reorder_delay_ms);
     if (jitter_mode != NETLINK_JITTER_NONE && jitter_ms)
@@ -486,13 +556,14 @@ int main(int argc, char **argv)
             ",\"cc\":%d,\"flows\":%d,\"seconds\":%u,\"mbps\":%u,\"delay_ms\":%u"
             ",\"loss_ppm\":%u,\"reorder_ppm\":%u,\"reorder_delay_ms\":%u"
             ",\"jitter_mode\":\"%s\",\"jitter_ms\":%u,\"preserve_order\":%d"
+            ",\"bw_schedule\":\"%s\",\"bw_period_ms\":%u,\"queue_bytes\":%" PRIu64 ",\"queue_ms\":%u"
             ",\"policer_burst\":%u,\"blackout_start_ms\":%u,\"blackout_ms\":%u"
             ",\"seed\":%u,\"transport\":\"%s\",\"send_backlog_bytes\":%u"
             ",\"packets\":%" PRIu64 ",\"dropped\":%" PRIu64
             ",\"queue_packets\":%u,\"queue_dropped\":%" PRIu64
             ",\"checksum_ok\":%s,\"sequence_ok\":%s,\"cleanup_ok\":%s"
             ",\"core_live_allocations\":%" PRId64 ",\"active_timers\":%u"
-            ",\"timeouts\":%" PRIu64 ",\"retrans_packets\":%" PRIu64
+            ",\"timeouts\":%" PRIu64 ",\"retrans_packets\":%" PRIu64 ",\"data_tx_packets\":%" PRIu64
             ",\"timeouts_a\":%" PRIu64 ",\"timeouts_b\":%" PRIu64
             ",\"srtt_max_ms\":%.6f,\"srtt_avg_ms\":%.6f"
             ",\"completed_flows\":%d,\"zero_delivery_flows\":%d"
@@ -502,12 +573,13 @@ int main(int argc, char **argv)
             (double)steps / SSCP_TICK_SCALE, steps, SSCP_TICK_SCALE,
             cc, flows, seconds, rate, delay, loss, reorder_ppm, reorder_delay_ms,
             jitter_mode_name(jitter_mode), jitter_ms, preserve_order,
+            bw_schedule_str, bw_period_ms, queue_bytes, queue_ms,
             policer_burst, blackout_start_ms, blackout_ms, seed,
-            rate ? "serialized_link" : "fixed_delay", backlog,
+            (rate || bw_n > 0) ? "serialized_link" : "fixed_delay", backlog,
             vnet_packets, vnet_dropped, queue_packets, vnet_queue_dropped,
             checksum_ok ? "true" : "false", sequence_ok ? "true" : "false",
             cleanup_ok ? "true" : "false", core_live, sscp_timer_tree.count,
-            sum_rto_a + sum_rto_b, retrans_packets, sum_rto_a, sum_rto_b,
+            sum_rto_a + sum_rto_b, retrans_packets, data_tx_packets, sum_rto_a, sum_rto_b,
             (double)srtt_max / SSCP_TICK_SCALE, srtt_avg,
             completed_flows, zero_delivery_flows, wire_total_tx_bytes);
     if (jain_valid)

@@ -8,6 +8,7 @@
  *   mahimahi <max_q_ms> <offered_mbps> <dur_s>
  *   trace <csv_path> <hard_slot> <tau_b_ms> <p_b> <p_g> <rate_mbps> <dur_s> <out_bin> [ack_mult]
  *   jitter <uniform|exp> <param_ms> <preserve_order> <n_pkts> <seed_hex>
+ *   bwstep <drop52|step3>
  */
 #include "netlink.h"
 #include <stdio.h>
@@ -498,10 +499,162 @@ static int run_jitter(char **argv)
     return 0;
 }
 
+static int run_bwstep_drop52(void)
+{
+    struct netlink_ch ch;
+    struct netlink_bw_seg segs[1];
+    double wire_bytes;
+    double dt_ms;
+    double dur_s;
+    double warmup_ms;
+    uint64_t n_pkts;
+    double first_drop_ms;
+    int saw_drop;
+    uint64_t ok_ss;
+    double ss_mbps;
+    uint64_t i;
+
+    netlink_ch_init(&ch, 0, ms_to_ns_u64(25.0), 0x12345678ULL);
+    netlink_ch_set_fifo(&ch, 100.0, 0ULL);
+    ch.max_q_bytes = 500000ULL;
+    segs[0].start_ns = 0ULL;
+    segs[0].rate_bps = (uint64_t)(20.0 * 125000.0 + 0.5);
+    netlink_ch_set_bw_schedule(&ch, segs, 1U, 0ULL);
+
+    wire_bytes = 1250.0;
+    dt_ms = (wire_bytes * 8.0) / (70.0 * 1000.0);
+    dur_s = 2.0;
+    warmup_ms = 500.0;
+    n_pkts = (uint64_t)((dur_s * 1000.0) / dt_ms);
+    first_drop_ms = -1.0;
+    saw_drop = 0;
+    ok_ss = 0ULL;
+
+    for (i = 0; i < n_pkts; ++i) {
+        double t_ms;
+        uint64_t deliv_ns;
+        uint64_t q_ns;
+        int rc;
+
+        t_ms = (double)i * dt_ms;
+        rc = netlink_step(&ch, ms_to_ns_u64(t_ms), 0U, (size_t)wire_bytes, 0ULL, &deliv_ns, &q_ns);
+        if (rc != NETLINK_PASS && !saw_drop) {
+            saw_drop = 1;
+            first_drop_ms = t_ms;
+        }
+        if (t_ms >= warmup_ms && rc == NETLINK_PASS)
+            ok_ss++;
+    }
+
+    ss_mbps = ((double)ok_ss * wire_bytes * 8.0) / ((dur_s - warmup_ms / 1000.0) * 1e6);
+    printf("BWSTEP first_drop_ms=%.3f ss_mbps=%.3f q_drops=%llu\n",
+           first_drop_ms, ss_mbps, (unsigned long long)ch.q_drops);
+    netlink_ch_free(&ch);
+    return 0;
+}
+
+static int run_bwstep_step3(void)
+{
+    struct netlink_ch ch;
+    struct netlink_bw_seg segs[3];
+    double wire_bytes;
+    double dt_ms;
+    uint64_t n_pkts;
+    uint64_t sec_bytes[64];
+    uint64_t i;
+    int s;
+
+    netlink_ch_init(&ch, 0, ms_to_ns_u64(20.0), 0x12345678ULL);
+    netlink_ch_set_fifo(&ch, 20.0, ms_to_ns_u64(50.0));
+    segs[0].start_ns = 0ULL;
+    segs[0].rate_bps = (uint64_t)(20.0 * 125000.0 + 0.5);
+    segs[1].start_ns = ms_to_ns_u64(10000.0);
+    segs[1].rate_bps = (uint64_t)(60.0 * 125000.0 + 0.5);
+    segs[2].start_ns = ms_to_ns_u64(20000.0);
+    segs[2].rate_bps = (uint64_t)(10.0 * 125000.0 + 0.5);
+    netlink_ch_set_bw_schedule(&ch, segs, 3U, 0ULL);
+
+    wire_bytes = 1500.0;
+    dt_ms = (wire_bytes * 8.0) / (80.0 * 1000.0);
+    n_pkts = (uint64_t)(30000.0 / dt_ms);
+    memset(sec_bytes, 0, sizeof(sec_bytes));
+
+    for (i = 0; i < n_pkts; ++i) {
+        double t_ms;
+        uint64_t deliv_ns;
+        uint64_t q_ns;
+
+        t_ms = (double)i * dt_ms;
+        if (netlink_step(&ch, ms_to_ns_u64(t_ms), 0U, (size_t)wire_bytes, 0ULL, &deliv_ns, &q_ns) == NETLINK_PASS) {
+            int sec;
+
+            sec = (int)(t_ms / 1000.0);
+            if (sec >= 0 && sec < 64)
+                sec_bytes[sec] += (uint64_t)wire_bytes;
+        }
+    }
+
+    printf("BWSTEP");
+    for (s = 0; s < 30; ++s)
+        printf(" s%d=%.2f", s, (double)sec_bytes[s] * 8.0 / 1e6);
+    printf("\n");
+    netlink_ch_free(&ch);
+    return 0;
+}
+
+static int run_bwstep_periodic(void)
+{
+    struct netlink_ch ch;
+    struct netlink_bw_seg seg1[1];
+    struct netlink_bw_seg seg2[2];
+    uint64_t deliv_ns;
+    uint64_t q_ns;
+    int rc1;
+    int rc2;
+    double ser1_ms;
+    double ser2_ms;
+
+    /* 1. 10 kbps (1250 B/s) with 1 ms period: 1460 B spans 1168 periods (>1024). */
+    netlink_ch_init(&ch, 0, 0ULL, 0x12345678ULL);
+    netlink_ch_set_fifo(&ch, 0.01, 0ULL);
+    seg1[0].start_ns = 0ULL;
+    seg1[0].rate_bps = 1250ULL;
+    netlink_ch_set_bw_schedule(&ch, seg1, 1U, 1000000ULL);
+    rc1 = netlink_step(&ch, 0ULL, 0U, 1460U, 0ULL, &deliv_ns, &q_ns);
+    ser1_ms = (double)deliv_ns * 1e-6;
+    netlink_ch_free(&ch);
+
+    /* 2. 50% duty TDD (0:2500 B/s, 0.5ms:0 B/s, period 1ms): 1460 B finishes at 1167.5 ms. */
+    netlink_ch_init(&ch, 0, 0ULL, 0x12345678ULL);
+    netlink_ch_set_fifo(&ch, 0.02, 0ULL);
+    seg2[0].start_ns = 0ULL;
+    seg2[0].rate_bps = 2500ULL;
+    seg2[1].start_ns = 500000ULL;
+    seg2[1].rate_bps = 0ULL;
+    netlink_ch_set_bw_schedule(&ch, seg2, 2U, 1000000ULL);
+    rc2 = netlink_step(&ch, 0ULL, 0U, 1460U, 0ULL, &deliv_ns, &q_ns);
+    ser2_ms = (double)deliv_ns * 1e-6;
+    netlink_ch_free(&ch);
+
+    printf("BWSTEP rc1=%d ser1_ms=%.3f rc2=%d ser2_ms=%.3f\n", rc1, ser1_ms, rc2, ser2_ms);
+    return 0;
+}
+
+static int run_bwstep(char **argv)
+{
+    if (strcmp(argv[2], "drop52") == 0)
+        return run_bwstep_drop52();
+    if (strcmp(argv[2], "step3") == 0)
+        return run_bwstep_step3();
+    if (strcmp(argv[2], "periodic") == 0)
+        return run_bwstep_periodic();
+    return 2;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Usage: netsim_probe synth|fifo|policer|mahimahi|trace|jitter ...\n");
+        fprintf(stderr, "Usage: netsim_probe synth|fifo|policer|mahimahi|trace|jitter|bwstep ...\n");
         return 1;
     }
     if (strcmp(argv[1], "synth") == 0 && argc >= 9)
@@ -516,6 +669,8 @@ int main(int argc, char **argv)
         return run_trace(argc, argv);
     if (strcmp(argv[1], "jitter") == 0 && argc >= 7)
         return run_jitter(argv);
+    if (strcmp(argv[1], "bwstep") == 0 && argc >= 3)
+        return run_bwstep(argv);
 
     fprintf(stderr, "Invalid args\n");
     return 1;
