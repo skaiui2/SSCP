@@ -1,0 +1,915 @@
+name: SSCP CI
+
+on:
+  push:
+    branches: ['main']
+  pull_request:
+    branches: ['main']
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Pipeline scope (full = all 7 modules, fast = verify + coverage + wan + quick)
+        type: choice
+        default: full
+        options: [full, fast]
+      profile:
+        description: Full network sweep profile
+        type: choice
+        default: scenarios
+        options: [scenarios, scenarios-1g, broad, large, stress, shallow-stress]
+      cc:
+        description: Congestion control algorithm(s)
+        type: choice
+        default: all
+        options: [all, both, aimd, cubic, prob]
+      baseline_ref:
+        description: Optional git tag/commit for side-by-side WAN baseline (e.g. v4.0)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    name: Verify (GCC 1us/1ms, ASan+UBSan, Clang)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: GCC Release build and full CTest (1 us)
+        id: gcc1us
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j2
+          ctest --test-dir build --output-on-failure
+
+      - name: GCC 1 ms clock CTest (lib and virtual)
+        id: gcc1ms
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build-1ms -DCMAKE_BUILD_TYPE=Release -DSSCP_TEST_TICK_SCALE=1
+          cmake --build build-1ms -j2
+          ctest --test-dir build-1ms -L "lib|virtual" --output-on-failure
+
+      - name: ASan + UBSan checks (lib, virtual, and UDP)
+        id: san
+        continue-on-error: true
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          cmake -S test -B build-san -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
+          cmake --build build-san -j2
+          rc=0
+          ctest --test-dir build-san -L "lib|virtual" --output-on-failure || rc=1
+          ctest --test-dir build-san -R "^(udp_transfer|udp_prob|udp_prob-prob)$" --output-on-failure || rc=1
+          exit "$rc"
+
+      - name: Clang build and protocol checks
+        id: clang
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build-clang -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang
+          cmake --build build-clang --target test_lib test_protocol test_recovery test_handshake test_close -j2
+          ctest --test-dir build-clang -R "^(lib_|proto_|handshake_|close$|recovery$)" --output-on-failure
+
+      - name: Record verify sub-check outcomes
+        if: always()
+        env:
+          GCC1US: ${{ steps.gcc1us.outcome }}
+          GCC1MS: ${{ steps.gcc1ms.outcome }}
+          SAN: ${{ steps.san.outcome }}
+          CLANG: ${{ steps.clang.outcome }}
+        run: |
+          mkdir -p results/verify
+          python3 - <<'PY'
+          import json, os, pathlib
+          data = {
+              "gcc_1us": os.environ["GCC1US"],
+              "gcc_1ms": os.environ["GCC1MS"],
+              "asan_ubsan": os.environ["SAN"],
+              "clang": os.environ["CLANG"],
+          }
+          pathlib.Path("results/verify/status.json").write_text(
+              json.dumps(data, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-part-verify
+          path: results/verify/
+          retention-days: 7
+
+      - name: Check all verification sub-checks passed
+        if: always()
+        env:
+          GCC1US: ${{ steps.gcc1us.outcome }}
+          GCC1MS: ${{ steps.gcc1ms.outcome }}
+          SAN: ${{ steps.san.outcome }}
+          CLANG: ${{ steps.clang.outcome }}
+        shell: bash
+        run: |
+          echo "gcc_1us=$GCC1US gcc_1ms=$GCC1MS asan_ubsan=$SAN clang=$CLANG"
+          if [ "$GCC1US" != "success" ] || [ "$GCC1MS" != "success" ] || \
+             [ "$SAN" != "success" ] || [ "$CLANG" != "success" ]; then
+            echo "ERROR: One or more verification checks failed."
+            exit 1
+          fi
+
+  coverage:
+    name: Coverage (gcovr)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instrument existing test targets
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/gcovr"
+          "$RUNNER_TEMP/gcovr/bin/pip" install gcovr==8.3
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_C_FLAGS=--coverage
+          cmake --build build -j2
+          cmake -S test -B build-ms -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_C_FLAGS=--coverage -DSSCP_TEST_TICK_SCALE=1
+          cmake --build build-ms --target sscp_virtual -j2
+
+      - name: Run CTest including lib
+        shell: bash
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Collect quick sweep coverage
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 test/virtual/sweep.py build/sscp_virtual --profile quick --cc all --jobs 1 --out quick
+
+      - name: Replay timeout and send queue rollback cases at 1 ms
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for cc in aimd cubic; do
+            python3 test/run.py build-ms/sscp_virtual --backend virtual --mode "$cc" \
+              --bytes 8388608 --mbps 100 --delay-ms 1 --loss-ppm 30000 --seed 7 --out "replay/$cc"
+          done
+          python3 test/run.py build-ms/sscp_virtual --backend virtual --mode prob \
+            --bytes 1073741824 --mbps 1000 --send-backlog-bytes 1073741824 --out replay/backlog
+
+      - name: Report executable lines, functions and branches
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results/coverage
+          "$RUNNER_TEMP/gcovr/bin/gcovr" --root . --filter 'lib/' --filter 'sscp\.c$' \
+            --html-details results/coverage/index.html \
+            --json-summary results/coverage/summary.json \
+            --txt results/coverage/lines.txt \
+            --print-summary build build-ms
+          [ -f build/Testing/Temporary/LastTest.log ] && cp build/Testing/Temporary/LastTest.log results/coverage/LastTest.log || true
+          [ -f quick/report.md ] && cp quick/report.md results/coverage/quick-report.md || true
+          [ -d replay ] && cp -r replay results/coverage/replay || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-part-coverage
+          path: results/coverage/
+          retention-days: 7
+
+  wan-baseline:
+    name: Real-WAN Baseline (34x3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve WAN CC list
+        shell: bash
+        env:
+          CC_INPUT: ${{ inputs.cc || 'all' }}
+        run: |
+          case "$CC_INPUT" in
+            all)   WAN_CC="prob,cubic,aimd" ;;
+            both)  WAN_CC="prob,cubic" ;;
+            aimd)  WAN_CC="aimd" ;;
+            cubic) WAN_CC="cubic" ;;
+            prob)  WAN_CC="prob" ;;
+            *)     WAN_CC="prob,cubic,aimd" ;;
+          esac
+          echo "WAN_CC=$WAN_CC" >> "$GITHUB_ENV"
+
+      - name: Build and run explicit baseline_ref (if specified)
+        if: ${{ inputs.baseline_ref != '' }}
+        shell: bash
+        env:
+          BASELINE_REF: ${{ inputs.baseline_ref }}
+        run: |
+          set -euo pipefail
+          git worktree add baseline-src "$BASELINE_REF"
+          python3 test/wan_baseline/run_wan_baseline.py \
+            --sscp-dir baseline-src \
+            --cc "$WAN_CC" \
+            --jobs 4 \
+            --out build-wan-base
+          git worktree remove --force baseline-src
+          echo "BASELINE_ARGS=--baseline build-wan-base/results.json --baseline-label $BASELINE_REF" >> "$GITHUB_ENV"
+
+      - name: Download previous main WAN baseline
+        if: ${{ inputs.baseline_ref == '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUR_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p prev-baseline
+          FOUND=""
+          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 15 \
+            --json databaseId,headSha,conclusion \
+            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
+          while read -r PREV_ID PREV_SHA; do
+            [ -z "$PREV_ID" ] && continue
+            rm -rf prev-baseline/*
+            if gh run download "$PREV_ID" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
+              CAND=$(find prev-baseline -type f -path '*/wan/results.json' | head -n 1 || true)
+              if [ -n "$CAND" ]; then
+                echo "BASELINE_ARGS=--baseline $CAND --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+                FOUND=1
+                break
+              fi
+            fi
+          done <<< "$RUNS"
+          if [ -z "$FOUND" ]; then
+            LEGACY=$(gh run list --workflow wan-baseline.yml --branch main --status completed --limit 10 \
+              --json databaseId,headSha,conclusion \
+              --jq ".[] | select(.conclusion == \"success\" or .conclusion == \"failure\") | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
+            while read -r PREV_ID PREV_SHA; do
+              [ -z "$PREV_ID" ] && continue
+              rm -rf prev-baseline/*
+              if gh run download "$PREV_ID" -n wan-baseline-report -D prev-baseline 2>/dev/null && [ -f prev-baseline/results.json ]; then
+                echo "BASELINE_ARGS=--baseline prev-baseline/results.json --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+                break
+              fi
+            done <<< "$LEGACY"
+          fi
+
+      - name: Verify WAN link simulator invariants (T1-T8)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 test/wan_baseline/verify_netsim.py
+
+      - name: Run Real-WAN dataset baseline suite (observation only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 test/wan_baseline/run_wan_baseline.py \
+            --cc "$WAN_CC" \
+            --jobs 4 \
+            --out build-wan-baseline \
+            ${BASELINE_ARGS:-}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-part-wan
+          path: |
+            build-wan-baseline/report.md
+            build-wan-baseline/results.csv
+            build-wan-baseline/results.json
+          retention-days: 7
+
+  quick-sweep:
+    name: Quick Sweep (39 cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build virtual driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target sscp_virtual -j2
+
+      - name: Download previous main quick-sweep baseline
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUR_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p prev-baseline
+          FOUND=""
+          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 15 \
+            --json databaseId,headSha,conclusion \
+            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
+          while read -r PREV_ID PREV_SHA; do
+            [ -z "$PREV_ID" ] && continue
+            rm -rf prev-baseline/*
+            if gh run download "$PREV_ID" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
+              CAND=$(find prev-baseline -type f -path '*/quick/sweep.csv' | head -n 1 || true)
+              if [ -n "$CAND" ]; then
+                echo "BASELINE_ARGS=--baseline $CAND --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+                FOUND=1
+                break
+              fi
+            fi
+          done <<< "$RUNS"
+          if [ -z "$FOUND" ]; then
+            LEGACY=$(gh run list --workflow virtual-network.yml --branch main --status completed --limit 10 \
+              --json databaseId,headSha,conclusion \
+              --jq ".[] | select(.conclusion == \"success\" or .conclusion == \"failure\") | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
+            while read -r PREV_ID PREV_SHA; do
+              [ -z "$PREV_ID" ] && continue
+              rm -rf prev-baseline/*
+              if gh run download "$PREV_ID" -n quick-sweep-report -D prev-baseline 2>/dev/null && [ -f prev-baseline/sweep.csv ]; then
+                echo "BASELINE_ARGS=--baseline prev-baseline/sweep.csv --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+                break
+              fi
+            done <<< "$LEGACY"
+          fi
+
+      - name: Run deduplicated quick network sweep
+        shell: bash
+        env:
+          CC: ${{ inputs.cc || 'all' }}
+        run: |
+          set -euo pipefail
+          python3 test/virtual/sweep.py build/sscp_virtual \
+            --config test/virtual/network_sweep.json \
+            --profile quick --cc "$CC" --jobs 4 \
+            --out results/quick ${BASELINE_ARGS:-}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-part-quick
+          path: |
+            results/quick/report.md
+            results/quick/sweep.csv
+          retention-days: 7
+
+  sweep:
+    name: Full Sweep (shard ${{ matrix.shard }}/8)
+    if: ${{ inputs.scope != 'fast' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build virtual driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target sscp_virtual -j2
+
+      - name: Sweep configured network environments
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile || 'scenarios' }}
+          CC: ${{ inputs.cc || 'all' }}
+        run: |
+          set -euo pipefail
+          python3 test/virtual/sweep.py build/sscp_virtual \
+            --config test/virtual/network_sweep.json \
+            --profile "$PROFILE" --cc "$CC" \
+            --shard-index ${{ matrix.shard }} --shard-count 8 \
+            --jobs 2 --out results/shard-${{ matrix.shard }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-part-sweep-shard-${{ matrix.shard }}
+          path: |
+            results/**/*.json
+            results/**/*.csv
+            results/**/*.md
+            results/**/failure.log
+          retention-days: 7
+
+  scale-stress:
+    name: Scale & Stress (1 GiB + Multi-flow)
+    if: ${{ inputs.scope != 'fast' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build virtual and UDP drivers
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target sscp_virtual sscp_udp -j2
+
+      - name: Virtual 1 GiB transfer (PROB, AIMD, CUBIC)
+        id: virt1g
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          for cc in prob aimd cubic; do
+            python3 test/run.py build/sscp_virtual --backend virtual --mode "$cc" \
+              --bytes 1073741824 --mbps 1000 --out "results/transfers/virtual-1g-$cc" || rc=1
+          done
+          exit "$rc"
+
+      - name: Linux UDP 1 GiB file transfer (PROB, AIMD, CUBIC)
+        id: udp1g
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          for cc in prob aimd cubic; do
+            python3 test/run.py build/sscp_udp --file-test --mode "$cc" \
+              --bytes 1073741824 --out "results/transfers/linux-udp-1g-$cc" || rc=1
+          done
+          exit "$rc"
+
+      - name: Multi-flow fairness, reorder, policer, and blackout checks
+        id: stress
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results/stress
+          rc=0
+          run_case() {
+            local name="$1"
+            shift
+            rm -f results/stress/summary.json
+            if ! (cd results/stress && ../../build/sscp_virtual "$@"); then
+              rc=1
+            fi
+            if [ -f results/stress/summary.json ]; then
+              mv results/stress/summary.json "results/stress/${name}.json"
+            fi
+          }
+          run_case prob_8f_fifo --flows 8 --cc 0 --seconds 10 --mbps 100 --delay-ms 25 --queue-packets 100
+          run_case prob_cubic_4f --flows 4 --cc-list prob,prob,cubic,cubic --seconds 10 --mbps 100 --delay-ms 25 --queue-packets 100
+          run_case prob_4f_policer --flows 4 --cc 0 --seconds 10 --mbps 100 --delay-ms 25 --policer-burst 32768
+          run_case prob_reorder_loss --bytes 8388608 --cc 0 --mbps 100 --delay-ms 25 --reorder-ppm 300000 --reorder-delay-ms 15 --loss-ppm 50000 --seed 7
+          run_case prob_blackout_3s --bytes 4194304 --cc 0 --mbps 100 --delay-ms 50 --blackout-start-ms 500 --blackout-ms 3000
+          exit "$rc"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-part-transfers
+          path: |
+            results/stress/
+            results/transfers/
+            !results/transfers/**/*.bin
+            !results/transfers/**/*.log
+          retention-days: 7
+
+      - name: Check all scale and stress sub-checks passed
+        if: always()
+        env:
+          VIRT1G: ${{ steps.virt1g.outcome }}
+          UDP1G: ${{ steps.udp1g.outcome }}
+          STRESS: ${{ steps.stress.outcome }}
+        shell: bash
+        run: |
+          echo "virtual_1g=$VIRT1G udp_1g=$UDP1G stress=$STRESS"
+          if [ "$VIRT1G" != "success" ] || [ "$UDP1G" != "success" ] || [ "$STRESS" != "success" ]; then
+            echo "ERROR: One or more scale/stress checks failed."
+            exit 1
+          fi
+
+  netns-arena:
+    name: Linux netns Arena (vs CUBIC/BBR)
+    if: ${{ inputs.scope != 'fast' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build sscp_udp
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target sscp_udp -j2
+
+      - name: Run Linux netns cross-protocol arena
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo python3 test/netns/run_arena.py build/sscp_udp --out results/arena
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-part-arena
+          path: results/arena/
+          retention-days: 7
+
+  summary:
+    name: Version Archive & Summary
+    needs: [verify, coverage, wan-baseline, quick-sweep, sweep, scale-stress, netns-arena]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute version metadata
+        id: meta
+        shell: bash
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          TS_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "timestamp_utc=$TS_UTC" >> "$GITHUB_OUTPUT"
+          mkdir -p version-archive
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ci-part-verify
+          path: version-archive/verify
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ci-part-coverage
+          path: version-archive/coverage
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ci-part-wan
+          path: version-archive/wan
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ci-part-quick
+          path: version-archive/quick
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ci-part-transfers
+          path: version-archive/transfers
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ci-part-arena
+          path: version-archive/arena
+
+      - uses: actions/download-artifact@v4
+        if: ${{ needs.sweep.result != 'skipped' }}
+        continue-on-error: true
+        with:
+          pattern: ci-part-sweep-shard-*
+          merge-multiple: true
+          path: sweep-shards
+
+      - name: Download previous main sweep baseline
+        if: ${{ needs.sweep.result != 'skipped' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUR_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p prev-baseline
+          FOUND=""
+          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 15 \
+            --json databaseId,headSha,conclusion \
+            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
+          while read -r PREV_ID PREV_SHA; do
+            [ -z "$PREV_ID" ] && continue
+            rm -rf prev-baseline/*
+            if gh run download "$PREV_ID" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
+              CAND=$(find prev-baseline -type f -path '*/sweep/sweep.csv' | head -n 1 || true)
+              if [ -n "$CAND" ]; then
+                echo "BASELINE_ARGS=--baseline $CAND --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+                FOUND=1
+                break
+              fi
+            fi
+          done <<< "$RUNS"
+          if [ -z "$FOUND" ]; then
+            LEGACY=$(gh run list --workflow nightly.yml --branch main --status completed --limit 10 \
+              --json databaseId,headSha,conclusion \
+              --jq ".[] | select(.conclusion == \"success\" or .conclusion == \"failure\") | \"\(.databaseId) \(.headSha[0:7])\"" 2>/dev/null || true)
+            while read -r PREV_ID PREV_SHA; do
+              [ -z "$PREV_ID" ] && continue
+              rm -rf prev-baseline/*
+              if gh run download "$PREV_ID" -n network-report -D prev-baseline 2>/dev/null && [ -f prev-baseline/sweep.csv ]; then
+                echo "BASELINE_ARGS=--baseline prev-baseline/sweep.csv --baseline-label commit-$PREV_SHA(run-$PREV_ID)" >> "$GITHUB_ENV"
+                break
+              fi
+            done <<< "$LEGACY"
+          fi
+
+      - name: Merge sweep shards and archive sweep outputs
+        id: merge
+        if: ${{ needs.sweep.result != 'skipped' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p version-archive/sweep
+          MERGE_RC=0
+          if compgen -G "sweep-shards/shard-*" > /dev/null; then
+            python3 test/virtual/sweep.py --merge sweep-shards ${BASELINE_ARGS:-} || MERGE_RC=$?
+            [ -f sweep-shards/report.md ] && cp sweep-shards/report.md version-archive/sweep/report.md || true
+            [ -f sweep-shards/sweep.csv ] && cp sweep-shards/sweep.csv version-archive/sweep/sweep.csv || true
+            FAIL_LOGS=$(find sweep-shards -name 'failure.log' 2>/dev/null || true)
+            if [ -n "$FAIL_LOGS" ]; then
+              mkdir -p version-archive/sweep/failures
+              while IFS= read -r flog; do
+                [ -z "$flog" ] && continue
+                rel="${flog#sweep-shards/}"
+                flat="${rel//\//__}"
+                cp "$flog" "version-archive/sweep/failures/$flat"
+              done <<< "$FAIL_LOGS"
+            fi
+          else
+            MERGE_RC=1
+          fi
+          echo "merge_rc=$MERGE_RC" >> "$GITHUB_OUTPUT"
+
+      - name: Build unified version manifest
+        env:
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          TIMESTAMP_UTC: ${{ steps.meta.outputs.timestamp_utc }}
+          SCOPE: ${{ inputs.scope || 'full' }}
+          PROFILE: ${{ inputs.profile || 'scenarios' }}
+          CC: ${{ inputs.cc || 'all' }}
+          BASELINE_REF: ${{ inputs.baseline_ref || '' }}
+          RES_VERIFY: ${{ needs.verify.result }}
+          RES_COVERAGE: ${{ needs.coverage.result }}
+          RES_WAN: ${{ needs.wan-baseline.result }}
+          RES_QUICK: ${{ needs.quick-sweep.result }}
+          RES_SWEEP: ${{ needs.sweep.result }}
+          RES_SCALE: ${{ needs.scale-stress.result }}
+          RES_ARENA: ${{ needs.netns-arena.result }}
+          MERGE_RC: ${{ steps.merge.outputs.merge_rc || '0' }}
+        run: |
+          python3 - <<'PY'
+          import csv, json, os, pathlib
+
+          root = pathlib.Path("version-archive")
+          jobs = {
+              "verify": os.environ["RES_VERIFY"],
+              "coverage": os.environ["RES_COVERAGE"],
+              "wan-baseline": os.environ["RES_WAN"],
+              "quick-sweep": os.environ["RES_QUICK"],
+              "sweep": os.environ["RES_SWEEP"],
+              "scale-stress": os.environ["RES_SCALE"],
+              "netns-arena": os.environ["RES_ARENA"],
+          }
+          if jobs["sweep"] != "skipped":
+              jobs["sweep-merge"] = "success" if os.environ["MERGE_RC"] == "0" else "failure"
+
+          metrics = {}
+          vpath = root / "verify" / "status.json"
+          if vpath.exists():
+              metrics["verify"] = json.loads(vpath.read_text(encoding="utf-8"))
+
+          cpath = root / "coverage" / "summary.json"
+          if cpath.exists():
+              cov = json.loads(cpath.read_text(encoding="utf-8"))
+              metrics["coverage"] = {
+                  "line_percent": cov.get("line_percent"),
+                  "function_percent": cov.get("function_percent"),
+                  "branch_percent": cov.get("branch_percent"),
+                  "line_covered": cov.get("line_covered"),
+                  "line_total": cov.get("line_total"),
+              }
+
+          for name in ("quick", "sweep"):
+              spath = root / name / "sweep.csv"
+              if spath.exists():
+                  with spath.open(encoding="utf-8") as f:
+                      rows = list(csv.DictReader(f))
+                  passed = sum(1 for r in rows if str(r.get("success", "")).lower() == "true")
+                  metrics[name] = {"passed": passed, "total": len(rows)}
+
+          wpath = root / "wan" / "results.json"
+          if wpath.exists():
+              wdata = json.loads(wpath.read_text(encoding="utf-8"))
+              results = wdata.get("results", {})
+              if isinstance(results, dict):
+                  metrics["wan"] = {
+                      "scenarios": len(results),
+                      "ccs": wdata.get("ccs", []),
+                      "total_runs": sum(len(v) for v in results.values() if isinstance(v, dict)),
+                  }
+
+          apath = root / "arena" / "results.json"
+          if apath.exists():
+              adata = json.loads(apath.read_text(encoding="utf-8"))
+              cases = adata.get("results", []) if isinstance(adata, dict) else []
+              metrics["arena"] = {
+                  "total": len(cases),
+                  "passed": sum(1 for c in cases if c.get("status") == "PASS"),
+                  "skipped": sum(1 for c in cases if c.get("status") == "SKIP"),
+                  "failed": sum(1 for c in cases if c.get("status") == "FAIL"),
+              }
+
+          manifest = {
+              "commit": os.environ["GITHUB_SHA"],
+              "short_sha": os.environ["SHORT_SHA"],
+              "ref": os.environ["GITHUB_REF"],
+              "event": os.environ["GITHUB_EVENT_NAME"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_number": os.environ["GITHUB_RUN_NUMBER"],
+              "timestamp_utc": os.environ["TIMESTAMP_UTC"],
+              "scope": os.environ["SCOPE"],
+              "profile": os.environ["PROFILE"],
+              "cc": os.environ["CC"],
+              "baseline_ref": os.environ["BASELINE_REF"],
+              "jobs": jobs,
+              "metrics": metrics,
+          }
+          (root / "manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - uses: actions/upload-artifact@v4
+        id: archive
+        if: always()
+        with:
+          name: sscp-version-${{ steps.meta.outputs.short_sha }}
+          path: version-archive/
+          retention-days: 90
+
+      - name: Publish unified version summary
+        if: always()
+        env:
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          ARCHIVE_URL: ${{ steps.archive.outputs.artifact-url }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          root = pathlib.Path("version-archive")
+          manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+          parts = []
+
+          parts.append(f"# SSCP CI Version Report (`{os.environ['SHORT_SHA']}`)\n")
+          parts.append(
+              f"- **Commit**: `{manifest['commit']}` | **Ref**: `{manifest['ref']}` | "
+              f"**Scope**: `{manifest['scope']}` | **UTC**: `{manifest['timestamp_utc']}`\n"
+          )
+          if os.environ.get("ARCHIVE_URL"):
+              parts.append(
+                  f"- **Unified Version Archive (90d)**: "
+                  f"[Download `sscp-version-{os.environ['SHORT_SHA']}`]({os.environ['ARCHIVE_URL']})\n"
+              )
+
+          badge = {
+              "success": "PASS",
+              "failure": "FAIL",
+              "cancelled": "CANCELLED",
+              "skipped": "SKIPPED",
+          }
+          parts.append("\n## Module Status\n")
+          parts.append("| Module | Result |")
+          parts.append("|:---|:---:|")
+          for k, v in manifest["jobs"].items():
+              parts.append(f"| `{k}` | **{badge.get(v, v)}** |")
+
+          vstat = manifest.get("metrics", {}).get("verify")
+          if vstat:
+              parts.append("\n### Verify Breakdown\n")
+              parts.append("| Check | Result |")
+              parts.append("|:---|:---:|")
+              for k, v in vstat.items():
+                  parts.append(f"| `{k}` | **{badge.get(v, v)}** |")
+
+          cpath = root / "coverage" / "summary.json"
+          if cpath.exists():
+              cov = json.loads(cpath.read_text(encoding="utf-8"))
+              parts.append("\n## Coverage (`sscp.c` + `lib/`)\n")
+              parts.append("| Source | Lines | Functions | Branches |")
+              parts.append("|:---|---:|---:|---:|")
+              for row in cov["files"] + [dict(cov, filename="Total")]:
+                  cells = [
+                      f"{row[k + '_covered']}/{row[k + '_total']} ({row[k + '_percent']}%)"
+                      for k in ("line", "function", "branch")
+                  ]
+                  parts.append(f"| {row['filename']} | " + " | ".join(cells) + " |")
+
+          def append_md(title, rel_path):
+              p = root / rel_path
+              if p.exists():
+                  parts.append(f"\n---\n\n## {title}\n\n" + p.read_text(encoding="utf-8").strip() + "\n")
+
+          append_md("Real-WAN Dataset Baseline", "wan/report.md")
+          if manifest["jobs"].get("sweep") != "skipped":
+              if (root / "sweep" / "report.md").exists():
+                  append_md("Full Network Sweep", "sweep/report.md")
+              else:
+                  parts.append("\n---\n\n## Full Network Sweep\n\nFAIL: merged sweep report was not produced.\n")
+          append_md("Quick Network Sweep", "quick/report.md")
+
+          stress_dir = root / "transfers" / "stress"
+          transfer_dir = root / "transfers" / "transfers"
+          if stress_dir.exists() or transfer_dir.exists():
+              parts.append("\n---\n\n## Scale & Multi-Flow Stress\n")
+              if stress_dir.exists():
+                  parts.append("| Case | OK | Flows | Received (MiB) | Jain | Wire | RTOs |")
+                  parts.append("|:---|:---:|---:|---:|---:|---:|---:|")
+                  for p in sorted(stress_dir.glob("*.json")):
+                      d = json.loads(p.read_text(encoding="utf-8"))
+                      j = d.get("jain_index")
+                      j_str = "N/A" if j is None else f"{j:.3f}"
+                      parts.append(
+                          f"| {p.stem} | {'PASS' if d.get('success') else 'FAIL'} | "
+                          f"{d.get('flows', 1)} | {d.get('received_bytes', 0) / 2**20:.2f} | "
+                          f"{j_str} | {d.get('wire_amplification', 1.0):.3f}x | {d.get('timeouts', 0)} |"
+                      )
+              if transfer_dir.exists():
+                  for r in sorted(transfer_dir.glob("*/report.md")):
+                      parts.append("\n" + r.read_text(encoding="utf-8").strip() + "\n")
+
+          append_md("Linux netns Cross-Protocol Arena", "arena/report.md")
+
+          text = "\n".join(parts) + "\n"
+          max_bytes = 900 * 1024
+          raw = text.encode("utf-8")
+          if len(raw) > max_bytes:
+              text = raw[:max_bytes].decode("utf-8", errors="ignore") + (
+                  "\n\n> Summary truncated to stay within GitHub Step Summary 1 MiB limit. "
+                  "Download the unified version archive above for full reports.\n"
+              )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              out.write(text)
+          PY
+
+      - name: Enforce overall pipeline status
+        env:
+          RES_VERIFY: ${{ needs.verify.result }}
+          RES_COVERAGE: ${{ needs.coverage.result }}
+          RES_WAN: ${{ needs.wan-baseline.result }}
+          RES_QUICK: ${{ needs.quick-sweep.result }}
+          RES_SWEEP: ${{ needs.sweep.result }}
+          RES_SCALE: ${{ needs.scale-stress.result }}
+          RES_ARENA: ${{ needs.netns-arena.result }}
+          MERGE_RC: ${{ steps.merge.outputs.merge_rc || '0' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          FAILED=()
+          check_job() {
+            local name="$1"
+            local res="$2"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              FAILED+=("${name}=${res}")
+            fi
+          }
+          check_job "verify" "$RES_VERIFY"
+          check_job "coverage" "$RES_COVERAGE"
+          check_job "wan-baseline" "$RES_WAN"
+          check_job "quick-sweep" "$RES_QUICK"
+          check_job "sweep" "$RES_SWEEP"
+          check_job "scale-stress" "$RES_SCALE"
+          check_job "netns-arena" "$RES_ARENA"
+          if [ "$RES_SWEEP" != "skipped" ] && [ "$MERGE_RC" != "0" ]; then
+            FAILED+=("sweep-merge=rc:${MERGE_RC}")
+          fi
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            echo "ERROR: CI failed modules: ${FAILED[*]}"
+            exit 1
+          fi
+          echo "All executed CI modules succeeded."
