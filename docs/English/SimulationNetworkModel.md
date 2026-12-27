@@ -328,7 +328,7 @@ SSCP unifies both synthetic virtual-network testing and WAN trace replay on a **
 2. **Event-driven shell ([`vnet.c`](../../test/sim/vnet.c), SSCP harness)**:
    - Reuses `lib/rbtree` as the propagation queue keyed by `deliver_ns` (FIFO-stable for equal keys, $O(1)$ earliest-event lookup via `first_node`);
    - [`vnet_step_to()`](../../test/sim/vnet.c#L338) jumps directly to the earliest packet arrival or target tick at a default $1\text{ }\mu\text{s}$ clock, draining forward arrivals, then reverse arrivals, then running protocol timers;
-   - Supports deterministic event recording (`vnet_record`) and step-by-step replay (`vnet_replay_step`); [case_transfer.c](../../test/virtual/case_transfer.c) automatically writes `fail.repro` on test failure.
+   - Supports deterministic event recording (`vnet_record`) and unified-loop replay (`vnet_replay_open` reusing `vnet_step_to` for bit-for-bit packet/timer equivalence); [case_transfer.c](../../test/virtual/case_transfer.c) automatically writes `fail.repro` on test failure.
 
 ### 9.2 Drivers & Accounting Conventions
 

@@ -198,6 +198,7 @@ int main(int argc, char **argv)
     const char *record_path = NULL;
     const char *replay_path = NULL;
     FILE *rec_fp = NULL;
+    FILE *rep_fp = NULL;
     int cc = SSCP_CC_AIMD;
     int cc_list[MAX_FLOWS];
     int cc_list_len = 0;
@@ -263,7 +264,7 @@ int main(int argc, char **argv)
     }
 
     if (flows < 1 || flows > MAX_FLOWS || (!total && !seconds) ||
-        loss > 1000000 || !timeout)
+        loss > 1000000 || !timeout || (record_path && replay_path))
         return 2;
     if (!backlog_explicit && flows >= 32)
         backlog = 65536U;
@@ -311,6 +312,10 @@ int main(int argc, char **argv)
         if (!rec_fp) return 2;
         vnet_record(rec_fp);
     }
+    if (replay_path) {
+        rep_fp = fopen(replay_path, "rb");
+        if (!rep_fp || vnet_replay_open(rep_fp)) return 2;
+    }
 
     if (sscp_init((size_t)flows * 4U + 16U)) return 2;
     for (f = 0; f < flows; ++f) {
@@ -350,26 +355,7 @@ int main(int argc, char **argv)
            flows, total, seconds, rate ? "serialized link" : "fixed delay without serialization",
            rate, delay, loss, seed);
 
-    if (replay_path) {
-        FILE *rfp = fopen(replay_path, "rb");
-        int rr = 0;
-        if (!rfp) {
-            aborted = 1;
-        } else {
-            while ((rr = vnet_replay_step(rfp)) > 0) {
-                steps = sscp_now_time();
-                for (f = 0; f < flows; ++f) {
-                    if (transfer_step(&a[f]) || transfer_step(&b[f])) { aborted = 1; break; }
-                }
-                if (aborted) break;
-            }
-            fclose(rfp);
-            if (rr < 0) aborted = 1;
-        }
-        steps = sscp_now_time();
-        if (!aborted && sequence_ok)
-            ok = 1;
-    } else {
+    {
         uint64_t events = 0;
         while (steps < max_steps) {
             uint64_t target = max_steps;
@@ -516,6 +502,7 @@ int main(int argc, char **argv)
     }
     fclose(summary);
     if (rec_fp) fclose(rec_fp);
+    if (rep_fp) fclose(rep_fp);
     if (g_pkt_csv) fclose(g_pkt_csv);
     if (g_state_csv) fclose(g_state_csv);
     if (g_deliv_csv) fclose(g_deliv_csv);

@@ -48,7 +48,7 @@ struct netlink_ch *vnet_channel(unsigned direction);
 void vnet_observe(vnet_observer callback);
 void vnet_filter(vnet_filter_fn callback);
 void vnet_record(FILE *fp);
-int vnet_replay_step(FILE *fp);
+int vnet_replay_open(FILE *fp);
 
 void vnet_attach_with(struct transfer *a, struct transfer *b, vnet_transfer_fn fn);
 void vnet_attach_flow_with(int fd, struct transfer *t, vnet_transfer_fn fn);

@@ -24,9 +24,9 @@ cmake --build test/build -j
 
 Pass `-DSSCP_TEST_TICK_SCALE=1` to build with a 1 ms clock tick (default `1000`, i.e., 1 µs resolution).
 
-### 2. Run CTest Suites (47 Registered Tests)
+### 2. Run CTest Suites (48 Registered Tests)
 
-CTest registers **47 tests**: `lib` (6) + `virtual` (34: 9 `proto_*` unit tests, 4 handshake tests, close, recovery, 9 single-flow transfer scenarios, and 10 homogeneous-RTT multi-flow scenarios `transfer_mf_*` covering `2..256` flows) + `real` localhost UDP (7):
+CTest registers **48 tests**: `lib` (6) + `virtual` (35: 9 `proto_*` unit tests, 4 handshake tests, close, recovery, deterministic replay verification, 9 single-flow transfer scenarios, and 10 homogeneous-RTT multi-flow scenarios `transfer_mf_*` covering `2..256` flows) + `real` localhost UDP (7):
 
 ```sh
 # Data-structure & protocol unit tests (15 cases)
@@ -35,10 +35,10 @@ ctest --test-dir test/build -L "lib|protocol" --output-on-failure
 # Multi-flow transfer scenarios only (2..256 flows, 10 cases)
 ctest --test-dir test/build -L "multiflow" --output-on-failure
 
-# All deterministic suites (lib + virtual, 40 cases)
+# All deterministic suites (lib + virtual, 41 cases)
 ctest --test-dir test/build -L "lib|virtual" --output-on-failure
 
-# Full suite including real UDP transfers (47 cases)
+# Full suite including real UDP transfers (48 cases)
 ctest --test-dir test/build --output-on-failure
 ```
 
@@ -106,8 +106,8 @@ All verification suites and benchmarks are unified into a **single workflow**, [
 
 | Module (`job`) | What It Verifies & Publishes |
 |---|---|
-| **`verify`** | GCC 1 µs full CTest (47), GCC 1 ms clock suite (40), **ASan + UBSan** across `lib`, `virtual`, and real UDP (`udp_transfer`, `udp_prob`, `udp_prob-prob`, 43), and **Clang** compatibility build & protocol suite (21); all four checks run to completion before gating. |
-| **`coverage`** | Full CTest (47) + 84-case Quick sweep + 1 ms replays reporting line, function, and branch coverage for `sscp.c` and `lib/` (≥90% core line target). |
+| **`verify`** | GCC 1 µs full CTest (48), GCC 1 ms clock suite (41), **ASan + UBSan** across `lib`, `virtual`, and real UDP (`udp_transfer`, `udp_prob`, `udp_prob-prob`, 44), and **Clang** compatibility build & protocol suite (21); all four checks run to completion before gating. |
+| **`coverage`** | Full CTest (48) + 84-case Quick sweep + 1 ms replays reporting line, function, and branch coverage for `sscp.c` and `lib/` (≥90% core line target). |
 | **`wan-baseline`** | 9 simulator invariant checks (T1–T9) + 34-scenario × 3-CC (102 runs) WAN benchmark with automatic diff; manual `baseline_ref` (e.g. `v4.0`) runs same-harness side-by-side version comparison. |
 | **`quick-sweep`** | Deduplicated 84-case Quick virtual network sweep (single + `1..256` multi-flow) with previous-run diff. |
 | **`sweep`** (8 shards) | Parallel 885-case full virtual network sweep (`scenarios`; configurable `profile` including `multiflow`, and `cc`), merged and diffed against history in `summary`. |

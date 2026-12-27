@@ -124,7 +124,8 @@ if(SSCP_TEST_TRANSFER)
     ${CMAKE_CURRENT_BINARY_DIR}/results/mf-256
     ${CMAKE_CURRENT_BINARY_DIR}/results/reorder
     ${CMAKE_CURRENT_BINARY_DIR}/results/blackout
-    ${CMAKE_CURRENT_BINARY_DIR}/results/defaults)
+    ${CMAKE_CURRENT_BINARY_DIR}/results/defaults
+    ${CMAKE_CURRENT_BINARY_DIR}/results/replay)
   add_test(NAME transfer_smoke COMMAND sscp_virtual --bytes 8388625)
   set_tests_properties(transfer_smoke PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/smoke LABELS virtual)
@@ -182,4 +183,8 @@ if(SSCP_TEST_TRANSFER)
   add_test(NAME transfer_defaults COMMAND sscp_virtual_defaults --bytes 4194304 --cc 0 --mbps 100 --delay-ms 25 --loss-ppm 5000 --seed 7)
   set_tests_properties(transfer_defaults PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/results/defaults LABELS virtual)
+  add_test(NAME replay_deterministic COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/virtual/check_replay.py
+    $<TARGET_FILE:sscp_virtual> ${CMAKE_CURRENT_BINARY_DIR}/results/replay)
+  set_tests_properties(replay_deterministic PROPERTIES LABELS virtual TIMEOUT 60)
 endif()
