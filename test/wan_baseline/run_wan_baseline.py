@@ -3,7 +3,7 @@
 run_wan_baseline.py — Real-WAN Golden Dataset Benchmark & CI Regression Runner
 
 Zero external dependencies (Python 3 stdlib only).
-Compiles wan_bench.c directly against repo ../../sscp.c, executes the 34-case
+Compiles wan_bench.c directly against repo ../../sscp.c, executes the 38-case
 real-WAN + Policer + Mixed-FCT + 16-Flow suite in parallel, writes JSON/CSV/MD
 reports, and optionally compares against a previous run's results.json.
 """
@@ -26,7 +26,7 @@ REPO = HERE.parent.parent
 TRACES = HERE / 'traces'
 
 SCENARIOS = [
-    # 29 real-world trans-Pacific WAN traces (100 Mbps, 120-310s)
+    # 33 real-world trans-Pacific WAN traces (100 Mbps, 120-310s)
     {'id': 'R01_clean_5g',               'kind': 'single',    'trace': 'R01_clean_5g.csv',               'dur': 120, 'cap': 100, 'desc': 'Clean 5G (0.0% loss, 195ms)'},
     {'id': 'R19_phone_morning',          'kind': 'single',    'trace': 'R19_phone_morning.csv',          'dur': 120, 'cap': 100, 'desc': 'Phone Hotspot Morning (0.2% loss)'},
     {'id': 'R14_home_wifi_ripple',       'kind': 'single',    'trace': 'R14_home_wifi_ripple.csv',       'dur': 120, 'cap': 100, 'desc': 'Home WiFi 50ms Ripple + Blackout (3.7%)'},
@@ -56,6 +56,10 @@ SCENARIOS = [
     {'id': 'R72_bipkt_direct_wifi_7pct', 'kind': 'single',    'trace': 'R72_bipkt_direct_wifi_7pct.csv',     'dur': 140, 'cap': 100, 'desc': 'Bi-Packet Direct WiFi No-TUN Control (7.7% DL, 0% OOO, Tight RTT)'},
     {'id': 'R73_bipkt_peak_step_onset',  'kind': 'single',    'trace': 'R73_bipkt_peak_step_onset.csv',      'dur': 170, 'cap': 100, 'desc': 'Bi-Packet 20:00 Exact Step-Onset (+92ms, 2->47% DL)'},
     {'id': 'R74_bipkt_peak_step_off',    'kind': 'single',    'trace': 'R74_bipkt_peak_step_off.csv',        'dur': 170, 'cap': 100, 'desc': 'Bi-Packet 23:00 Exact Step-Off (-95ms, 48->0% DL)'},
+    {'id': 'R76_bipkt_daytime_slow37',   'kind': 'single',    'trace': 'R76_bipkt_daytime_slow37_step.csv',  'dur': 170, 'cap': 100, 'desc': 'Bi-Packet Daytime 1ms-i.i.d. 39% Slow-Bucket (+83ms Step)'},
+    {'id': 'R84_bipkt_peak_boxcar_63',   'kind': 'single',    'trace': 'R84_bipkt_peak_boxcar_36to63.csv',   'dur': 170, 'cap': 100, 'desc': 'Bi-Packet 20:00 1ms-i.i.d. Boxcar Step (36->63% DL)'},
+    {'id': 'R85_bipkt_morning_ul_frz',   'kind': 'single',    'trace': 'R85_bipkt_morning_ul_freeze.csv',    'dur': 140, 'cap': 100, 'desc': 'Bi-Packet Morning UL-Dominant Freeze (9.4s UL Blackout)'},
+    {'id': 'R86_bipkt_peak_ge13ms_subp', 'kind': 'single',    'trace': 'R86_bipkt_peak_ge13ms_subp.csv',     'dur': 140, 'cap': 100, 'desc': 'Bi-Packet Peak Periodic Short-Burst (8.5% DL, tau=13ms, 0.42x@50ms)'},
     # 3 synthetic policer / shallow-buffer safety checks
     {'id': 'P1_policer_1F_30M',          'kind': 'policer',   'nflows': 1, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 1F 30M'},
     {'id': 'P2_policer_2F_30M',          'kind': 'policer',   'nflows': 2, 'dur': 90, 'cap': 30, 'rtt': 180, 'burst': 32, 'desc': 'Zero-Buffer Policer 2F 30M'},

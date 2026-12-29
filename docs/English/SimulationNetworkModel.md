@@ -333,5 +333,5 @@ SSCP unifies both synthetic virtual-network testing and WAN trace replay on a **
 ### 9.2 Drivers & Accounting Conventions
 
 - **Synthetic virtual suite** ([case_transfer.c](../../test/virtual/case_transfer.c) and `test/virtual/` cases): default $1\text{ }\mu\text{s}$ clock, `wire_overhead = 0`, used for protocol correctness and single-factor experiments.
-- **WAN trace baseline** ([wan_bench.c](../../test/wan_baseline/wan_bench.c) + [run_wan_baseline.py](../../test/wan_baseline/run_wan_baseline.py)): loads measured traces on the same `vnet` engine with `wire_overhead = 42` and per-flow FIFO enabled across 34 benchmark scenarios.
+- **WAN trace baseline** ([wan_bench.c](../../test/wan_baseline/wan_bench.c) + [run_wan_baseline.py](../../test/wan_baseline/run_wan_baseline.py)): loads measured traces on the same `vnet` engine with `wire_overhead = 42` and per-flow FIFO enabled across 38 benchmark scenarios.
 - **Comparing across suites**: wire overhead (`+42` vs `+0`), loss placement (pre- vs post-bottleneck), and ordering mode are explicit per-channel fields; check these settings when comparing metrics across experiments.

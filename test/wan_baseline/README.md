@@ -1,14 +1,14 @@
 # Real-WAN Golden Dataset Baseline (`test/wan_baseline/`)
 
-Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`4.31 MB` total across 29 curated 130–315 s slices harvested Dec 3–26, 2026) plus 5 synthetic policer / shallow-buffer / mixed-FCT / multi-flow checks, wired into GitHub Actions (`.github/workflows/ci.yml`, `wan-baseline` job).
+Compact, deterministic real-world trans-Pacific WAN trace benchmark suite (`4.77 MB` total across 33 curated 130–315 s slices harvested Dec 3–29, 2026) plus 5 synthetic policer / shallow-buffer / mixed-FCT / multi-flow checks, wired into GitHub Actions (`.github/workflows/ci.yml`, `wan-baseline` job).
 
-On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 34 scenarios across `prob`, `cubic`, and `aimd`, automatically downloads the previous `main` run's `sscp-version-*` archive (`wan/results.json`) for per-CC inline regression diffs, and publishes the Markdown scorecard plus CSV/JSON artifacts.
+On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 38 scenarios across `prob`, `cubic`, and `aimd`, automatically downloads the previous `main` run's `sscp-version-*` archive (`wan/results.json`) for per-CC inline regression diffs, and publishes the Markdown scorecard plus CSV/JSON artifacts.
 
 The unified 1 µs simulator under `test/sim/` (`trace.c` + `netlink.c` + `vnet.c`, see [Simulation Network Model](../../docs/English/SimulationNetworkModel.md)) models per-packet stochastic loss, continuous-time Gilbert-Elliott bursts, explicit long outages, per-flow FIFO delivery clamping, and separate uplink/downlink loss rather than hard-slot replay (calibrated by `verify_netsim.py` invariants T1–T11 and the RFC 6534 bi-packet probe under `tools/wan-probe/`).
 
-## Suite Contents (34 Cases)
+## Suite Contents (38 Cases)
 
-### 29 Curated Real-WAN Slices (`traces/`, `4.31 MB` total)
+### 33 Curated Real-WAN Slices (`traces/`, `4.77 MB` total)
 | Trace | Access | Key Characteristics |
 |---|---|---|
 | `R01_clean_5g.csv` | USB 5G | Clean overnight baseline (`0.0%` loss, `195 ms` RTT) |
@@ -40,6 +40,10 @@ The unified 1 µs simulator under `test/sim/` (`trace.c` + `netlink.c` + `vnet.c
 | `R72_bipkt_direct_wifi_7pct.csv` | Direct Wi-Fi (No-TUN) | RFC 6534 bi-packet direct Wi-Fi control (`7.7%` DL, `0.00%` UL, `0%` OOO, tight `15.5 ms` p95 extra delay) |
 | `R73_bipkt_peak_step_onset.csv` | Home Wi-Fi | First RFC 6534 bi-packet `20:00` exact carrier step-onset (`+92 ms`, `2% → 47%` DL) |
 | `R74_bipkt_peak_step_off.csv` | Home Wi-Fi | First RFC 6534 bi-packet `23:00` exact carrier step-off (`-95 ms`, `48% → 0.0%` DL) |
+| `R76_bipkt_daytime_slow37_step.csv` | Home Wi-Fi | RFC 6534 bi-packet `1 ms`-verified daytime pure i.i.d. slow-bucket (`39%` DL, `0.94–1.00x` lift) with `+82.7 ms` internal base-RTT jump |
+| `R84_bipkt_peak_boxcar_36to63.csv` | Home Wi-Fi | RFC 6534 bi-packet `20:00` exact rectangular boxcar onset (`36% → 63.5%` DL, `1 ms`-verified Bernoulli `1.06–1.07x`) |
+| `R85_bipkt_morning_ul_freeze.csv` | Home Wi-Fi | RFC 6534 bi-packet morning uplink-dominant burst freeze (`188` UL blackout slots `≈ 9.4 s`, `0.6%` DL) |
+| `R86_bipkt_peak_ge13ms_subp.csv` | Home Wi-Fi | RFC 6534 bi-packet cross-day replicated periodic short-burst dropper (`8.5%` DL, `0.046%` OOO, `tau_b=13 ms`, `7.97x@1 ms → 0.42x@50 ms`) |
 
 ### 5 Safety & Concurrency Torture Checks
 - `P1_policer_1F_30M` & `P2_policer_2F_30M`: Zero-buffer token-bucket policer (`30 Mbps`, `180 ms`, `32 KB` burst)
@@ -50,7 +54,7 @@ The unified 1 µs simulator under `test/sim/` (`trace.c` + `netlink.c` + `vnet.c
 ## Local Usage
 
 ```bash
-# Run full 34-case suite (prob, cubic, aimd)
+# Run full 38-case suite (prob, cubic, aimd)
 python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
 
 # Compare against a previous local run's results.json

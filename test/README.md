@@ -11,7 +11,7 @@ This guide covers SSCP's unit tests, unified deterministic virtual network exper
 | **Data-Structure & Protocol Unit Tests (`Unit`)** | Directly verify `lib/` primitives and core protocol mechanisms (RTO head retransmit under `flight > cwnd`, RFC 8985 RACK scaling/ceiling/decay, 16/RTT timestamp sampling, SACK omission, zero-window persist, send rollback, overlap drop, lifecycle & 32-bit wrap) | `test/lib.c` + `test/virtual/case_protocol.c` + `case_recovery.c` + `case_handshake.c` + `case_close.c` |
 | **Unified Deterministic Virtual Network (`Virtual`)** | Single real transfer driver on the unified 1 µs `test/sim/` engine supporting single & `1..256` homogeneous-RTT multi-flow, byte/duration modes, loss, continuous uniform/exponential jitter, piecewise time-varying bandwidth (`--bw-schedule`), reordering, token-bucket policer, blackout, deterministic event record/replay (`fail.repro`), and opt-in raw CSV traces | `test/virtual/case_transfer.c` (`sscp_virtual`) + `test/sim/` (`trace.c`, `netlink.c`, `vnet.c`) + `sweep.py` + `sscptrace.py` |
 | **Real UDP & Linux `netns` Arena (`UDP`)** | Real OS socket I/O, bulk file integrity, and 4-namespace pure leaf-qdisc coexistence across 77 dataset-grounded scenarios (`--profile full`) comparing `sscp:prob/cubic/aimd` against Linux TCP `cubic/bbr/reno` (1–8 flows) | `test/common/udp_main.c` (`sscp_udp`) + `run.py` + `test/netns/run_arena.py` |
-| **Real-WAN Trace Replay (`WAN`)** | 29 curated trans-Pacific traces + 5 synthetic policer / shallow-buffer / mixed-FCT / 16-flow stress scenarios (34 total) on the same unified 1 µs `test/sim/` engine, with side-by-side historical version diff | `test/wan_baseline/` (`wan_bench.c` + `run_wan_baseline.py`) + `test/sim/` |
+| **Real-WAN Trace Replay (`WAN`)** | 33 curated trans-Pacific traces + 5 synthetic policer / shallow-buffer / mixed-FCT / 16-flow stress scenarios (38 total) on the same unified 1 µs `test/sim/` engine, with side-by-side historical version diff | `test/wan_baseline/` (`wan_bench.c` + `run_wan_baseline.py`) + `test/sim/` |
 
 ## Building and Running Tests
 
@@ -62,7 +62,7 @@ python3 test/virtual/sweep.py test/build/sscp_virtual \
 ### 4. Run Real-WAN Dataset Baseline & Cross-Version Comparison
 
 ```sh
-# Default 34 scenarios x 3 CCs (102 runs) on current checkout
+# Default 38 scenarios x 3 CCs (114 runs) on current checkout
 python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
 
 # Side-by-side comparison against a historical ref (e.g. v4.0) using the same harness
@@ -71,7 +71,7 @@ python3 test/wan_baseline/run_wan_baseline.py --sscp-dir baseline-src --out buil
 python3 test/wan_baseline/run_wan_baseline.py --baseline build-wan-base/results.json --baseline-label v4.0 --out build-wan-cur
 ```
 
-> **Note:** The 29 curated intercontinental traces plus 5 synthetic policer/concurrency checks (34 scenarios total) in [`test/wan_baseline/`](wan_baseline/README.md) serve as a deterministic real-WAN CI reference benchmark across `prob`, `cubic`, and `aimd`.
+> **Note:** The 33 curated intercontinental traces plus 5 synthetic policer/concurrency checks (38 scenarios total) in [`test/wan_baseline/`](wan_baseline/README.md) serve as a deterministic real-WAN CI reference benchmark across `prob`, `cubic`, and `aimd`.
 
 ### 5. Real UDP & Linux `netns` Coexistence Arena
 
@@ -108,7 +108,7 @@ All verification suites and benchmarks are unified into a **single workflow**, [
 |---|---|
 | **`verify`** | GCC 1 µs full CTest (52), GCC 1 ms clock suite (45), **ASan + UBSan** across `lib`, `virtual`, and real UDP (`udp_transfer`, `udp_prob`, `udp_prob-prob`, 48), and **Clang** compatibility build & protocol suite (21); all four checks run to completion before gating. |
 | **`coverage`** | Full CTest (52) + 102-case Quick sweep + 1 ms replays reporting line, function, and branch coverage for `sscp.c` and `lib/` (≥90% core line target). |
-| **`wan-baseline`** | 11 simulator invariant checks (T1–T11) + 34-scenario × 3-CC (102 runs) WAN benchmark with automatic diff; manual `baseline_ref` (e.g. `v4.0`) runs same-harness side-by-side version comparison. |
+| **`wan-baseline`** | 11 simulator invariant checks (T1–T11) + 38-scenario × 3-CC (114 runs) WAN benchmark with automatic diff; manual `baseline_ref` (e.g. `v4.0`) runs same-harness side-by-side version comparison. |
 | **`quick-sweep`** | Deduplicated 102-case Quick virtual network sweep (single + `1..256` multi-flow + jitter + step bandwidth) with previous-run diff. |
 | **`sweep`** (8 shards) | Parallel 939-case full virtual network sweep (`scenarios`; configurable `profile` including `multiflow`, and `cc`), merged and diffed against history in `summary`. |
 | **`scale-stress`** | **1 GiB** virtual & real Linux UDP transfers (`PROB`, `AIMD`, `CUBIC`) plus `8/16/64/128/256`-flow fairness, mixed `prob/cubic` 4-flow, 8-flow 1% loss, 4-flow policer, high reorder/loss, and 3 s blackout checks. |

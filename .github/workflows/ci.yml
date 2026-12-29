@@ -199,7 +199,7 @@ jobs:
           retention-days: 7
 
   wan-baseline:
-    name: Real-WAN Baseline (34x3)
+    name: Real-WAN Baseline (38x3)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
