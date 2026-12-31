@@ -66,20 +66,20 @@ uint32_t sscp_get_cookie(int fd);
 - **0-RTT cookie fast handshake**:
   1. On the server side, call `sscp_set_peer(fd, peer_id)` (e.g., a hash of the client endpoint) before feeding packets into `sscp_input`.
   2. After an initial 1-RTT handshake, the client caches the server-issued 32-bit cookie via `sscp_get_cookie(fd)`.
-  3. On subsequent connections, pass `cookie` together with early `data`/`len` to `sscp_connect` (up to `MSS - 4` bytes are piggybacked inside `CONNECT`; any remainder is sent once `ESTABLISHED`). If cookie validation fails, the server transparently falls back to a standard 1-RTT handshake and issues a fresh cookie.
+  3. On subsequent connections, pass `cookie` together with early `data`/`len` to `sscp_connect` (up to `SSCP_MSS - 4` bytes are piggybacked inside `CONNECT`; any remainder is sent once `ESTABLISHED`). If cookie validation fails, the server transparently falls back to a standard 1-RTT handshake and issues a fresh cookie.
   - **Security boundary**: The cookie is a lightweight path token, not cryptographic authentication or replay protection. Public-network deployments should rely on an outer encryption/authentication layer.
 
 ### 5. Input Packet Processing
 
 ```c
-int sscp_input(void *ctx, void *buf, size_t len);
+int sscp_input(void *ctx, const void *buf, size_t len);
 ```
 Passes an incoming UDP packet into the SSCP engine for parsing, sequencing, ACK generation, and state transitions.
 
 ### 6. Sending Data
 
 ```c
-int sscp_send(int fd, void *buf, size_t len);
+int sscp_send(int fd, const void *buf, size_t len);
 ```
 Queues user payload data into the transmission buffer.
 - Returns `0` on success.
@@ -93,21 +93,25 @@ int sscp_recv(int fd, void *buf, size_t len);
 ```
 Reads sequenced payload data from the receive buffer. Returns bytes copied, or `0` if no data is available.
 
-### 8. Connection Teardown
+### 8. Connection State & Teardown
 
 ```c
+int sscp_state(int fd);
 void sscp_close(int fd);
 int sscp_is_closed(int fd);
 ```
+`sscp_state` returns the current connection state (`SSCP_CLOSED`, `SSCP_SYN_SENT`, `SSCP_SYN_RECV`, `SSCP_ESTABLISHED`, `SSCP_FIN_WAIT`, `SSCP_LAST_ACK`), or `SSCP_ERR_GENERIC` if the stream does not exist.
 `sscp_close` triggers graceful closure (FIN handshake) after all queued data is delivered.
 `sscp_is_closed` checks whether the stream has reached the closed state.
 
 ### 9. Timer Processing
 
 ```c
+uint64_t sscp_timer_next(void);
 void sscp_timer_process(void);
 ```
-Processes active timers (pacing releases, retransmissions, keepalive). Must be called periodically by the event loop.
+`sscp_timer_next` returns ticks until the earliest active timer expires (`0` if already due, `UINT64_MAX` if no timer is armed), allowing `poll`/`epoll`/`kqueue` loops to sleep precisely without busy-polling.
+`sscp_timer_process` processes expired timers (pacing releases, retransmissions, keepalive). Must be called when `sscp_timer_next()` reaches `0` or periodically by the event loop.
 
 ## Threading Model
 

@@ -11,6 +11,20 @@
 #include "rbtree.h"
 #include "bitmap.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_MSC_VER)
+#define SSCP_PACKED_BEGIN __pragma(pack(push, 1))
+#define SSCP_PACKED_END   __pragma(pack(pop))
+#define SSCP_PACKED
+#else
+#define SSCP_PACKED_BEGIN
+#define SSCP_PACKED_END
+#define SSCP_PACKED __attribute__((packed))
+#endif
+
 typedef void (*sscp_timer_cb_t)(void *arg);
 typedef void *sscp_timer_handle_t;
 
@@ -37,11 +51,11 @@ struct sscp_timer {
 #define SSCP_RUN_DEBUG 0
 #define SSCP_DUMP_HDR  0
 
-#ifndef RETRANS_COUNT_MAX
-#define RETRANS_COUNT_MAX 15
+#ifndef SSCP_RETRANS_COUNT_MAX
+#define SSCP_RETRANS_COUNT_MAX 15
 #endif
-#ifndef CTRL_RETRANS_COUNT_MAX
-#define CTRL_RETRANS_COUNT_MAX 5
+#ifndef SSCP_CTRL_RETRANS_COUNT_MAX
+#define SSCP_CTRL_RETRANS_COUNT_MAX 5
 #endif
 #ifndef SSCP_RTO_INIT
 #define SSCP_RTO_INIT (500U * (SSCP_TICK_SCALE))
@@ -71,28 +85,28 @@ struct sscp_timer {
 #ifndef SSCP_RECV_LIMIT
 #define SSCP_RECV_LIMIT (1 << 24)
 #endif
-#ifndef SEND_WIN_INIT
-#define SEND_WIN_INIT (1 << 24)
+#ifndef SSCP_SEND_WIN_INIT
+#define SSCP_SEND_WIN_INIT (1 << 24)
 #endif
-#ifndef RECV_WIN_INIT
-#define RECV_WIN_INIT (1 << 24)
+#ifndef SSCP_RECV_WIN_INIT
+#define SSCP_RECV_WIN_INIT (1 << 24)
 #endif
-#ifndef CWND_WIN_MAX
-#define CWND_WIN_MAX  (1 << 20)
+#ifndef SSCP_CWND_WIN_MAX
+#define SSCP_CWND_WIN_MAX  (1 << 20)
 #endif
-#ifndef MTU
-#define MTU 1460
+#ifndef SSCP_MTU
+#define SSCP_MTU 1460
 #endif
-#define PERSIST_INTERVAL (200U * (SSCP_TICK_SCALE))
+#define SSCP_PERSIST_INTERVAL (200U * (SSCP_TICK_SCALE))
 #define SSCP_PACING_SHIFT 32U
 #define SSCP_GAIN_ONE_Q16 (1U << 16)
-#define CLOSE_TIMEOUT 100U
-#define KEEPALIVE_TIME 7200U
-#define KEEPALIVE_INTVL 75U
-#define KEEPALIVE_PROBES 9U
-#define MSS (MTU - sizeof(struct sscp_hdr))
-#define SEND_MEM_MAX  (1 << 30)
-#define RECV_MEM_MAX  (1 << 30)
+#define SSCP_CLOSE_TIMEOUT 100U
+#define SSCP_KEEPALIVE_TIME 7200U
+#define SSCP_KEEPALIVE_INTVL 75U
+#define SSCP_KEEPALIVE_PROBES 9U
+#define SSCP_MSS (SSCP_MTU - sizeof(struct sscp_hdr))
+#define SSCP_SEND_MEM_MAX  (1 << 30)
+#define SSCP_RECV_MEM_MAX  (1 << 30)
 
 struct sscp_transport_class {
     int (*send)(void *user, const void *buf, size_t len);
@@ -120,6 +134,7 @@ struct sscp_buf {
     uint32_t payload_off;
 };
 
+SSCP_PACKED_BEGIN
 struct sscp_hdr {
     uint32_t seq;
     uint32_t ack;
@@ -130,12 +145,13 @@ struct sscp_hdr {
     uint16_t cksum;
     uint16_t flags;
     uint32_t time_val;
-} __attribute__((packed));
+} SSCP_PACKED;
 
 struct sscp_sack_ext {
     uint32_t base_id;
     uint16_t map_words;
-} __attribute__((packed));
+} SSCP_PACKED;
+SSCP_PACKED_END
 
 #define SSCP_FLAG_DATA  0x01
 #define SSCP_FLAG_ACK   0x02
@@ -284,21 +300,17 @@ struct sscp_stream {
 /*
  * Greater than:
  */
-#define SEQ_GT_32(a,b)  ((int32_t)((a) - (b)) > 0)
-#define SEQ_GEQ_32(a,b) ((int32_t)((a) - (b)) >= 0)
-#define SEQ_LT_32(a,b)  ((int32_t)((a) - (b)) < 0)
-#define SEQ_LEQ_32(a,b) ((int32_t)((a) - (b)) <= 0)
+#define SSCP_SEQ_GT_32(a,b)  ((int32_t)((a) - (b)) > 0)
+#define SSCP_SEQ_GEQ_32(a,b) ((int32_t)((a) - (b)) >= 0)
+#define SSCP_SEQ_LT_32(a,b)  ((int32_t)((a) - (b)) < 0)
+#define SSCP_SEQ_LEQ_32(a,b) ((int32_t)((a) - (b)) <= 0)
 
-#define SEQ_GT_64(a,b)  ((int64_t)((a) - (b)) > 0)
-#define SEQ_GEQ_64(a,b) ((int64_t)((a) - (b)) >= 0)
-#define SEQ_LT_64(a,b)  ((int64_t)((a) - (b)) < 0)
-#define SEQ_LEQ_64(a,b) ((int64_t)((a) - (b)) <= 0)
+#define SSCP_SEQ_GT_64(a,b)  ((int64_t)((a) - (b)) > 0)
+#define SSCP_SEQ_GEQ_64(a,b) ((int64_t)((a) - (b)) >= 0)
+#define SSCP_SEQ_LT_64(a,b)  ((int64_t)((a) - (b)) < 0)
+#define SSCP_SEQ_LEQ_64(a,b) ((int64_t)((a) - (b)) <= 0)
 
-#define SEQ_EQ(a,b) ((a) == (b))
-
-#define min(a, b) ((a) < (b) ? (a) : (b))
-#define max(a, b) ((a) > (b) ? (a) : (b))
-#define imin(a, b) ((int)(a) < (int)(b) ? (int)(a) : (int)(b))
+#define SSCP_SEQ_EQ(a,b) ((a) == (b))
 
 /* Derived wire lengths and buffer payload helpers. */
 #define SSCP_HDR_LEN            sizeof(struct sscp_hdr)
@@ -318,13 +330,19 @@ int sscp_stream_free(struct sscp_stream *ss);
 int sscp_connect(int fd, uint32_t cookie, const void *data, size_t len);
 int sscp_set_peer(int fd, uint32_t peer);
 uint32_t sscp_get_cookie(int fd);
-int sscp_input(void *ctx, void *buf, size_t len);
-int sscp_send(int fd, void *buf, size_t len);
+int sscp_input(void *ctx, const void *buf, size_t len);
+int sscp_send(int fd, const void *buf, size_t len);
 int sscp_recv(int fd, void *buf, size_t len);
 void sscp_close(int fd);
+int sscp_state(int fd);
 int sscp_is_closed(int fd);
 int sscp_set_cc(int fd, enum sscp_cc_id cc_id);
 
+uint64_t sscp_timer_next(void);
 void sscp_timer_process(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

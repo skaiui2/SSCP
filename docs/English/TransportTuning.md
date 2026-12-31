@@ -14,11 +14,11 @@ All macros below are guarded by `#ifndef` and can be overridden via `-D<NAME>=<V
 |---|---|---|
 | `SSCP_ACK_BATCH_MAX` | `2U` | Delayed/batched ACK threshold (RFC 5681: ACK at least every 2 full-sized segments). |
 | `SSCP_ACK_DELAY_MS` | `4U * SSCP_TICK_SCALE` | Upper bound for delayed ACK timer (`4 ms`); effective delay is `min(srtt >> 2, SSCP_ACK_DELAY_MS)` with a `1 ms` floor. |
-| `MTU` | `1460` | Max SSCP packet size on wire; `MSS = MTU - sizeof(struct sscp_hdr)` (`30 B` header, default `MSS = 1430`). |
-| `SSCP_IW_SEGS` | `10U` | Initial congestion window in segments (RFC 6928 IW10, initial `cwnd = 10 * MSS`). |
+| `SSCP_MTU` | `1460` | Max SSCP packet size on wire; `SSCP_MSS = SSCP_MTU - sizeof(struct sscp_hdr)` (`30 B` header, default `SSCP_MSS = 1430`). |
+| `SSCP_IW_SEGS` | `10U` | Initial congestion window in segments (RFC 6928 IW10, initial `cwnd = 10 * SSCP_MSS`). |
 | `SSCP_RTO_INIT` | `500U * SSCP_TICK_SCALE` | Initial RTO (`500 ms`); dynamically clamped to `[SSCP_RTO_MIN, SSCP_RTO_MAX]` (`200 ms .. 120000 ms`) once RTT samples arrive. |
-| `CWND_WIN_MAX` | `1 << 20` (1 MiB) | Maximum congestion window. Raise for high-BDP long fat pipes. |
-| `SEND_WIN_INIT` / `RECV_WIN_INIT` / `SSCP_RECV_LIMIT` | `1 << 24` (16 MiB) | Initial flow-control windows and receive buffer ceiling. |
+| `SSCP_CWND_WIN_MAX` | `1 << 20` (1 MiB) | Maximum congestion window. Raise for high-BDP long fat pipes. |
+| `SSCP_SEND_WIN_INIT` / `SSCP_RECV_WIN_INIT` / `SSCP_RECV_LIMIT` | `1 << 24` (16 MiB) | Initial flow-control windows and receive buffer ceiling. |
 | `SSCP_TICK_SCALE` | `1000U` | Ticks per millisecond (default `1000U` = 1 μs with `uint64_t sscp_now_time()`; override with e.g. `1U` for 1 ms or `10U` for 100 μs). |
 
 ---
@@ -43,12 +43,12 @@ When running over outer encapsulation (UDP overlay, AEAD/DTLS framing, PPPoE/IPv
 
 ```sh
 cmake -S test -B build -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_FLAGS="-DMTU=1200 -DSSCP_ACK_BATCH_MAX=4U -DSSCP_ACK_DELAY_MS='(8U*(SSCP_TICK_SCALE))' -DCWND_WIN_MAX='(4U<<20)'"
+  -DCMAKE_C_FLAGS="-DSSCP_MTU=1200 -DSSCP_ACK_BATCH_MAX=4U -DSSCP_ACK_DELAY_MS='(8U*(SSCP_TICK_SCALE))' -DSSCP_CWND_WIN_MAX='(4U<<20)'"
 ```
 
-- **Lower `MTU`** (`1200`–`1360`): leaves headroom for outer framing/crypto padding and avoids path fragmentation.
+- **Lower `SSCP_MTU`** (`1200`–`1360`): leaves headroom for outer framing/crypto padding and avoids path fragmentation.
 - **Moderate `SSCP_ACK_BATCH_MAX`** (`4U`): reduces reverse-path ACK packet rate on long RTT paths without causing the severe short-RTT / small-cwnd regressions observed with overly aggressive batching (e.g., `8:1 / 15 ms`).
-- **Larger `CWND_WIN_MAX`**: a `100 Mbps × 200 ms` path has a `2.5 MB` BDP; raising `CWND_WIN_MAX` from `1 MiB` to `4 MiB` removes the ~`40 Mbps` single-flow cap.
+- **Larger `SSCP_CWND_WIN_MAX`**: a `100 Mbps × 200 ms` path has a `2.5 MB` BDP; raising `SSCP_CWND_WIN_MAX` from `1 MiB` to `4 MiB` removes the ~`40 Mbps` single-flow cap.
 
 ### 2.3 Immediate 1:1 ACK Baseline
 
@@ -61,10 +61,10 @@ cmake -S test -B build -DCMAKE_BUILD_TYPE=Release \
 
 ### 2.4 Embedded / Constrained SRAM
 
-Shrink windows and MTU to fit available RAM (keep `MTU >= 320` so the maximum optional SACK bitmap fits):
+Shrink windows and MTU to fit available RAM (keep `SSCP_MTU >= 320` so the maximum optional SACK bitmap fits):
 
 ```sh
--DMTU=576 -DCWND_WIN_MAX=32768 -DSSCP_RECV_LIMIT=32768 -DSEND_WIN_INIT=32768 -DRECV_WIN_INIT=32768
+-DSSCP_MTU=576 -DSSCP_CWND_WIN_MAX=32768 -DSSCP_RECV_LIMIT=32768 -DSSCP_SEND_WIN_INIT=32768 -DSSCP_RECV_WIN_INIT=32768
 ```
 
 ---

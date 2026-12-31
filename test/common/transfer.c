@@ -65,7 +65,8 @@ int transfer_step(struct transfer *t)
     }
     if (t->sender) {
         while (t->sent < t->total && t->stream->snd_seq_q - t->stream->snd_nxt < t->send_backlog_bytes) {
-            size_t count = (size_t)min(t->total - t->sent, sizeof(buf));
+            size_t rem = t->total - t->sent;
+            size_t count = rem < sizeof(buf) ? rem : sizeof(buf);
             int result;
             if (t->file) {
                 if (!t->pending_size) {
@@ -76,8 +77,9 @@ int transfer_step(struct transfer *t)
                 count = t->pending_size;
             } else {
                 size_t available = t->send_backlog_bytes - (t->stream->snd_seq_q - t->stream->snd_nxt);
-                count = (size_t)min(t->total - t->sent, sizeof(buf) / MSS * MSS);
-                if (count > available) count = available / MSS * MSS;
+                size_t max_chunk = sizeof(buf) / SSCP_MSS * SSCP_MSS;
+                count = rem < max_chunk ? rem : max_chunk;
+                if (count > available) count = available / SSCP_MSS * SSCP_MSS;
                 if (!count) break;
                 if (!t->pending_size) {
                     for (i = 0; i < count; ++i) t->pending[i] = byte_at(t->sent + i);

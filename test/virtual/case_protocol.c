@@ -174,7 +174,7 @@ static int64_t flt_blackhole(unsigned dir, const void *buf, size_t len, uint64_t
 static void run_rto_head_for_cc(int cc)
 {
     struct proto_pair p;
-    uint8_t data[14 * MSS];
+    uint8_t data[14 * SSCP_MSS];
     size_t recvd = 0;
     uint64_t step;
     uint64_t half_rto;
@@ -191,15 +191,15 @@ static void run_rto_head_for_cc(int cc)
     vnet_filter(flt_blackhole);
 
     /* Wave 1: 4 MSS dropped on wire; their RTO expires first. */
-    assert(sscp_send(1, data, 4 * MSS) == 0);
+    assert(sscp_send(1, data, 4 * SSCP_MSS) == 0);
     half_rto = (uint64_t)(p.a->rto / 2U);
     for (step = 0; step < half_rto; ++step)
         assert(vnet_step() == 0);
-    assert(p.a->flight == 4U * MSS);
+    assert(p.a->flight == 4U * SSCP_MSS);
 
     /* Wave 2: 6 MSS sent later so they stay in_flight when Wave 1 hits RTO,
      * keeping flight > cwnd after RTO cuts cwnd. Queue 4 more MSS unsent. */
-    assert(sscp_send(1, data + 4 * MSS, 10 * MSS) == 0);
+    assert(sscp_send(1, data + 4 * SSCP_MSS, 10 * SSCP_MSS) == 0);
     for (step = 0; step < (uint64_t)60U * SSCP_TICK_SCALE; ++step) {
         assert(vnet_step() == 0);
         if (p.a->flight == p.a->cwnd)
@@ -272,7 +272,7 @@ static void obs_reord(unsigned dir, int ev, const void *buf, size_t len, uint64_
         g_reord_seen = 1;
         return;
     }
-    if (SEQ_LT_32(seq, g_reord_hi))
+    if (SSCP_SEQ_LT_32(seq, g_reord_hi))
         ++g_reord_rtx;
     else
         g_reord_hi = seq + plen;
@@ -302,7 +302,7 @@ static void test_rack_reorder(void)
 {
     struct proto_pair p;
     const size_t total = 2097152;
-    uint8_t chunk[16 * MSS];
+    uint8_t chunk[16 * SSCP_MSS];
     size_t sent = 0, recvd = 0;
     uint64_t step;
     int saw_reord = 0;
@@ -382,7 +382,7 @@ static void test_rtt_sample(void)
 {
     struct proto_pair p;
     const size_t total = 131072;
-    uint8_t chunk[16 * MSS];
+    uint8_t chunk[16 * SSCP_MSS];
     size_t sent = 0, recvd = 0;
     uint64_t step, prev_ts;
     uint32_t prev_srtt;
@@ -411,8 +411,10 @@ static void test_rtt_sample(void)
         assert(vnet_step() == 0);
         if (p.a->rtt_sample_ts != prev_ts) {
             if (prev_srtt > 0U) {
-                uint32_t min_gap = max(prev_srtt >> 4, SSCP_TICK_SCALE);
-                assert(SEQ_GEQ_64(p.a->rtt_sample_ts, prev_ts + (uint64_t)min_gap));
+                uint32_t min_gap = prev_srtt >> 4;
+                if (min_gap < SSCP_TICK_SCALE)
+                    min_gap = SSCP_TICK_SCALE;
+                assert(SSCP_SEQ_GEQ_64(p.a->rtt_sample_ts, prev_ts + (uint64_t)min_gap));
             }
             prev_ts = p.a->rtt_sample_ts;
             prev_srtt = p.a->srtt;
@@ -499,7 +501,7 @@ static void test_sack_omit(void)
 {
     struct proto_pair p;
     const size_t total = 65536;
-    uint8_t chunk[16 * MSS];
+    uint8_t chunk[16 * SSCP_MSS];
     size_t sent = 0, recvd = 0;
     uint64_t step;
 
@@ -606,18 +608,18 @@ static void test_send_enqueue(void)
     assert(p.a->snd_wnd == 0U);
 
     /* Enqueue must still succeed even when peer window is zero. */
-    assert(sscp_send(1, data, 4 * MSS) == 0);
+    assert(sscp_send(1, data, 4 * SSCP_MSS) == 0);
 
     q_before = p.a->snd_q_count;
     wmem_before = p.a->snd_wmem;
 
     /* Exceeding SEND_MEM_MAX must fail cleanly with SSCP_ERR_NOBUF. */
-    assert(sscp_send(1, data, (size_t)SEND_MEM_MAX + 1U) == SSCP_ERR_NOBUF);
+    assert(sscp_send(1, data, (size_t)SSCP_SEND_MEM_MAX + 1U) == SSCP_ERR_NOBUF);
     assert(p.a->snd_q_count == q_before && p.a->snd_wmem == wmem_before);
 
     /* Mid-fragment allocation failure must roll back cleanly with zero leak. */
     g_alloc_fail_after = 2;
-    assert(sscp_send(1, data, 4 * MSS) == SSCP_ERR_NOMEM);
+    assert(sscp_send(1, data, 4 * SSCP_MSS) == SSCP_ERR_NOMEM);
     g_alloc_fail_after = -1;
     assert(p.a->snd_q_count == q_before && p.a->snd_wmem == wmem_before);
 
@@ -628,8 +630,8 @@ static void test_send_enqueue(void)
 static void test_rx_overlap(void)
 {
     struct proto_pair p;
-    uint8_t data[4 * MSS];
-    uint8_t pkt[sizeof(struct sscp_hdr) + MSS];
+    uint8_t data[4 * SSCP_MSS];
+    uint8_t pkt[sizeof(struct sscp_hdr) + SSCP_MSS];
     struct sscp_hdr *sh = (struct sscp_hdr *)pkt;
     size_t recvd = 0;
     uint32_t rcv_before;
@@ -639,24 +641,24 @@ static void test_rx_overlap(void)
     pair_open(&p, 10, 100, 0, 7, SSCP_CC_AIMD, 0);
 
     /* Deliver first 2 MSS cleanly. */
-    assert(sscp_send(1, data, 2 * MSS) == 0);
+    assert(sscp_send(1, data, 2 * SSCP_MSS) == 0);
     for (step = 0; step < (uint64_t)2000U * SSCP_TICK_SCALE; ++step) {
         assert(vnet_step() == 0);
         drain_and_verify(2, &recvd);
-        if (recvd == 2 * MSS && p.a->flight == 0U)
+        if (recvd == 2 * SSCP_MSS && p.a->flight == 0U)
             break;
     }
-    assert(recvd == 2 * MSS);
+    assert(recvd == 2 * SSCP_MSS);
     rcv_before = p.b->rcv_nxt;
 
     /* Inject forged partial-overlap segment: seq = rcv_nxt - MSS/2, len = MSS. */
     memset(pkt, 0xEE, sizeof(pkt));
     memset(sh, 0, sizeof(*sh));
-    sh->seq = htonl(rcv_before - (MSS / 2U));
+    sh->seq = htonl(rcv_before - (SSCP_MSS / 2U));
     sh->ack = htonl(p.a->rcv_nxt);
     sh->pkt_id = htonl(999U);
     sh->wnd = htonl(p.a->rcv_wnd);
-    sh->len = htons(MSS);
+    sh->len = htons(SSCP_MSS);
     sh->flags = htons(SSCP_FLAG_DATA);
     sh->fd = htonl(2);
     sh->cksum = in_checksum(pkt, sizeof(pkt));
@@ -665,7 +667,7 @@ static void test_rx_overlap(void)
     assert(drain_and_verify(2, &recvd) == 0);
 
     /* Subsequent real segments deliver seamlessly. */
-    assert(sscp_send(1, data + 2 * MSS, 2 * MSS) == 0);
+    assert(sscp_send(1, data + 2 * SSCP_MSS, 2 * SSCP_MSS) == 0);
     for (step = 0; step < (uint64_t)2000U * SSCP_TICK_SCALE; ++step) {
         assert(vnet_step() == 0);
         drain_and_verify(2, &recvd);
@@ -719,7 +721,7 @@ static void test_seq_wrap(void)
 {
     struct proto_pair p;
     const size_t total = 65536;
-    uint8_t chunk[16 * MSS];
+    uint8_t chunk[16 * SSCP_MSS];
     size_t sent = 0, recvd = 0;
     uint64_t step;
 

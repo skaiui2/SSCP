@@ -90,8 +90,8 @@ def build_bench(out_dir: Path, tick_scale: int, sscp_dir: Path = REPO) -> Path:
         cc, '-std=gnu99', '-O3', '-DNDEBUG',
         f'-I{sscp_dir}', f'-I{sscp_dir / "lib" / "include"}', f'-I{sim_dir}',
         f'-DSSCP_TICK_SCALE={tick_scale}U',
-        '-DMTU=1280', '-DCWND_WIN_MAX=67108864U', '-DSSCP_RECV_LIMIT=134217728U',
-        '-DSEND_WIN_INIT=SSCP_RECV_LIMIT', '-DRECV_WIN_INIT=SSCP_RECV_LIMIT',
+        '-DSSCP_MTU=1280', '-DSSCP_CWND_WIN_MAX=67108864U', '-DSSCP_RECV_LIMIT=134217728U',
+        '-DSSCP_SEND_WIN_INIT=SSCP_RECV_LIMIT', '-DSSCP_RECV_WIN_INIT=SSCP_RECV_LIMIT',
     ]
     if platform.system() == 'Windows':
         cmd.append(f'-I{REPO / "test" / "virtual" / "compat"}')

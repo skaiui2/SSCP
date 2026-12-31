@@ -24,8 +24,8 @@ if(SSCP_TEST_TRANSFER)
       set(tick_scale ${SSCP_TEST_TICK_SCALE})
     endif()
     target_compile_definitions(${target} PRIVATE SSCP_TICK_SCALE=${tick_scale}U
-      CWND_WIN_MAX=67108864U SSCP_RECV_LIMIT=134217728U
-      SEND_WIN_INIT=SSCP_RECV_LIMIT RECV_WIN_INIT=SSCP_RECV_LIMIT)
+      SSCP_CWND_WIN_MAX=67108864U SSCP_RECV_LIMIT=134217728U
+      SSCP_SEND_WIN_INIT=SSCP_RECV_LIMIT SSCP_RECV_WIN_INIT=SSCP_RECV_LIMIT)
     target_include_directories(${target} PRIVATE .. ../lib/include sim)
     if(WIN32)
       target_include_directories(${target} PRIVATE virtual/compat)
@@ -42,8 +42,8 @@ if(SSCP_TEST_TRANSFER)
   sscp_test_target(test_handshake virtual/case_handshake.c ${SSCP_SIM_SRC} common/transfer.c ../sscp.c)
   add_executable(test_protocol virtual/case_protocol.c ${SSCP_SIM_SRC} common/transfer.c ${SSCP_DATASTRUCT})
   target_compile_definitions(test_protocol PRIVATE SSCP_TICK_SCALE=${SSCP_TEST_TICK_SCALE}U
-    CWND_WIN_MAX=262144U SSCP_RECV_LIMIT=32768U
-    SEND_WIN_INIT=32768U RECV_WIN_INIT=32768U)
+    SSCP_CWND_WIN_MAX=262144U SSCP_RECV_LIMIT=32768U
+    SSCP_SEND_WIN_INIT=32768U SSCP_RECV_WIN_INIT=32768U)
   target_include_directories(test_protocol PRIVATE .. ../lib/include sim)
   if(WIN32)
     target_include_directories(test_protocol PRIVATE virtual/compat)

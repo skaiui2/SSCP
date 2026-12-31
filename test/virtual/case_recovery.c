@@ -111,7 +111,7 @@ static void observe_recovery(unsigned direction, int event, const void *buf, siz
             g_data_seen[direction] = 1;
             return;
         }
-        if (SEQ_LT_32(seq, g_highest_seq[direction])) {
+        if (SSCP_SEQ_LT_32(seq, g_highest_seq[direction])) {
             ++g_retrans_packets;
         } else {
             g_highest_seq[direction] = seq + bytes;
@@ -380,7 +380,7 @@ static int run_unit_timer_guard_test(void)
 {
     struct sscp_transport_class tc = {.send = unit_send, .user = NULL};
     struct sscp_stream *ss;
-    unsigned char payload[4 * MSS];
+    unsigned char payload[4 * SSCP_MSS];
     uint8_t sack_raw[sizeof(struct sscp_hdr) + sizeof(struct sscp_sack_ext) + 4];
     struct sscp_buf sack_buf;
     struct list_node *n;
@@ -396,7 +396,7 @@ static int run_unit_timer_guard_test(void)
     assert(sscp_set_cc(5, SSCP_CC_AIMD) == 0);
 
     ss->state = SSCP_ESTABLISHED;
-    ss->cwnd = 16U * MSS;
+    ss->cwnd = 16U * SSCP_MSS;
     ss->snd_wnd = 65535U;
     ss->srtt = 50U * SSCP_TICK_SCALE;
     ss->rto = 200U * SSCP_TICK_SCALE;
@@ -408,7 +408,7 @@ static int run_unit_timer_guard_test(void)
         assert(vnet_step() == 0);
 
     assert(g_unit_tx_count == 4);
-    assert(ss->snd_nxt - ss->snd_una == 4U * MSS);
+    assert(ss->snd_nxt - ss->snd_una == 4U * SSCP_MSS);
     assert(ss->t_retrans.active);
 
     expire0 = ss->t_retrans.expire;
@@ -435,7 +435,7 @@ static int run_unit_timer_guard_test(void)
     assert(ss->fr_active == 0);
     assert(ss->t_rack.active);
     assert(ss->snd_q_count == 3);
-    assert(ss->flight == 3U * MSS);
+    assert(ss->flight == 3U * SSCP_MSS);
     assert(ss->t_retrans.active);
     assert(ss->t_retrans.expire == expire0);
 
@@ -469,7 +469,7 @@ static int run_unit_timer_guard_test(void)
         sscp_process_ack(ss, NULL, una, 65535U);
     assert(g_unit_tx_count == 1);
     assert(ss->t_retrans.active);
-    assert(SEQ_GT_64(ss->t_retrans.expire, expire0));
+    assert(SSCP_SEQ_GT_64(ss->t_retrans.expire, expire0));
 
     sscp_stream_free(ss);
     vnet_free();
@@ -544,7 +544,7 @@ static int run_multi_hole_sack_test(void)
 
 static int run_tail_loss_probe_test(void)
 {
-    const uint64_t total = 4U * MSS;
+    const uint64_t total = 4U * SSCP_MSS;
     struct vnet_endpoint ea = {0}, eb = {1};
     struct sscp_transport_class ta = {.send = vnet_send, .user = &ea};
     struct sscp_transport_class tb = {.send = vnet_send, .user = &eb};
@@ -660,7 +660,7 @@ static int run_send_failure_retry_test(void)
 {
     struct sscp_transport_class tc = {.send = unit_send, .user = NULL};
     struct sscp_stream *ss;
-    unsigned char payload[2 * MSS];
+    unsigned char payload[2 * SSCP_MSS];
     int i;
     int ok;
 
@@ -671,7 +671,7 @@ static int run_send_failure_retry_test(void)
     assert(sscp_set_cc(13, SSCP_CC_AIMD) == 0);
 
     ss->state = SSCP_ESTABLISHED;
-    ss->cwnd = 16U * MSS;
+    ss->cwnd = 16U * SSCP_MSS;
     ss->snd_wnd = 65535U;
     ss->srtt = 20U * SSCP_TICK_SCALE;
     ss->rto = 200U * SSCP_TICK_SCALE;
@@ -694,7 +694,7 @@ static int run_send_failure_retry_test(void)
     assert(g_unit_fail_left == 0);
     assert(g_unit_tx_count == 2);
     assert(ss->packet_count == 2);
-    assert(ss->snd_nxt - ss->snd_una == 2U * MSS);
+    assert(ss->snd_nxt - ss->snd_una == 2U * SSCP_MSS);
     assert(ss->tx_next == NULL);
 
     sscp_stream_free(ss);

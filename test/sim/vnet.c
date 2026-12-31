@@ -18,7 +18,7 @@ struct vnet_pkt {
     uint64_t deliver_ns;
     uint32_t fid;
     uint16_t len;
-    uint8_t data[MTU];
+    uint8_t data[SSCP_MTU];
 };
 
 struct vnet_dir {
@@ -308,7 +308,7 @@ int vnet_send(void *user, const void *buf, size_t len)
     int64_t extra_us;
     int rc;
 
-    if (len > MTU)
+    if (len > SSCP_MTU)
         return -1;
 
     ep = (struct vnet_endpoint *)user;
@@ -423,7 +423,7 @@ static void replay_prefetch(void)
         }
         if (h.kind != VNET_REC_RX)
             continue;
-        if (h.len > MTU) {
+        if (h.len > SSCP_MTU) {
             g_vnet.rep_err = 1;
             return;
         }

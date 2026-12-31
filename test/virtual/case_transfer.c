@@ -103,7 +103,7 @@ static void observe(unsigned direction, int event, const void *buf, size_t len, 
             data_seen[fid][direction] = 1;
         }
         if (len != sizeof(*h) + bytes || !bytes) sequence_ok = 0;
-        if (SEQ_LT_32(seq, highest_seq[fid][direction])) ++retrans_packets;
+        if (SSCP_SEQ_LT_32(seq, highest_seq[fid][direction])) ++retrans_packets;
         else {
             if (seq != highest_seq[fid][direction]) sequence_ok = 0;
             highest_seq[fid][direction] = seq + bytes;
@@ -137,7 +137,7 @@ static void check_invariants(int check_flight)
         s = container_of(node, struct sscp_stream, node);
         end = s->snd_seq_q;
         if (s->state == SSCP_FIN_WAIT || s->state == SSCP_LAST_ACK) ++end;
-        if (SEQ_GT_32(s->snd_una, s->snd_nxt) || SEQ_GT_32(s->snd_nxt, end))
+        if (SSCP_SEQ_GT_32(s->snd_una, s->snd_nxt) || SSCP_SEQ_GT_32(s->snd_nxt, end))
             sequence_ok = 0;
         if (check_flight) {
             struct list_node *bn;
@@ -346,7 +346,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--timeout-ms")) timeout = (uint32_t)value;
         else if (!strcmp(argv[i], "--cc")) cc = (int)value;
         else if (!strcmp(argv[i], "--send-backlog-bytes")) {
-            if (value < MSS || value > UINT32_MAX) return 2;
+            if (value < SSCP_MSS || value > UINT32_MAX) return 2;
             backlog = (uint32_t)value;
             backlog_explicit = 1;
         }
@@ -600,7 +600,7 @@ int main(int argc, char **argv)
         FILE *repro = fopen("fail.repro", "w");
         if (repro) {
             fprintf(repro, "tick_scale=%u mtu=%u cwnd_win_max=%u\n",
-                    (unsigned)SSCP_TICK_SCALE, (unsigned)MTU, (unsigned)CWND_WIN_MAX);
+                    (unsigned)SSCP_TICK_SCALE, (unsigned)SSCP_MTU, (unsigned)SSCP_CWND_WIN_MAX);
             fprintf(repro, "cmd=");
             for (i = 0; i < argc; ++i)
                 fprintf(repro, "%s%s", i ? " " : "", argv[i]);
