@@ -2,35 +2,30 @@
 
 [中文说明](docs/中文/README中文.md)
 
-SSCP is a compact, stream-oriented reliable transport protocol implemented over UDP in clean C. It provides reliable delivery, flow control, connection management, congestion control, and pacing without depending on kernel TCP or external libraries.
+**SSCP** is a compact, zero-dependency, high-performance TCP-like reliable stream transport stack in clean C. It runs over UDP, wireless, serial, or any unreliable packet link, with pluggable `CUBIC`, `Reno`, and custom `SSCP-PROB` congestion control. Powered by **SSCP-PROB** (which separates random loss from true congestion) and **budget pacing**, it delivers high throughput, low latency, low retransmission overhead, and multi-flow fairness on lossy intercontinental links.
 
 ## Motivation
 
-Why did I start this project? Sometimes it begins with a tiny spark of an idea, and looking back, you've already walked a very long way.
+**Packet loss is not congestion. Neither is turning congestion control off.**
 
-Initially, I just felt that TCP was way too bloated, and mechanisms like AIMD relying purely on packet loss as a congestion signal were very bad. I believed I could do better, so I started my research into network transport protocols, hahaha! Maybe I won't end up designing a better protocol, but the exploration itself is the real fun! Hhha, just for fun!
+On lossy intercontinental links, loss-based TCP (AIMD/CUBIC) mistakes random packet loss for a full queue and collapses. Brute-force UDP protocols go to the opposite extreme — disabling congestion control and flooding the link with retransmissions, wasting bandwidth and blowing up latency.
 
-## Real-World Deployments & Experimental Validation
+## Validation & Real-World Use
 
-SSCP is strictly decoupled from underlying packet transports and has been battle-tested across constrained microcontrollers, continuous trans-Pacific daily use, and automated high-intensity stress suites:
-
-- **Microcontrollers**: In an early prototype, I ported the protocol to an STM32F103C8T6 MCU with only 20 KB of SRAM. To be completely candid, running a full streaming protocol with window control and retransmission state machines on an MCU is complete overkill ("using a sledgehammer to crack a nut"). But I just wanted to see if it could even run. Surprisingly, it ran remarkably well—not only could it run, but it could even run the operating system and programming language I wrote. Later, I used it directly for data transfer in another of my microcontroller distributed projects, where it performed smoothly.
-- **Continuous Intercontinental WAN Validation**: Beyond one-off 100 MB file transfers, SSCP has been validated continuously as the underlying reliable stream transport over long-lived intercontinental links across multi-access networks (5G USB, home Wi-Fi, office Wi-Fi, mobile hotspot), carrying thousands of live concurrent flows and hundreds of megabytes to gigabytes of sustained application traffic. Field audits measured downlink wire efficiency down to `1.07×` and live dual-flow goodput exceeding `100 Mbps`.
-- **Multi-Access WAN Measurement Corpus & CI Baseline**: Using custom unattended probes (including RFC 6534 bi-packet spacing) and system-identification tooling, real intercontinental link telemetry was harvested across 27 days and 87 operating regimes (spanning `0.0%`-loss clean paths, `50 ms` wireless ripples and periodic `3.2 s` / `9.4 s` UL freezes, `7%–10%` periodic/micro-burst droppers, `13.5%` pure i.i.d. corporate 5G Wi-Fi loss, `26%–63.5%` overnight/peak slow buckets, `1.0–2.7 s` cellular/Wi-Fi bufferbloat, and forward/inverse route steps). Thirty-three compact golden slices (`4.77 MB`) plus five synthetic policer/concurrency checks (38 scenarios total) are integrated directly into GitHub Actions ([`test/wan_baseline/`](test/wan_baseline/README.md)) with automatic regression diffing against the previous `main` run.
-- **Automated High-Intensity Stress & Multi-Flow Testing**: Continuously validated across Linux `netem` namespaces, a deterministic virtual network, and GitHub Actions CI covering 1 GiB integrity transfers, AddressSanitizer leak checks, zero-buffer token-bucket policers, shallow queues, mixed 8-long + 50-short FCT workloads, and 16–32 staggered concurrent flow convergence tests.
+- **Daily Real-World Use**: Used daily by the author as a long-running intercontinental reliable transport over consumer broadband and multi-access wireless links, carrying tens of thousands of real concurrent streams and multi-gigabyte workloads without crashes or leaks.
+- **Real WAN Corpus & CI**: Continuously tested against recorded long-distance WAN and multi-access wireless traces (clean links, wireless jitter, uplink stalls, high random/burst loss, bufferbloat, route changes) in GitHub Actions ([`test/wan_baseline/`](test/wan_baseline/README.md)), diffing `prob`, `cubic`, and `aimd` on every push.
+- **Stress & Multi-Flow Suites**: Verified in deterministic virtual networks and Linux `netns`/`netem` across 1 GiB transfers, ASan/UBSan, zero-buffer policers, shallow queues, mixed long/short flows, and up to 256 concurrent flows.
+- **Portability Example (MCU)**: Early prototypes also ran on an STM32F103C8T6 (20 KB SRAM) for inter-node data transfer in [skaiui2/lttit](https://github.com/skaiui2/lttit) (a dynamically programmable distributed real-time operating system).
 
 ## Features
 
-- Reliable byte stream over unreliable packet transports
-- Sequence numbers, cumulative ACKs, and selective ACKs (SACK)
-- Out-of-order buffering and retransmission
-- Receiver-advertised flow-control window
-- Smoothed RTT, RTT variance, and dynamic RTO estimation
-- Full CONNECT and FIN connection lifecycle with bidirectional initial RTT, optional 0-RTT cookie fast handshake, and shared retransmission timer
-- Pluggable congestion control: `SSCP-PROB`, `CUBIC` (RFC 9438 + HyStart), and `AIMD` baseline
-- Sender-side pacing based on `cwnd / RTT`
-- Intrusive red-black trees for timers and out-of-order buffers
-- Clean C implementation with no external runtime dependencies
+- Reliable, ordered byte stream over any packet transport (`struct sscp_transport_class`)
+- Cumulative ACKs + optional dynamic packet-bitmap SACK (0 B overhead when loss-free)
+- RFC 8985 RACK-TLP loss detection, out-of-order reassembly, and unified paced retransmission
+- Receiver flow control, dynamic RTT/RTO, 1-RTT & 0-RTT cookie handshake, graceful `FIN` close
+- Pluggable congestion control: `SSCP-PROB` (default), `CUBIC` (RFC 9438 + HyStart), and `AIMD`
+- `cwnd / RTT` persistent-slot budget pacing and `sscp_timer_next()` for `poll`/`epoll`/`kqueue`
+- Clean C/C++ header (`extern "C"`, `SSCP_`-prefixed macros), zero external dependencies, easy to embed and deploy
 
 ## Connection State Machine
 
@@ -53,41 +48,54 @@ stateDiagram-v2
 
 ## Congestion Control and Pacing
 
-- **SSCP-PROB**: Combines Form B self-attributed RTT inflation with a noise-gated marginal loss derivative `K = (W/(1-p))*(dp/dW)` and a fixed 35% extreme-loss backstop, staying immune to exogenous random loss while degrading cleanly to fair AIMD-like pacing on shallow-buffer and zero-buffer policers.
-- **CUBIC**: RFC 9438 cubic window growth with jitter-tolerant HyStart delay-based slow-start exit for high-BDP paths.
-- **AIMD**: Standard additive-increase, multiplicative-decrease controller used as a baseline.
-- **Pacing**: Dispatches packets admitted by `cwnd` using per-packet intervals derived from RTT and `cwnd`. Batches start at `max(next_slot, now)` and preserve pacing intervals across empty queue states.
+- **SSCP-PROB**: Combines online self-attributed queuing delay (Form B) with a noise-gated marginal loss derivative `K = (W/(1-p))*(dp/dW)` and a 35% extreme-loss backstop — immune to constant random loss while yielding fairly on shallow queues and policers.
+- **CUBIC**: RFC 9438 cubic growth with jitter-tolerant HyStart slow-start exit.
+- **AIMD**: Classic additive-increase / multiplicative-decrease baseline.
+- **Pacing**: Schedules packets at `cwnd / RTT` intervals and preserves the tail pacing slot across idle gaps.
 
 ## Quick Start
 
-### 1. Build
+### 1. Build the Library and Minimal UDP Example
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+Try the minimal POSIX `poll()` example ([`examples/udp_echo.c`](examples/udp_echo.c)):
+
+```sh
+# Terminal 1 (Server):
+./build/sscp_udp_echo server 9000
+
+# Terminal 2 (Client):
+./build/sscp_udp_echo client 127.0.0.1 9000 "hello sscp"
+```
+
+### 2. Run the Test Suite
 
 ```sh
 cmake -S test -B test/build -DCMAKE_BUILD_TYPE=Release
 cmake --build test/build -j
-```
 
-### 2. Run Tests
+# Library & virtual network tests
+ctest --test-dir test/build -L "lib|virtual" --output-on-failure
 
-```sh
-# Virtual network suite (12/12 tests)
-ctest --test-dir test/build -L virtual --output-on-failure
-
-# Paired localhost UDP transfer
+# Localhost UDP transfer
 python3 test/run.py test/build/sscp_udp --bytes 8388608 --out test/results/udp-test
 ```
 
-### 3. Linux Namespace Impairment Experiments
+### 3. Linux Namespace Impairment Test
 
 ```sh
-# Setup 5 Mbps, 50 ms delay, 10% loss topology
+# 5 Mbps, 50 ms one-way delay (100 ms RTT), 10% random loss
 sudo bash setup_sscp_netns.sh setup 5mbit 50ms 10% 1000
 
 # Terminal 1 (Receiver B):
-sudo ip netns exec sscp-s test/build/sscp_udp B 10.0.2.1 104857600 aimd
+sudo ip netns exec sscp-s test/build/sscp_udp B 10.0.2.1 104857600 prob
 
 # Terminal 2 (Sender A):
-sudo ip netns exec sscp-c test/build/sscp_udp A 10.0.2.1 104857600 aimd
+sudo ip netns exec sscp-c test/build/sscp_udp A 10.0.2.1 104857600 prob
 
 # Teardown
 sudo bash setup_sscp_netns.sh teardown
@@ -102,13 +110,13 @@ python3 test/sscptrace.py test/results/udp-test -o test/results/udp-test/trace.x
 java -jar jPlot.jar test/results/udp-test/trace.xpl
 ```
 
-### 5. Real-WAN Dataset Baseline (CI)
+### 5. Real-WAN CI Baseline
 
 ```sh
 python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
 ```
 
-> **Note:** In GitHub Actions, the 24-case real-WAN suite under [`test/wan_baseline/`](test/wan_baseline/README.md) compiles at `-O3 -DNDEBUG` and automatically diffs `prob`, `cubic`, and `aimd` against the previous `main` workflow artifact.
+> **Note:** GitHub Actions runs [`test/wan_baseline/`](test/wan_baseline/README.md) with `-O3 -DNDEBUG` and diffs `prob`, `cubic`, and `aimd` against the previous `main` run.
 
 ## Documentation
 
@@ -116,13 +124,15 @@ python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
 - 使用手册 (中文): [docs/中文/使用手册.md](docs/中文/使用手册.md)
 - Transport Tuning (English): [docs/English/TransportTuning.md](docs/English/TransportTuning.md)
 - 参数调优与传输机制 (中文): [docs/中文/参数调优与传输机制.md](docs/中文/参数调优与传输机制.md)
+- Simulation Network Model (English): [docs/English/SimulationNetworkModel.md](docs/English/SimulationNetworkModel.md)
+- 仿真网络模型 (中文): [docs/中文/仿真网络模型.md](docs/中文/仿真网络模型.md)
 - Testing & CI/CD Guide (English): [test/README.md](test/README.md)
 - 测试与 CI/CD 说明 (中文): [docs/中文/测试说明.md](docs/中文/测试说明.md)
 - README (中文): [docs/中文/README中文.md](docs/中文/README中文.md)
 
 ## Contributing
 
-Issues and pull requests are welcome for bug reports, questions, and protocol discussions.
+Issues, benchmarks, deployments, and pull requests are welcome.
 
 ## License
 
