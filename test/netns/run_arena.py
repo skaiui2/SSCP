@@ -103,6 +103,11 @@ def setup_topology(rate_mbps, delay_ms, loss_pct=0.0, buffer_kb=128,
             "rate", f"{rate_mbps}mbit", "burst", f"{burst_kb}kb", "limit", str(limit_bytes),
         ]))
 
+    # Validate routing and pre-populate ARP tables before attaching netem loss.
+    ping = run_cmd(ns_cmd("sscp_srv", ["ping", "-c", "2", "-i", "0.1", "-W", "2", "10.10.3.2"]), check=False)
+    if ping.returncode != 0:
+        raise RuntimeError(f"INVALID topology: ping failed: {ping.stderr}")
+
     # Leaf netem on sscp_imp (symmetric delay/jitter, forward exogenous loss, high internal limit).
     fwd_netem = ["tc", "qdisc", "replace", "dev", "v_ic", "root", "netem",
                  "limit", "10000", "delay", f"{delay_ms}ms"]
@@ -120,11 +125,6 @@ def setup_topology(rate_mbps, delay_ms, loss_pct=0.0, buffer_kb=128,
     if jitter_ms > 0:
         rev_netem.append(f"{jitter_ms}ms")
     run_cmd(ns_cmd("sscp_imp", rev_netem))
-
-    # Validate connectivity end-to-end (5 probes so even 20% random loss does not flake).
-    ping = run_cmd(ns_cmd("sscp_srv", ["ping", "-c", "5", "-i", "0.2", "-W", "3", "10.10.3.2"]), check=False)
-    if ping.returncode != 0:
-        raise RuntimeError(f"INVALID topology: ping failed: {ping.stderr}")
 
 
 def parse_window_mbps(log_text, t_start_ms, t_end_ms):
