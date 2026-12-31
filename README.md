@@ -17,6 +17,25 @@ On lossy intercontinental links, loss-based TCP (AIMD/CUBIC) mistakes random pac
 - **Stress & Multi-Flow Suites**: Verified in deterministic virtual networks and Linux `netns`/`netem` across 1 GiB transfers, ASan/UBSan, zero-buffer policers, shallow queues, mixed long/short flows, and up to 256 concurrent flows.
 - **Portability Example (MCU)**: Early prototypes also ran on an STM32F103C8T6 (20 KB SRAM) for inter-node data transfer in [skaiui2/lttit](https://github.com/skaiui2/lttit) (a dynamically programmable distributed real-time operating system).
 
+### Real-World Trans-Pacific Benchmark (SSCP-PROB vs mKCP)
+
+Measured over a live trans-Pacific consumer-broadband-to-cloud path (~180 ms base RTT) using daily default authenticated/encrypted UDP configurations on both stacks, with kernel-level UDP byte accounting (`iptables`) for exact wire amplification:
+
+![Trans-Pacific Real-WAN Benchmark: SSCP-PROB vs mKCP](docs/benchmarks/wan-1gib-20270101/fig_wan_1gib_sscp_vs_mkcp.png)
+
+| Workload | Protocol | Goodput (Mbps) | Duration (s) | Jain Fairness | Primary UDP Amp | Bidir Wire Bytes | Raw Time-Series CSV |
+|---|---|---:|---:|---:|---:|---:|---|
+| **1F Uplink (100 MiB)** | **SSCP-PROB** | **36.28** | **23.1** | 1.000 | **1.14×** | **123.4 MB** (`1.18×`) | [`sscp_1f_ul_100mib.csv`](docs/benchmarks/wan-1gib-20270101/sscp_1f_ul_100mib.csv) |
+| **1F Uplink (100 MiB)** | mKCP | 13.63 | 61.5 | 1.000 | 2.47× | 260.5 MB (`2.48×`) | [`mkcp_1f_ul_100mib.csv`](docs/benchmarks/wan-1gib-20270101/mkcp_1f_ul_100mib.csv) |
+| **1F Downlink (100 MiB)** | **SSCP-PROB** | **42.41** | **19.8** | 1.000 | 1.49× | 168.0 MB (`1.60×`) | [`sscp_1f_dl_100mib.csv`](docs/benchmarks/wan-1gib-20270101/sscp_1f_dl_100mib.csv) |
+| **1F Downlink (100 MiB)** | mKCP | 35.07 | 23.9 | 1.000 | **1.48×** | **157.0 MB** (`1.50×`) | [`mkcp_1f_dl_100mib.csv`](docs/benchmarks/wan-1gib-20270101/mkcp_1f_dl_100mib.csv) |
+| **4F Uplink (1 GiB)** | **SSCP-PROB** | **38.19** | **224.9** | **0.9985** | **1.13×** | **1.24 GB** (`1.16×`) | [`sscp_4f_ul_1gib.csv`](docs/benchmarks/wan-1gib-20270101/sscp_4f_ul_1gib.csv) |
+| **4F Uplink (1 GiB)** | mKCP | 17.84 | 481.4 | 0.9305 | 2.50× | 2.70 GB (`2.51×`) | [`mkcp_4f_ul_1gib.csv`](docs/benchmarks/wan-1gib-20270101/mkcp_4f_ul_1gib.csv) |
+| **4F Downlink (1 GiB)** | **SSCP-PROB** | **131.59** | **65.3** | **1.0000** | **1.52×** | **1.74 GB** (`1.62×`) | [`sscp_4f_dl_1gib.csv`](docs/benchmarks/wan-1gib-20270101/sscp_4f_dl_1gib.csv) |
+| **4F Downlink (1 GiB)** | mKCP | 101.01 | 85.0 | 0.9783 | 1.73× | 1.87 GB (`1.75×`) | [`mkcp_4f_dl_1gib.csv`](docs/benchmarks/wan-1gib-20270101/mkcp_4f_dl_1gib.csv) |
+
+Across the combined **2 GiB** 4-flow transfers (1 GiB UL + 1 GiB DL), **SSCP-PROB** finishes **1.95× faster** (`290.2 s` vs `566.5 s`) while consuming **34.7% less bidirectional wire traffic** (`2.98 GB` / `1.39×` vs `4.57 GB` / `2.13×`), with all four 256 MiB downlink flows completing within `0.75 s` of each other (`64.5–65.3 s`, `0 s` stall, `Jain = 1.0000`). Full summary CSV: [`docs/benchmarks/wan-1gib-20270101/summary.csv`](docs/benchmarks/wan-1gib-20270101/summary.csv).
+
 ## Features
 
 - Reliable, ordered byte stream over any packet transport (`struct sscp_transport_class`)

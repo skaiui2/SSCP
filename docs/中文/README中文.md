@@ -17,6 +17,25 @@
 - **压力与多流测试**：在确定性虚拟网络与 Linux `netns`/`netem` 中持续覆盖 1 GiB 完整性、ASan/UBSan、零缓冲限速器、浅缓冲队列、长短流混合与最高 256 流并发。
 - **可移植性示例（单片机）**：早期原型也跑通在仅有 20 KB SRAM 的 STM32F103C8T6 上，用于可动态编程的分布式实时操作系统 [skaiui2/lttit](https://github.com/skaiui2/lttit) 的节点数据传输。
 
+### 跨太平洋实网对比实测（SSCP-PROB vs mKCP）
+
+在真实跨太平洋家庭宽带至海外云主机的公网链路上（基础 RTT 约 `180 ms`），双方均采用日常默认认证/加密 UDP 配置进行满载传输对照，并通过内核级 UDP 字节统计（`iptables`）精确计量底层流量放大倍数：
+
+![跨太平洋实网对比实测：SSCP-PROB vs mKCP](../benchmarks/wan-1gib-20270101/fig_wan_1gib_sscp_vs_mkcp.png)
+
+| 负载场景 | 协议 | 有效吞吐 (Mbps) | 耗时 (s) | Jain 公平 | 主方向 UDP 放大 | 双向底层流量 | 原始逐秒 CSV |
+|---|---|---:|---:|---:|---:|---:|---|
+| **单流上行 (100 MiB)** | **SSCP-PROB** | **36.28** | **23.1** | 1.000 | **1.14×** | **123.4 MB** (`1.18×`) | [`sscp_1f_ul_100mib.csv`](../benchmarks/wan-1gib-20270101/sscp_1f_ul_100mib.csv) |
+| **单流上行 (100 MiB)** | mKCP | 13.63 | 61.5 | 1.000 | 2.47× | 260.5 MB (`2.48×`) | [`mkcp_1f_ul_100mib.csv`](../benchmarks/wan-1gib-20270101/mkcp_1f_ul_100mib.csv) |
+| **单流下行 (100 MiB)** | **SSCP-PROB** | **42.41** | **19.8** | 1.000 | 1.49× | 168.0 MB (`1.60×`) | [`sscp_1f_dl_100mib.csv`](../benchmarks/wan-1gib-20270101/sscp_1f_dl_100mib.csv) |
+| **单流下行 (100 MiB)** | mKCP | 35.07 | 23.9 | 1.000 | **1.48×** | **157.0 MB** (`1.50×`) | [`mkcp_1f_dl_100mib.csv`](../benchmarks/wan-1gib-20270101/mkcp_1f_dl_100mib.csv) |
+| **4 流并发上行 (1 GiB)** | **SSCP-PROB** | **38.19** | **224.9** | **0.9985** | **1.13×** | **1.24 GB** (`1.16×`) | [`sscp_4f_ul_1gib.csv`](../benchmarks/wan-1gib-20270101/sscp_4f_ul_1gib.csv) |
+| **4 流并发上行 (1 GiB)** | mKCP | 17.84 | 481.4 | 0.9305 | 2.50× | 2.70 GB (`2.51×`) | [`mkcp_4f_ul_1gib.csv`](../benchmarks/wan-1gib-20270101/mkcp_4f_ul_1gib.csv) |
+| **4 流并发下行 (1 GiB)** | **SSCP-PROB** | **131.59** | **65.3** | **1.0000** | **1.52×** | **1.74 GB** (`1.62×`) | [`sscp_4f_dl_1gib.csv`](../benchmarks/wan-1gib-20270101/sscp_4f_dl_1gib.csv) |
+| **4 流并发下行 (1 GiB)** | mKCP | 101.01 | 85.0 | 0.9783 | 1.73× | 1.87 GB (`1.75×`) | [`mkcp_4f_dl_1gib.csv`](../benchmarks/wan-1gib-20270101/mkcp_4f_dl_1gib.csv) |
+
+在合计 **2 GiB**（1 GiB 上行 + 1 GiB 下行）的 4 流满载传输中，**SSCP-PROB** 完成速度快 **1.95×**（`290.2 s` vs `566.5 s`），同时节省 **34.7% 的双向底层流量**（`2.98 GB` / `1.39×` vs `4.57 GB` / `2.13×`）；4 条 256 MiB 下行流在 `0.75 s` 窗口内齐头并进完成（`64.5–65.3 s`，零卡顿，`Jain = 1.0000`）。完整汇总 CSV：[`docs/benchmarks/wan-1gib-20270101/summary.csv`](../benchmarks/wan-1gib-20270101/summary.csv)。
+
 ## 核心特性
 
 - 严格保序的可靠字节流，底层通过 `struct sscp_transport_class` 接入任意分组通道
