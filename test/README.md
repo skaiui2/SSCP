@@ -1,6 +1,6 @@
 # SSCP Testing and Reproduction Guide
 
-[测试说明 (中文)](../docs/中文/测试说明.md) · [Simulation Network Model](../docs/English/SimulationNetworkModel.md) · [User Guide](../docs/English/UserGuide.md) · [Transport Tuning](../docs/English/TransportTuning.md) · [README](../README.md)
+[测试说明 (中文)](../docs/中文/测试说明.md) · [Evaluation Spec](../docs/English/EvaluationSpec.md) · [Simulation Network Model](../docs/English/SimulationNetworkModel.md) · [User Guide](../docs/English/UserGuide.md) · [Transport Tuning](../docs/English/TransportTuning.md) · [README](../README.md)
 
 This guide covers SSCP's unit tests, unified deterministic virtual network experiments, real UDP / Linux `netns` cross-protocol coexistence, real-WAN dataset benchmarks, raw trace analysis, and GitHub Actions CI/CD pipelines.
 

@@ -143,6 +143,8 @@ python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
 - 使用手册 (中文): [docs/中文/使用手册.md](使用手册.md)
 - Transport Tuning (English): [docs/English/TransportTuning.md](../English/TransportTuning.md)
 - 参数调优与传输机制 (中文): [docs/中文/参数调优与传输机制.md](参数调优与传输机制.md)
+- Evaluation Specification (English): [docs/English/EvaluationSpec.md](../English/EvaluationSpec.md)
+- 稳态评测规范 (中文): [docs/中文/评测规范.md](评测规范.md)
 - Simulation Network Model (English): [docs/English/SimulationNetworkModel.md](../English/SimulationNetworkModel.md)
 - 仿真网络模型 (中文): [docs/中文/仿真网络模型.md](仿真网络模型.md)
 - Testing & CI/CD Guide (English): [test/README.md](../../test/README.md)
