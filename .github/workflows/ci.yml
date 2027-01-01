@@ -1242,7 +1242,7 @@ jobs:
               }
 
           manifest = {
-              "spec_version": "SSCP-SWEEP-v1",
+              "spec_version": "SSCP-SWEEP-v2",
               "commit": os.environ["GITHUB_SHA"],
               "short_sha": os.environ["SHORT_SHA"],
               "parent_sha": os.environ["PARENT_SHA"],

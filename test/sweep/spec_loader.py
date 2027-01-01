@@ -13,10 +13,13 @@ SSCP_MODE_TO_CC = {"sscp-prob": 0, "sscp-aimd": 1, "sscp-cubic": 2}
 CC_NAME_MAP = {0: "PROB", 1: "AIMD", 2: "CUBIC"}
 
 
+SUPPORTED_SPECS = ("SSCP-SWEEP-v1", "SSCP-SWEEP-v2")
+
+
 def load_spec(path: Path | None = None) -> dict[str, Any]:
     p = path or SPEC_PATH
     spec = json.loads(p.read_text(encoding="utf-8"))
-    if spec.get("spec_version") != "SSCP-SWEEP-v1":
+    if spec.get("spec_version") not in SUPPORTED_SPECS:
         raise ValueError(f"Unsupported spec_version: {spec.get('spec_version')}")
     return spec
 

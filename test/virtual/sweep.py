@@ -81,7 +81,7 @@ wall_timeout_s = int(settings.get("wall_timeout_seconds", settings.get("wall_tim
 cc_list = CC_CHOICES[str(args.cc).lower()]
 
 cases = []
-if config.get("spec_version") == "SSCP-SWEEP-v1":
+if config.get("spec_version") in ("SSCP-SWEEP-v1", "SSCP-SWEEP-v2"):
     allowed = {CC_ID_TO_MODE[cid] for cid in cc_list}
     expanded = expand_profile(config, args.profile, backend="virtual", allowed_modes=allowed, has_kcp=False)
     for c in expanded:

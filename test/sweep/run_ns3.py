@@ -290,7 +290,7 @@ def main() -> int:
                 with args.baseline.open(encoding="utf-8", newline="") as fp:
                     base_rows = list(csv.DictReader(fp))
         cal_checks = verify_calibration(rows) if args.check_calibration else None
-        write_outputs(root, rows, title=f"SSCP-SWEEP-v1 ns-3 ({args.profile})",
+        write_outputs(root, rows, title=f"SSCP-SWEEP-v2 ns-3 ({args.profile})",
                       baseline_rows=base_rows, baseline_label=args.baseline_label,
                       cal_checks=cal_checks, with_plots=not args.no_plot)
         ok_cases = all(r.get("status") in ("PASS", "SKIP") for r in rows)
@@ -399,7 +399,7 @@ def main() -> int:
         rows = list(pool.map(run_one, cases))
 
     cal_checks = verify_calibration(rows) if args.check_calibration else None
-    write_outputs(out, rows, title=f"SSCP-SWEEP-v1 ns-3 ({args.profile})",
+    write_outputs(out, rows, title=f"SSCP-SWEEP-v2 ns-3 ({args.profile})",
                   cal_checks=cal_checks, with_plots=(args.shard_count == 1 and not args.no_plot))
 
     ok_cases = all(r.get("status") in ("PASS", "SKIP") for r in rows)
