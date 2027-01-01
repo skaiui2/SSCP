@@ -9,7 +9,7 @@
 #include <arpa/inet.h>
 #endif
 
-#define VNET_MAX_FDS     1024
+#define VNET_MAX_FDS     4096
 #define VNET_NS_PER_TICK (1000000ULL / (uint64_t)SSCP_TICK_SCALE)
 #define VNET_REC_MAGIC   0x564E4556U
 
@@ -33,6 +33,7 @@ struct vnet_state {
     struct transfer *apps_by_fd[VNET_MAX_FDS];
     vnet_transfer_fn app_input;
     vnet_observer observer;
+    vnet_qdelay_fn qdelay_cb;
     vnet_filter_fn filter;
     FILE *rec_fp;
     FILE *rep_fp;
@@ -49,6 +50,7 @@ static int g_vnet_inited;
 uint64_t vnet_packets;
 uint64_t vnet_dropped;
 uint64_t vnet_queue_dropped;
+uint64_t vnet_fwd_queue_dropped_bytes;
 uint64_t vnet_pending;
 
 static int cmp_pkt(struct rb_node *a, struct rb_node *b)
@@ -112,6 +114,11 @@ struct netlink_ch *vnet_channel(unsigned direction)
 void vnet_observe(vnet_observer callback)
 {
     g_vnet.observer = callback;
+}
+
+void vnet_on_qdelay(vnet_qdelay_fn callback)
+{
+    g_vnet.qdelay_cb = callback;
 }
 
 void vnet_filter(vnet_filter_fn callback)
@@ -259,6 +266,7 @@ void vnet_free(void)
     memset(g_vnet.apps_by_fd, 0, sizeof(g_vnet.apps_by_fd));
     g_vnet.app_input = NULL;
     g_vnet.observer = NULL;
+    g_vnet.qdelay_cb = NULL;
     g_vnet.filter = NULL;
     g_vnet.rec_fp = NULL;
     free(g_vnet.rep_buf);
@@ -295,6 +303,7 @@ void vnet_init(uint32_t delay_ms, uint32_t mbps, uint32_t loss_ppm, uint32_t see
     vnet_packets = 0ULL;
     vnet_dropped = 0ULL;
     vnet_queue_dropped = 0ULL;
+    vnet_fwd_queue_dropped_bytes = 0ULL;
     vnet_pending = 0ULL;
 }
 
@@ -305,6 +314,7 @@ int vnet_send(void *user, const void *buf, size_t len)
     struct vnet_pkt *pkt;
     uint64_t now_ns;
     uint64_t deliv_ns;
+    uint64_t q_ns;
     int64_t extra_us;
     int rc;
 
@@ -332,15 +342,21 @@ int vnet_send(void *user, const void *buf, size_t len)
         }
     }
 
+    q_ns = 0ULL;
     rc = netlink_step(&ch->link, now_ns, ep->fid, len,
-                      (uint64_t)extra_us * 1000ULL, &deliv_ns, NULL);
+                      (uint64_t)extra_us * 1000ULL, &deliv_ns, &q_ns);
     if (rc != NETLINK_PASS) {
         vnet_dropped++;
-        if (rc == NETLINK_DROP_QUEUE || rc == NETLINK_DROP_POLICE)
+        if (rc == NETLINK_DROP_QUEUE || rc == NETLINK_DROP_POLICE) {
             vnet_queue_dropped++;
+            if ((ep->direction & 1U) == 0U)
+                vnet_fwd_queue_dropped_bytes += (uint64_t)len;
+        }
         rec_write(now_ns, ep->direction & 1U, ep->fid, VNET_REC_DROP, (uint8_t)rc, NULL, 0U);
         return (int)len;
     }
+    if (g_vnet.qdelay_cb)
+        g_vnet.qdelay_cb(ep->direction & 1U, q_ns, g_vnet.clock_tick);
 
     pkt = (struct vnet_pkt *)malloc(sizeof(*pkt));
     if (!pkt)

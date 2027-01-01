@@ -10,6 +10,7 @@ struct transfer;
 
 typedef void (*vnet_observer)(unsigned direction, int event,
                               const void *buf, size_t len, uint64_t now);
+typedef void (*vnet_qdelay_fn)(unsigned direction, uint64_t q_ns, uint64_t now);
 typedef int64_t (*vnet_filter_fn)(unsigned direction, const void *buf,
                                   size_t len, uint64_t now_us);
 typedef int (*vnet_transfer_fn)(struct transfer *t, void *buf, size_t len);
@@ -46,6 +47,7 @@ void vnet_free(void);
 struct netlink_ch *vnet_channel(unsigned direction);
 
 void vnet_observe(vnet_observer callback);
+void vnet_on_qdelay(vnet_qdelay_fn callback);
 void vnet_filter(vnet_filter_fn callback);
 void vnet_record(FILE *fp);
 int vnet_replay_open(FILE *fp);
@@ -72,6 +74,7 @@ int vnet_step_to(uint64_t target_tick);
 extern uint64_t vnet_packets;
 extern uint64_t vnet_dropped;
 extern uint64_t vnet_queue_dropped;
+extern uint64_t vnet_fwd_queue_dropped_bytes;
 extern uint64_t vnet_pending;
 
 #endif

@@ -24,7 +24,7 @@ if(SSCP_TEST_TRANSFER)
       set(tick_scale ${SSCP_TEST_TICK_SCALE})
     endif()
     target_compile_definitions(${target} PRIVATE SSCP_TICK_SCALE=${tick_scale}U
-      SSCP_CWND_WIN_MAX=67108864U SSCP_RECV_LIMIT=134217728U
+      SSCP_CWND_WIN_MAX=134217728U SSCP_RECV_LIMIT=268435456U
       SSCP_SEND_WIN_INIT=SSCP_RECV_LIMIT SSCP_RECV_WIN_INIT=SSCP_RECV_LIMIT)
     target_include_directories(${target} PRIVATE .. ../lib/include sim)
     if(WIN32)

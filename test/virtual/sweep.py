@@ -382,8 +382,10 @@ def run(case):
     jain_v = row.get("jain")
     jain_tag = f" jain={jain_v:.3f}" if isinstance(jain_v, (int, float)) and flows > 1 else ""
     zero_tag = f" zero={row.get('zero_flows', 0)}" if flows > 1 else ""
+    qd95 = row.get("qdelay_p95_ms")
+    qd_tag = f" q95={float(qd95):.1f}ms" if isinstance(qd95, (int, float)) else ""
     bode_tag = f" bode={row['bode_gain_db']:+.1f}dB/{row['bode_phase_deg']:+.0f}deg" if row.get("bode_gain_db") is not None else ""
-    print(f"{row['status']} {directory.name} {row['time_s']}s {row['goodput_mbps']} Mbps ({row['util_pct']}%){jain_tag}{zero_tag}{bode_tag} retrans={row['retrans_pct']}% rto={row.get('timeouts', 0)}", flush=True)
+    print(f"{row['status']} {directory.name} {row['time_s']}s {row['goodput_mbps']} Mbps ({row['util_pct']}%){qd_tag}{jain_tag}{zero_tag}{bode_tag} retrans={row['retrans_pct']}% rto={row.get('timeouts', 0)}", flush=True)
     return row
 
 

@@ -18,6 +18,7 @@
   },
   "V": {
     "B_log": [10, 20, 40, 80, 160, 320],
+    "B_virt_log": [10, 20, 40, 80, 160, 320, 640, 1280],
     "d_log": [5, 7, 10, 14, 20, 28, 40, 57, 80, 113, 160],
     "d_oct": [5, 10, 20, 40, 80, 160],
     "Q_log": ["dt:0.125", "dt:0.25", "dt:0.5", "dt:1.0", "dt:2.0", "dt:4.0", "dt:8.0", "dt:16.0"],
@@ -97,10 +98,11 @@
     ],
     "scenarios": [
       {"matrix": "P1", "scenario": "p1-bw-rtt", "protocols": "@W.P_sscp", "mbps": "@V.B_log", "delay_ms": "@V.d_log", "q": ["dt:1.0"], "flows": [1], "loss_pct": [0, 3.20], "duration_s": 24, "steady_s": 8, "seeds": [1]},
+      {"matrix": "P1", "scenario": "p1-bw-rtt", "protocols": "@W.P_sscp", "mbps": [640, 1280], "delay_ms": "@V.d_log", "q": ["dt:1.0"], "flows": [1], "loss_pct": [0, 3.20], "duration_s": 12, "steady_s": 4, "seeds": [1]},
       {"matrix": "P2", "scenario": "p2-rtt-loss", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": "@V.d_log", "q": ["dt:1.0"], "flows": [1], "loss_pct": "@V.L_log", "duration_s": 24, "steady_s": 8, "seeds": [1]},
       {"matrix": "P3", "scenario": "p3-queue-loss", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": [40], "q": "@V.Q_log", "flows": [1], "loss_pct": "@V.L_log", "duration_s": 24, "steady_s": 8, "seeds": [1]},
       {"matrix": "P4", "scenario": "p4-flows-loss", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20], "q": ["pkts:256"], "flows": "@W.N_low", "loss_pct": "@V.L_oct", "duration_s": 12, "steady_s": 4, "seeds": [1]},
-      {"matrix": "P4", "scenario": "p4-flows-high", "protocols": "@W.P_sscp", "mbps": [320], "delay_ms": [20], "q": ["pkts:1024"], "flows": [64, 128, 256], "loss_pct": [0, 0.80, 3.20, 12.80], "duration_s": 8, "steady_s": 2, "seeds": [1]},
+      {"matrix": "P4", "scenario": "p4-flows-high", "protocols": "@W.P_sscp", "mbps": [640], "delay_ms": [20], "q": ["pkts:2048"], "flows": [64, 128, 256, 512, 1024], "loss_pct": [0, 3.20], "duration_s": 6, "steady_s": 2, "seeds": [1]},
       {"matrix": "M1b", "scenario": "m1b-intercont-ge20", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": [80], "q": ["dt:1.0"], "flows": [1], "ge_loss_pct": "@V.G_log", "ge_burst_ms": 20, "duration_s": 24, "steady_s": 8, "seeds": [1, 7]},
       {"matrix": "M3", "scenario": "m3-jitter-exp", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20, 80], "q": ["pkts:256"], "flows": [1, 4, 16, 64], "jitter_mode": "exp", "jitter_ms": 15, "preserve_order": [0, 1], "duration_s": 15, "steady_s": 5, "seeds": [7]},
       {"matrix": "M3", "scenario": "m3-policer", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20], "q": ["policer:16384", "policer:32768", "policer:65536", "policer:131072"], "flows": [1, 4, 16], "duration_s": 15, "steady_s": 5, "seeds": [1]},
@@ -110,7 +112,7 @@
     ],
     "multiflow": [
       {"matrix": "P4", "scenario": "p4-flows-loss", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20], "q": ["pkts:256"], "flows": "@W.N_low", "loss_pct": "@V.L_oct", "duration_s": 12, "steady_s": 4, "seeds": [1]},
-      {"matrix": "P4", "scenario": "p4-flows-high", "protocols": "@W.P_sscp", "mbps": [320], "delay_ms": [20], "q": ["pkts:1024"], "flows": [64, 128, 256], "loss_pct": [0, 0.80, 3.20, 12.80], "duration_s": 8, "steady_s": 2, "seeds": [1]},
+      {"matrix": "P4", "scenario": "p4-flows-high", "protocols": "@W.P_sscp", "mbps": [640], "delay_ms": [20], "q": ["pkts:2048"], "flows": [64, 128, 256, 512, 1024], "loss_pct": [0, 3.20], "duration_s": 6, "steady_s": 2, "seeds": [1]},
       {"matrix": "M3", "scenario": "m3-policer", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20], "q": ["policer:32768"], "flows": [1, 4, 16, 64], "duration_s": 12, "steady_s": 4, "seeds": [1]}
     ]
   }

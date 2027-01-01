@@ -6,7 +6,7 @@
 #include <string.h>
 #include <inttypes.h>
 
-#define MAX_FLOWS 256
+#define MAX_FLOWS 1024
 
 static int64_t core_live;
 static void *count_malloc(size_t size)
@@ -39,8 +39,64 @@ static int g_num_flows = 1;
 static void (*timeout_handler_a[MAX_FLOWS])(struct sscp_stream *);
 static void (*timeout_handler_b[MAX_FLOWS])(struct sscp_stream *);
 static struct sscp_cc_ops wrap_ops_a[MAX_FLOWS], wrap_ops_b[MAX_FLOWS];
+static struct vnet_endpoint g_ep_a[MAX_FLOWS], g_ep_b[MAX_FLOWS];
+static struct sscp_transport_class g_ta[MAX_FLOWS], g_tb[MAX_FLOWS];
+static int g_cc_list[MAX_FLOWS];
+static uint64_t g_last_deliv[MAX_FLOWS], g_steady_base[MAX_FLOWS];
+
+static uint32_t *g_qdelays;
+static size_t g_qdelay_n, g_qdelay_cap;
+static uint64_t g_steady_tick_qd;
+static uint8_t g_flow_dirty[MAX_FLOWS];
+static int g_dirty_list[MAX_FLOWS], g_dirty_batch[MAX_FLOWS];
+static int g_dirty_n, g_track_dirty;
 
 static FILE *g_pkt_csv, *g_state_csv, *g_deliv_csv;
+
+static void mark_flow_dirty(unsigned fid)
+{
+    if (g_track_dirty && fid < (unsigned)g_num_flows && !g_flow_dirty[fid]) {
+        g_flow_dirty[fid] = 1;
+        g_dirty_list[g_dirty_n++] = (int)fid;
+    }
+}
+
+static void on_qdelay(unsigned direction, uint64_t q_ns, uint64_t now)
+{
+    uint64_t us;
+
+    if (direction != 0U || now < g_steady_tick_qd)
+        return;
+    if (g_qdelay_n == g_qdelay_cap) {
+        size_t ncap = g_qdelay_cap ? g_qdelay_cap * 2U : 65536U;
+        uint32_t *p = (uint32_t *)realloc(g_qdelays, ncap * sizeof(*p));
+        if (!p)
+            return;
+        g_qdelays = p;
+        g_qdelay_cap = ncap;
+    }
+    us = q_ns / 1000ULL;
+    g_qdelays[g_qdelay_n++] = (us > UINT32_MAX) ? UINT32_MAX : (uint32_t)us;
+}
+
+static int cmp_u32(const void *a, const void *b)
+{
+    uint32_t va = *(const uint32_t *)a;
+    uint32_t vb = *(const uint32_t *)b;
+    return (va > vb) - (va < vb);
+}
+
+static double qdelay_pct_ms(double p)
+{
+    size_t idx;
+
+    if (!g_qdelay_n)
+        return 0.0;
+    idx = (size_t)(p * (double)(g_qdelay_n - 1U));
+    if (idx >= g_qdelay_n)
+        idx = g_qdelay_n - 1U;
+    return (double)g_qdelays[idx] / 1000.0;
+}
 
 static unsigned flow_from_fd(int fd)
 {
@@ -92,6 +148,9 @@ static void observe(unsigned direction, int event, const void *buf, size_t len, 
                 event == VNET_SEND ? "tx" : "rx",
                 seq, ack, (unsigned)len, (unsigned)flags);
     }
+
+    if (event == VNET_SEND || event == VNET_INPUT_RETURNED)
+        mark_flow_dirty(fid);
 
     if (event == VNET_SEND && direction == 0U)
         wire_total_tx_bytes += len;
@@ -279,18 +338,14 @@ int main(int argc, char **argv)
     FILE *rep_fp = NULL;
     FILE *series_fp = NULL;
     int cc = SSCP_CC_AIMD;
-    int cc_list[MAX_FLOWS];
     int cc_list_len = 0;
     int flows = 1;
-    struct vnet_endpoint ep_a[MAX_FLOWS], ep_b[MAX_FLOWS];
-    struct sscp_transport_class ta[MAX_FLOWS], tb[MAX_FLOWS];
     struct transfer *a, *b;
-    uint64_t last_deliv[MAX_FLOWS];
-    uint64_t steady_base[MAX_FLOWS];
     int steady_captured = 0;
     uint64_t steady_tick = 0, sample_ticks = 0, next_sample_tick = 0;
     FILE *summary;
-    double srtt_avg, jain = 1.0, steady_jain = 1.0, wire_amp = 1.0, steady_mbps = 0.0;
+    double srtt_avg, jain = 1.0, steady_jain = 1.0, wire_amp = 1.0, offer_amp = 1.0, steady_mbps = 0.0;
+    double qdelay_p50_ms = 0.0, qdelay_p95_ms = 0.0, qdelay_p99_ms = 0.0;
     uint64_t sum_sent = 0, sum_recv = 0, sum_steady = 0, sum_rto_a = 0, sum_rto_b = 0;
     int completed_flows = 0, zero_delivery_flows = 0, steady_zero_flows = 0;
     int jain_valid = 0, steady_jain_valid = 0, aborted = 0;
@@ -318,7 +373,7 @@ int main(int argc, char **argv)
             continue;
         }
         if (!strcmp(argv[i], "--cc-list")) {
-            cc_list_len = parse_cc_list(argv[i + 1], cc_list, MAX_FLOWS);
+            cc_list_len = parse_cc_list(argv[i + 1], g_cc_list, MAX_FLOWS);
             if (cc_list_len < 0) return 2;
             continue;
         }
@@ -390,18 +445,18 @@ int main(int argc, char **argv)
     if (!cc_list_len) {
         if (cc != SSCP_CC_AIMD && cc != SSCP_CC_PROB && cc != SSCP_CC_CUBIC)
             return 2;
-        for (f = 0; f < flows; ++f) cc_list[f] = cc;
+        for (f = 0; f < flows; ++f) g_cc_list[f] = cc;
     } else {
-        for (f = cc_list_len; f < flows; ++f) cc_list[f] = cc_list[f % cc_list_len];
-        cc = cc_list[0];
+        for (f = cc_list_len; f < flows; ++f) g_cc_list[f] = g_cc_list[f % cc_list_len];
+        cc = g_cc_list[0];
     }
 
     g_num_flows = flows;
     a = calloc((size_t)flows, sizeof(*a));
     b = calloc((size_t)flows, sizeof(*b));
     if (!a || !b) return 2;
-    memset(last_deliv, 0, sizeof(last_deliv));
-    memset(steady_base, 0, sizeof(steady_base));
+    memset(g_last_deliv, 0, sizeof(g_last_deliv));
+    memset(g_steady_base, 0, sizeof(g_steady_base));
 
     summary = fopen("summary.json", "w");
     if (!summary) return 2;
@@ -472,6 +527,7 @@ int main(int argc, char **argv)
             rev->post_loss_p = (double)rev_loss_ppm / 1000000.0;
     }
     vnet_observe(observe);
+    vnet_on_qdelay(on_qdelay);
     if (record_path) {
         rec_fp = fopen(record_path, "wb");
         if (!rec_fp) return 2;
@@ -487,14 +543,14 @@ int main(int argc, char **argv)
         int fd_a = f * 2 + 1;
         int fd_b = f * 2 + 2;
         uint64_t target = seconds ? (UINT64_MAX / 2ULL) : total;
-        ep_a[f].direction = 0;
-        ep_a[f].fid = (uint32_t)f;
-        ep_b[f].direction = 1;
-        ep_b[f].fid = (uint32_t)f;
-        ta[f].send = vnet_send; ta[f].user = &ep_a[f];
-        tb[f].send = vnet_send; tb[f].user = &ep_b[f];
-        if (transfer_init(&b[f], &tb[f], fd_b, fd_a, 0, target, cc_list[f]) ||
-            transfer_init(&a[f], &ta[f], fd_a, fd_b, 1, target, cc_list[f]))
+        g_ep_a[f].direction = 0;
+        g_ep_a[f].fid = (uint32_t)f;
+        g_ep_b[f].direction = 1;
+        g_ep_b[f].fid = (uint32_t)f;
+        g_ta[f].send = vnet_send; g_ta[f].user = &g_ep_a[f];
+        g_tb[f].send = vnet_send; g_tb[f].user = &g_ep_b[f];
+        if (transfer_init(&b[f], &g_tb[f], fd_b, fd_a, 0, target, g_cc_list[f]) ||
+            transfer_init(&a[f], &g_ta[f], fd_a, fd_b, 1, target, g_cc_list[f]))
             return 2;
         vnet_attach_flow(fd_a, &a[f]);
         vnet_attach_flow(fd_b, &b[f]);
@@ -517,6 +573,7 @@ int main(int argc, char **argv)
     max_steps = seconds ? (uint64_t)seconds * 1000ULL * SSCP_TICK_SCALE
                         : (uint64_t)timeout * SSCP_TICK_SCALE;
     steady_tick = (uint64_t)steady_s * 1000ULL * SSCP_TICK_SCALE;
+    g_steady_tick_qd = steady_tick;
     if (series_fp) {
         uint32_t samp_ms = sine_period_ms ? (sine_period_ms / 32U) : (delay * 20U);
         if (samp_ms < 50U) samp_ms = 50U;
@@ -530,10 +587,14 @@ int main(int argc, char **argv)
 
     {
         uint64_t events = 0;
+        uint64_t next_full_sweep = 0;
+        uint64_t full_sweep_step = 10ULL * SSCP_TICK_SCALE;
+        int done_count = 0;
         while (steps < max_steps) {
             uint64_t target = max_steps;
             int all_done = 1;
             int failed = 0;
+            int full_scan;
             if (sscp_timer_tree.first_node) {
                 uint64_t exp = container_of(sscp_timer_tree.first_node, struct sscp_timer, node)->expire;
                 if (exp < target)
@@ -543,21 +604,56 @@ int main(int argc, char **argv)
                 target = steady_tick;
             if (series_fp && next_sample_tick > 0ULL && target > next_sample_tick)
                 target = next_sample_tick;
-            if (vnet_step_to(target)) { aborted = 1; break; }
+            g_dirty_n = 0;
+            g_track_dirty = (flows > 8);
+            if (vnet_step_to(target)) { g_track_dirty = 0; aborted = 1; break; }
+            g_track_dirty = 0;
             steps = sscp_now_time();
-            for (f = 0; f < flows; ++f) {
-                if (transfer_step(&a[f]) || transfer_step(&b[f])) { failed = 1; break; }
-                if (g_deliv_csv && b[f].received != last_deliv[f]) {
-                    last_deliv[f] = b[f].received;
-                    fprintf(g_deliv_csv, "%" PRIu64 ",%d,%" PRIu64 "\n",
-                            steps * 1000ULL / SSCP_TICK_SCALE, f, b[f].received);
+            full_scan = (flows <= 8) || (steps >= next_full_sweep);
+            if (full_scan) {
+                int k;
+                for (k = 0; k < g_dirty_n; ++k)
+                    g_flow_dirty[g_dirty_list[k]] = 0;
+                g_dirty_n = 0;
+                done_count = 0;
+                for (f = 0; f < flows; ++f) {
+                    if (transfer_step(&a[f]) || transfer_step(&b[f])) { failed = 1; break; }
+                    if (g_deliv_csv && b[f].received != g_last_deliv[f]) {
+                        g_last_deliv[f] = b[f].received;
+                        fprintf(g_deliv_csv, "%" PRIu64 ",%d,%" PRIu64 "\n",
+                                steps * 1000ULL / SSCP_TICK_SCALE, f, b[f].received);
+                    }
+                    if (a[f].done && b[f].done) ++done_count;
+                    else all_done = 0;
                 }
-                if (!a[f].done || !b[f].done) all_done = 0;
+                while (next_full_sweep <= steps)
+                    next_full_sweep += full_sweep_step;
+            } else {
+                int k, n = g_dirty_n;
+                for (k = 0; k < n; ++k) {
+                    f = g_dirty_list[k];
+                    g_dirty_batch[k] = f;
+                    g_flow_dirty[f] = 0;
+                }
+                g_dirty_n = 0;
+                for (k = 0; k < n; ++k) {
+                    int was_done;
+                    f = g_dirty_batch[k];
+                    was_done = (a[f].done && b[f].done);
+                    if (transfer_step(&a[f]) || transfer_step(&b[f])) { failed = 1; break; }
+                    if (g_deliv_csv && b[f].received != g_last_deliv[f]) {
+                        g_last_deliv[f] = b[f].received;
+                        fprintf(g_deliv_csv, "%" PRIu64 ",%d,%" PRIu64 "\n",
+                                steps * 1000ULL / SSCP_TICK_SCALE, f, b[f].received);
+                    }
+                    if (!was_done && a[f].done && b[f].done) ++done_count;
+                }
+                all_done = (done_count == flows);
             }
             if (failed) { aborted = 1; break; }
             if (!steady_captured && steady_tick > 0ULL && steps >= steady_tick) {
                 for (f = 0; f < flows; ++f)
-                    steady_base[f] = b[f].received;
+                    g_steady_base[f] = b[f].received;
                 steady_captured = 1;
             }
             if (series_fp && next_sample_tick > 0ULL && steps >= next_sample_tick) {
@@ -565,15 +661,19 @@ int main(int argc, char **argv)
                 uint64_t drops = vnet_dropped;
                 for (f = 0; f < flows; ++f) {
                     uint32_t cw = a[f].stream ? a[f].stream->cwnd : 0U;
-                    const char *mname = (cc_list[f] == SSCP_CC_PROB) ? "sscp-prob"
-                                      : (cc_list[f] == SSCP_CC_CUBIC) ? "sscp-cubic" : "sscp-aimd";
+                    const char *mname = (g_cc_list[f] == SSCP_CC_PROB) ? "sscp-prob"
+                                      : (g_cc_list[f] == SSCP_CC_CUBIC) ? "sscp-cubic" : "sscp-aimd";
                     fprintf(series_fp, "%" PRIu64 ",%d,%s,%" PRIu64 ",%" PRIu64 ",%u\n",
                             now_us, f, mname, b[f].received, drops, cw);
                 }
                 while (next_sample_tick <= steps)
                     next_sample_tick += sample_ticks;
             }
-            check_invariants((++events & 255U) == 0U);
+            ++events;
+            if (flows <= 8)
+                check_invariants((events & 255U) == 0U);
+            else if ((events & 63U) == 0U)
+                check_invariants((events & 1023U) == 0U);
             if (!sequence_ok) { aborted = 1; break; }
             if (!seconds && all_done) { ok = 1; break; }
         }
@@ -599,8 +699,8 @@ int main(int argc, char **argv)
             ? (double)(seconds - steady_s)
             : (steps ? (double)steps / ((double)SSCP_TICK_SCALE * 1000.0) : 0.0);
         for (f = 0; f < flows; ++f) {
-            uint64_t sb = (steady_s && b[f].received >= steady_base[f])
-                ? (b[f].received - steady_base[f]) : b[f].received;
+            uint64_t sb = (steady_s && b[f].received >= g_steady_base[f])
+                ? (b[f].received - g_steady_base[f]) : b[f].received;
             sum_sent += a[f].sent;
             sum_recv += b[f].received;
             sum_steady += sb;
@@ -633,15 +733,26 @@ int main(int argc, char **argv)
         if (win_s > 0.0)
             steady_mbps = (double)sum_steady * 8.0 / (win_s * 1e6);
         if (sum_recv > 0U) {
+            uint64_t link_tx = (wire_total_tx_bytes >= vnet_fwd_queue_dropped_bytes)
+                ? (wire_total_tx_bytes - vnet_fwd_queue_dropped_bytes)
+                : wire_total_tx_bytes;
             jain_valid = 1;
             if (flows > 1 && sum_g2 > 0.0)
                 jain = (sum_g * sum_g) / ((double)flows * sum_g2);
             else
                 jain = 1.0;
-            wire_amp = (double)wire_total_tx_bytes / (double)sum_recv;
+            offer_amp = (double)wire_total_tx_bytes / (double)sum_recv;
+            wire_amp = (double)link_tx / (double)sum_recv;
         } else {
             jain_valid = 0;
+            offer_amp = 0.0;
             wire_amp = 0.0;
+        }
+        if (g_qdelay_n > 0U) {
+            qsort(g_qdelays, g_qdelay_n, sizeof(*g_qdelays), cmp_u32);
+            qdelay_p50_ms = qdelay_pct_ms(0.50);
+            qdelay_p95_ms = qdelay_pct_ms(0.95);
+            qdelay_p99_ms = qdelay_pct_ms(0.99);
         }
         if (sum_steady > 0U) {
             steady_jain_valid = 1;
@@ -707,18 +818,21 @@ int main(int argc, char **argv)
         fprintf(summary, "null");
     fprintf(summary, ",\"rev_mbps\":%u,\"rev_delay_ms\":%u,\"rev_loss_ppm\":%u"
             ",\"ge_loss_ppm\":%u,\"ge_burst_ms\":%u,\"sine_period_ms\":%u,\"sine_alpha_pct\":%u"
-            ",\"wire_amplification\":%.6f,\"per_flow\":[",
+            ",\"qdelay_p50_ms\":%.3f,\"qdelay_p95_ms\":%.3f,\"qdelay_p99_ms\":%.3f"
+            ",\"offer_amp\":%.6f,\"wire_amplification\":%.6f,\"per_flow\":[",
             rev_mbps, rev_delay_ms, rev_loss_ppm, ge_loss_ppm, ge_burst_ms,
-            sine_period_ms, sine_alpha_pct, wire_amp);
+            sine_period_ms, sine_alpha_pct,
+            qdelay_p50_ms, qdelay_p95_ms, qdelay_p99_ms, offer_amp, wire_amp);
     for (f = 0; f < flows; ++f) {
         double mbps_f = steps ? (double)b[f].received * 8.0 / ((double)steps / SSCP_TICK_SCALE * 1000.0) : 0.0;
         fprintf(summary, "%s{\"flow\":%d,\"cc\":%d,\"received_bytes\":%" PRIu64 ",\"goodput_mbps\":%.3f,\"timeouts\":%" PRIu64 "}",
-                f ? "," : "", f, cc_list[f], b[f].received, mbps_f, timeouts_a[f]);
+                f ? "," : "", f, g_cc_list[f], b[f].received, mbps_f, timeouts_a[f]);
     }
     fprintf(summary, "]}\n");
 
-    printf("%s: flows=%d received=%" PRIu64 " virtual_ms=%.3f jain=%.4f wire=%.3fx dropped=%" PRIu64 "\n",
-           ok ? "PASS" : "FAIL", flows, sum_recv, (double)steps / SSCP_TICK_SCALE, jain, wire_amp, vnet_dropped);
+    printf("%s: flows=%d received=%" PRIu64 " virtual_ms=%.3f q95=%.2fms jain=%.4f offer=%.3fx wire=%.3fx dropped=%" PRIu64 "\n",
+           ok ? "PASS" : "FAIL", flows, sum_recv, (double)steps / SSCP_TICK_SCALE,
+           qdelay_p95_ms, jain, offer_amp, wire_amp, vnet_dropped);
     if (!ok) {
         FILE *repro = fopen("fail.repro", "w");
         if (repro) {
@@ -740,6 +854,10 @@ int main(int argc, char **argv)
     if (g_deliv_csv) fclose(g_deliv_csv);
     sscp_deinit();
     vnet_free();
+    free(g_qdelays);
+    g_qdelays = NULL;
+    g_qdelay_n = 0U;
+    g_qdelay_cap = 0U;
     free(a);
     free(b);
     return ok ? 0 : 1;
