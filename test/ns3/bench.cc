@@ -823,6 +823,10 @@ int main(int argc, char **argv)
     uint32_t sscp_backlog = (flows_n >= 32U)
         ? static_cast<uint32_t>(std::clamp(4.0 * bdp_per_flow, 262144.0, 4194304.0))
         : (4U << 20);
+    /* Ensure per-flow byte budget always exceeds 2x peak link capacity over full duration */
+    double peak_mbps = static_cast<double>(mbps) * (sine_period_s > 0.0 ? (1.0 + sine_alpha) : 1.0);
+    uint64_t min_mib = static_cast<uint64_t>(std::ceil(2.0 * (peak_mbps * 1e6 / 8.0) * duration_s / 1048576.0)) + 256ULL;
+    if (mib < min_mib) mib = min_mib;
 
     std::cout << "config,mode=" << mode
               << ",mode2=" << (mode2.empty() ? "none" : mode2)

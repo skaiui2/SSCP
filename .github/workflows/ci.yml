@@ -6,24 +6,30 @@ on:
   pull_request:
     branches: ['main']
   schedule:
-    - cron: '0 2 * * *'
+    # Daily 02:00 Beijing time (18:00 UTC) — runs full SSCP-SWEEP-v1 ns-3 + virtual matrices
+    - cron: '0 18 * * *'
   workflow_dispatch:
     inputs:
       scope:
-        description: Pipeline scope (full = all 7 modules, fast = verify + coverage + wan + quick)
+        description: Pipeline scope (full = all modules, fast = verify + coverage + wan + quick + ns3-cal)
         type: choice
         default: full
         options: [full, fast]
       profile:
-        description: Full network sweep profile
+        description: Virtual network sweep profile (SSCP-SWEEP-v1)
         type: choice
         default: scenarios
-        options: [scenarios, multiflow, scenarios-1g, broad, large, stress, shallow-stress]
+        options: [scenarios, multiflow, quick]
       cc:
         description: Congestion control algorithm(s) (both = aimd + cubic)
         type: choice
         default: all
         options: [all, both, aimd, cubic, prob]
+      ns3_profile:
+        description: ns-3 cross-protocol profile (auto = quick on push/PR, full on daily schedule)
+        type: choice
+        default: auto
+        options: [auto, quick, full, none]
       baseline_ref:
         description: Optional git tag/commit for side-by-side WAN baseline (e.g. v4.0)
         type: string
@@ -161,7 +167,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 test/virtual/sweep.py build/sscp_virtual --profile quick --cc all --jobs 1 --out quick
+          python3 test/virtual/sweep.py build/sscp_virtual \
+            --config test/sweep/sweep_spec.json --profile quick --cc all --jobs 2 --out quick
 
       - name: Replay timeout and send queue rollback cases at 1 ms
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -448,14 +455,14 @@ jobs:
           }, indent=2) + "\n", encoding="utf-8")
           PY
 
-      - name: Run deduplicated quick network sweep
+      - name: Run deduplicated quick network sweep (SSCP-SWEEP-v1)
         shell: bash
         env:
           CC: ${{ inputs.cc || 'all' }}
         run: |
           set -euo pipefail
           python3 test/virtual/sweep.py build/sscp_virtual \
-            --config test/virtual/network_sweep.json \
+            --config test/sweep/sweep_spec.json \
             --profile quick --cc "$CC" --jobs 4 \
             --out results/quick ${BASELINE_ARGS:-}
 
@@ -470,10 +477,10 @@ jobs:
           retention-days: 7
 
   sweep:
-    name: Full Sweep (shard ${{ matrix.shard }}/8)
+    name: Full Virtual Sweep SSCP-SWEEP-v1 (shard ${{ matrix.shard }}/8)
     if: ${{ inputs.scope != 'fast' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -488,7 +495,7 @@ jobs:
           cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target sscp_virtual -j2
 
-      - name: Sweep configured network environments
+      - name: Sweep configured network environments (SSCP-SWEEP-v1)
         shell: bash
         env:
           PROFILE: ${{ inputs.profile || 'scenarios' }}
@@ -496,7 +503,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 test/virtual/sweep.py build/sscp_virtual \
-            --config test/virtual/network_sweep.json \
+            --config test/sweep/sweep_spec.json \
             --profile "$PROFILE" --cc "$CC" \
             --shard-index ${{ matrix.shard }} --shard-count 8 \
             --jobs 2 --out results/shard-${{ matrix.shard }}
@@ -637,9 +644,185 @@ jobs:
           path: results/arena/
           retention-days: 7
 
+  ns3-sdk:
+    name: ns-3.45 SDK Cache & Step-0 Calibration (C1-C5)
+    if: ${{ (inputs.ns3_profile || 'auto') != 'none' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore ns-3.45 minimal SDK + KCP cache
+        id: ns3-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ns3-3.45-sdk
+          key: ns3-3.45-min5-kcp-ubuntu2404-v1
+
+      - name: Build minimal ns-3.45 SDK (5 modules) and fetch KCP
+        if: steps.ns3-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
+          mkdir -p "$HOME/.cache/ns3-3.45-sdk"
+          git clone --depth 1 --branch ns-3.45 https://gitlab.com/nsnam/ns-3-dev.git "$RUNNER_TEMP/ns3-src"
+          cmake -S "$RUNNER_TEMP/ns3-src" -B "$RUNNER_TEMP/ns3-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$HOME/.cache/ns3-3.45-sdk" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DNS3_ENABLE_MODULES="core;network;internet;point-to-point;traffic-control" \
+            -DNS3_EXAMPLES=OFF -DNS3_TESTS=OFF -DNS3_PYTHON_BINDINGS=OFF \
+            -DNS3_WARNINGS_AS_ERRORS=OFF
+          cmake --build "$RUNNER_TEMP/ns3-build" -j4
+          cmake --install "$RUNNER_TEMP/ns3-build"
+          git clone --depth 1 https://github.com/skywind3000/kcp.git "$HOME/.cache/ns3-3.45-sdk/kcp"
+          rm -rf "$RUNNER_TEMP/ns3-src" "$RUNNER_TEMP/ns3-build"
+
+      - name: Save ns-3.45 minimal SDK + KCP cache
+        if: steps.ns3-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ns3-3.45-sdk
+          key: ns3-3.45-min5-kcp-ubuntu2404-v1
+
+      - name: Build sscp_ns3_bench (SSCP + ns-3.45 + KCP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build-ns3 -DCMAKE_BUILD_TYPE=Release \
+            -DSSCP_ENABLE_NS3=ON \
+            -DCMAKE_PREFIX_PATH="$HOME/.cache/ns3-3.45-sdk" \
+            -DSSCP_KCP_DIR="$HOME/.cache/ns3-3.45-sdk/kcp"
+          cmake --build build-ns3 --target sscp_ns3_bench -j4
+
+      - name: Run Step-0 Physical Calibration Gate (C1-C5)
+        shell: bash
+        run: |
+          set -euo pipefail
+          LD_LIBRARY_PATH="$HOME/.cache/ns3-3.45-sdk/lib:${LD_LIBRARY_PATH:-}" \
+            python3 test/sweep/run_ns3.py build-ns3/ns3/sscp_ns3_bench \
+              --profile calibration --check-calibration --jobs 2 --no-plot \
+              --out results/ns3-cal
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-part-ns3-cal
+          path: |
+            results/ns3-cal/plan.json
+            results/ns3-cal/results.jsonl
+            results/ns3-cal/summary.csv
+            results/ns3-cal/report.md
+            results/ns3-cal/runs/**/failure.log
+          retention-days: 7
+
+  ns3-quick:
+    name: ns-3 Cross-Protocol Quick (shard ${{ matrix.shard }}/6)
+    needs: [ns3-sdk]
+    if: ${{ inputs.scope != 'fast' && (inputs.ns3_profile || 'auto') != 'none' && ((github.event_name != 'schedule' && (inputs.ns3_profile || 'auto') == 'auto') || inputs.ns3_profile == 'quick') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore ns-3.45 minimal SDK + KCP cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ns3-3.45-sdk
+          key: ns3-3.45-min5-kcp-ubuntu2404-v1
+
+      - name: Build sscp_ns3_bench
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build-ns3 -DCMAKE_BUILD_TYPE=Release \
+            -DSSCP_ENABLE_NS3=ON \
+            -DCMAKE_PREFIX_PATH="$HOME/.cache/ns3-3.45-sdk" \
+            -DSSCP_KCP_DIR="$HOME/.cache/ns3-3.45-sdk/kcp"
+          cmake --build build-ns3 --target sscp_ns3_bench -j4
+
+      - name: Run ns-3 SSCP-SWEEP-v1 quick shard
+        shell: bash
+        run: |
+          set -euo pipefail
+          LD_LIBRARY_PATH="$HOME/.cache/ns3-3.45-sdk/lib:${LD_LIBRARY_PATH:-}" \
+            python3 test/sweep/run_ns3.py build-ns3/ns3/sscp_ns3_bench \
+              --profile ns3_quick \
+              --shard-index ${{ matrix.shard }} --shard-count 6 \
+              --jobs 2 --no-plot \
+              --out results/shard-${{ matrix.shard }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-part-ns3-shard-${{ matrix.shard }}
+          path: |
+            results/**/plan.json
+            results/**/results.jsonl
+            results/**/summary.csv
+            results/**/failure.log
+          retention-days: 7
+
+  ns3-full:
+    name: ns-3 Cross-Protocol Full Matrix (shard ${{ matrix.shard }}/12)
+    needs: [ns3-sdk]
+    if: ${{ inputs.scope != 'fast' && (inputs.ns3_profile || 'auto') != 'none' && ((github.event_name == 'schedule' && (inputs.ns3_profile || 'auto') == 'auto') || inputs.ns3_profile == 'full') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore ns-3.45 minimal SDK + KCP cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ns3-3.45-sdk
+          key: ns3-3.45-min5-kcp-ubuntu2404-v1
+
+      - name: Build sscp_ns3_bench
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S test -B build-ns3 -DCMAKE_BUILD_TYPE=Release \
+            -DSSCP_ENABLE_NS3=ON \
+            -DCMAKE_PREFIX_PATH="$HOME/.cache/ns3-3.45-sdk" \
+            -DSSCP_KCP_DIR="$HOME/.cache/ns3-3.45-sdk/kcp"
+          cmake --build build-ns3 --target sscp_ns3_bench -j4
+
+      - name: Run ns-3 SSCP-SWEEP-v1 full shard
+        shell: bash
+        run: |
+          set -euo pipefail
+          LD_LIBRARY_PATH="$HOME/.cache/ns3-3.45-sdk/lib:${LD_LIBRARY_PATH:-}" \
+            python3 test/sweep/run_ns3.py build-ns3/ns3/sscp_ns3_bench \
+              --profile ns3_full \
+              --shard-index ${{ matrix.shard }} --shard-count 12 \
+              --jobs 2 --no-plot \
+              --out results/shard-${{ matrix.shard }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-part-ns3-shard-${{ matrix.shard }}
+          path: |
+            results/**/plan.json
+            results/**/results.jsonl
+            results/**/summary.csv
+            results/**/failure.log
+          retention-days: 7
+
   summary:
     name: Version Archive & Summary
-    needs: [verify, coverage, wan-baseline, quick-sweep, sweep, scale-stress, netns-arena]
+    needs: [verify, coverage, wan-baseline, quick-sweep, sweep, scale-stress, netns-arena, ns3-sdk, ns3-quick, ns3-full]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -703,6 +886,28 @@ jobs:
           pattern: ci-part-sweep-shard-*
           merge-multiple: true
           path: sweep-shards
+
+      - uses: actions/download-artifact@v4
+        if: ${{ needs.ns3-sdk.result != 'skipped' }}
+        continue-on-error: true
+        with:
+          name: ci-part-ns3-cal
+          path: version-archive/ns3-cal
+
+      - uses: actions/download-artifact@v4
+        if: ${{ needs.ns3-quick.result != 'skipped' || needs.ns3-full.result != 'skipped' }}
+        continue-on-error: true
+        with:
+          pattern: ci-part-ns3-shard-*
+          merge-multiple: true
+          path: ns3-shards
+
+      - name: Setup matplotlib environment for Radar and Bode plots
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/plot"
+          "$RUNNER_TEMP/plot/bin/pip" install --quiet matplotlib
 
       - name: Download parent-commit main sweep baseline
         if: ${{ needs.sweep.result != 'skipped' }}
@@ -792,9 +997,10 @@ jobs:
           mkdir -p version-archive/sweep
           MERGE_RC=0
           if compgen -G "sweep-shards/shard-*" > /dev/null; then
-            python3 test/virtual/sweep.py --merge sweep-shards ${BASELINE_ARGS:-} || MERGE_RC=$?
+            "$RUNNER_TEMP/plot/bin/python" test/virtual/sweep.py --merge sweep-shards ${BASELINE_ARGS:-} || MERGE_RC=$?
             [ -f sweep-shards/report.md ] && cp sweep-shards/report.md version-archive/sweep/report.md || true
             [ -f sweep-shards/sweep.csv ] && cp sweep-shards/sweep.csv version-archive/sweep/sweep.csv || true
+            [ -d sweep-shards/plots ] && cp -r sweep-shards/plots version-archive/sweep/plots || true
             FAIL_LOGS=$(find sweep-shards -name 'failure.log' 2>/dev/null || true)
             if [ -n "$FAIL_LOGS" ]; then
               mkdir -p version-archive/sweep/failures
@@ -809,6 +1015,101 @@ jobs:
             MERGE_RC=1
           fi
           echo "merge_rc=$MERGE_RC" >> "$GITHUB_OUTPUT"
+
+      - name: Download parent-commit ns-3 baseline and merge ns-3 shards
+        id: ns3-merge
+        if: ${{ needs.ns3-quick.result != 'skipped' || needs.ns3-full.result != 'skipped' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUR_RUN_ID: ${{ github.run_id }}
+          PARENT_SHA: ${{ steps.meta.outputs.parent_sha }}
+          RES_NS3_FULL: ${{ needs.ns3-full.result }}
+        run: |
+          set -euo pipefail
+          mkdir -p prev-ns3 version-archive/ns3
+          NS3_PROF="ns3_quick"
+          if [ "$RES_NS3_FULL" != "skipped" ]; then
+            NS3_PROF="ns3_full"
+          fi
+          PARENT_SHORT="${PARENT_SHA:0:7}"
+          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 25 \
+            --json databaseId,headSha,conclusion \
+            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha)\"" 2>/dev/null || true)
+          MATCH_KIND="none"
+          MATCH_SHA=""
+          MATCH_LABEL=""
+          NS3_BASE_ARGS=()
+
+          try_ns3() {
+            local prev_id="$1"
+            local prev_full="$2"
+            local kind="$3"
+            local prev_short="${prev_full:0:7}"
+            rm -rf prev-ns3/*
+            if gh run download "$prev_id" -p "sscp-version*" -D prev-ns3 2>/dev/null; then
+              local cand
+              cand=$(find prev-ns3 -type f -path '*/ns3/results.jsonl' | head -n 1 || true)
+              if [ -n "$cand" ]; then
+                MATCH_KIND="$kind"
+                MATCH_SHA="$prev_full"
+                if [ "$kind" = "parent" ]; then
+                  MATCH_LABEL="parent-${prev_short}(run-${prev_id})"
+                else
+                  MATCH_LABEL="fallback-${prev_short}(parent-${PARENT_SHORT:-none}-unavailable,run-${prev_id})"
+                fi
+                NS3_BASE_ARGS=(--baseline "$cand" --baseline-label "$MATCH_LABEL")
+                return 0
+              fi
+            fi
+            return 1
+          }
+
+          if [ -n "$PARENT_SHA" ]; then
+            while read -r PREV_ID PREV_FULL; do
+              [ -z "$PREV_ID" ] && continue
+              [ "$PREV_FULL" != "$PARENT_SHA" ] && continue
+              if try_ns3 "$PREV_ID" "$PREV_FULL" "parent"; then break; fi
+            done <<< "$RUNS"
+          fi
+          if [ "$MATCH_KIND" = "none" ]; then
+            while read -r PREV_ID PREV_FULL; do
+              [ -z "$PREV_ID" ] && continue
+              if try_ns3 "$PREV_ID" "$PREV_FULL" "fallback"; then break; fi
+            done <<< "$RUNS"
+          fi
+
+          PARENT_SHA="$PARENT_SHA" MATCH_SHA="$MATCH_SHA" MATCH_KIND="$MATCH_KIND" MATCH_LABEL="$MATCH_LABEL" python3 - <<'PY'
+          import json, os, pathlib
+          pathlib.Path("version-archive/ns3/baseline_meta.json").write_text(json.dumps({
+              "parent_sha": os.environ["PARENT_SHA"],
+              "baseline_sha": os.environ["MATCH_SHA"],
+              "baseline_match": os.environ["MATCH_KIND"],
+              "baseline_label": os.environ["MATCH_LABEL"],
+          }, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          NS3_MERGE_RC=0
+          if compgen -G "ns3-shards/shard-*" > /dev/null; then
+            "$RUNNER_TEMP/plot/bin/python" test/sweep/run_ns3.py --merge ns3-shards --profile "$NS3_PROF" ${NS3_BASE_ARGS[@]+"${NS3_BASE_ARGS[@]}"} || NS3_MERGE_RC=$?
+            for f in results.jsonl summary.csv report.md; do
+              [ -f "ns3-shards/$f" ] && cp "ns3-shards/$f" "version-archive/ns3/$f" || true
+            done
+            [ -d ns3-shards/plots ] && cp -r ns3-shards/plots version-archive/ns3/plots || true
+            FAIL_LOGS=$(find ns3-shards -name 'failure.log' 2>/dev/null || true)
+            if [ -n "$FAIL_LOGS" ]; then
+              mkdir -p version-archive/ns3/failures
+              while IFS= read -r flog; do
+                [ -z "$flog" ] && continue
+                rel="${flog#ns3-shards/}"
+                flat="${rel//\//__}"
+                cp "$flog" "version-archive/ns3/failures/$flat"
+              done <<< "$FAIL_LOGS"
+            fi
+          else
+            NS3_MERGE_RC=1
+          fi
+          echo "ns3_merge_rc=$NS3_MERGE_RC" >> "$GITHUB_OUTPUT"
 
       - name: Build unified version manifest and verify archive integrity
         id: manifest
@@ -827,7 +1128,11 @@ jobs:
           RES_SWEEP: ${{ needs.sweep.result }}
           RES_SCALE: ${{ needs.scale-stress.result }}
           RES_ARENA: ${{ needs.netns-arena.result }}
+          RES_NS3_SDK: ${{ needs.ns3-sdk.result }}
+          RES_NS3_QUICK: ${{ needs.ns3-quick.result }}
+          RES_NS3_FULL: ${{ needs.ns3-full.result }}
           MERGE_RC: ${{ steps.merge.outputs.merge_rc || '0' }}
+          NS3_MERGE_RC: ${{ steps.ns3-merge.outputs.ns3_merge_rc || '0' }}
         run: |
           python3 - <<'PY'
           import csv, json, os, pathlib
@@ -841,9 +1146,15 @@ jobs:
               "sweep": os.environ["RES_SWEEP"],
               "scale-stress": os.environ["RES_SCALE"],
               "netns-arena": os.environ["RES_ARENA"],
+              "ns3-sdk": os.environ["RES_NS3_SDK"],
+              "ns3-quick": os.environ["RES_NS3_QUICK"],
+              "ns3-full": os.environ["RES_NS3_FULL"],
           }
           if jobs["sweep"] != "skipped":
               jobs["sweep-merge"] = "success" if os.environ["MERGE_RC"] == "0" else "failure"
+          ns3_ran = (jobs["ns3-quick"] != "skipped" or jobs["ns3-full"] != "skipped")
+          if ns3_ran:
+              jobs["ns3-merge"] = "success" if os.environ["NS3_MERGE_RC"] == "0" else "failure"
 
           required = []
           if jobs["verify"] != "skipped":
@@ -858,6 +1169,10 @@ jobs:
               required += ["sweep/sweep.csv", "sweep/report.md"]
           if jobs["netns-arena"] != "skipped":
               required += ["arena/results.json", "arena/report.md"]
+          if jobs["ns3-sdk"] != "skipped":
+              required += ["ns3-cal/results.jsonl", "ns3-cal/report.md"]
+          if ns3_ran:
+              required += ["ns3/results.jsonl", "ns3/summary.csv", "ns3/report.md"]
 
           missing = [rel for rel in required if not (root / rel).exists()]
           if jobs["scale-stress"] != "skipped":
@@ -869,7 +1184,7 @@ jobs:
           jobs["archive-integrity"] = "success" if not missing else "failure"
 
           baselines = {}
-          for mod in ("wan", "quick", "sweep"):
+          for mod in ("wan", "quick", "sweep", "ns3"):
               bm = root / mod / "baseline_meta.json"
               if bm.exists():
                   baselines[mod] = json.loads(bm.read_text(encoding="utf-8"))
@@ -927,6 +1242,7 @@ jobs:
               }
 
           manifest = {
+              "spec_version": "SSCP-SWEEP-v1",
               "commit": os.environ["GITHUB_SHA"],
               "short_sha": os.environ["SHORT_SHA"],
               "parent_sha": os.environ["PARENT_SHA"],
@@ -1070,6 +1386,8 @@ jobs:
                       parts.append("\n" + r.read_text(encoding="utf-8").strip() + "\n")
 
           append_md("Linux netns Cross-Protocol Arena", "arena/report.md")
+          append_md("ns-3 Step-0 Physical Calibration (C1-C5)", "ns3-cal/report.md")
+          append_md("ns-3 Cross-Protocol Sweep (SSCP-SWEEP-v1)", "ns3/report.md")
 
           text = "\n".join(parts) + "\n"
           max_bytes = 900 * 1024
@@ -1092,7 +1410,11 @@ jobs:
           RES_SWEEP: ${{ needs.sweep.result }}
           RES_SCALE: ${{ needs.scale-stress.result }}
           RES_ARENA: ${{ needs.netns-arena.result }}
+          RES_NS3_SDK: ${{ needs.ns3-sdk.result }}
+          RES_NS3_QUICK: ${{ needs.ns3-quick.result }}
+          RES_NS3_FULL: ${{ needs.ns3-full.result }}
           MERGE_RC: ${{ steps.merge.outputs.merge_rc || '0' }}
+          NS3_MERGE_RC: ${{ steps.ns3-merge.outputs.ns3_merge_rc || '0' }}
           ARCHIVE_OK: ${{ steps.manifest.outputs.archive_ok || 'false' }}
           ARCHIVE_MISSING: ${{ steps.manifest.outputs.archive_missing || '' }}
         shell: bash
@@ -1113,8 +1435,14 @@ jobs:
           check_job "sweep" "$RES_SWEEP"
           check_job "scale-stress" "$RES_SCALE"
           check_job "netns-arena" "$RES_ARENA"
+          check_job "ns3-sdk" "$RES_NS3_SDK"
+          check_job "ns3-quick" "$RES_NS3_QUICK"
+          check_job "ns3-full" "$RES_NS3_FULL"
           if [ "$RES_SWEEP" != "skipped" ] && [ "$MERGE_RC" != "0" ]; then
             FAILED+=("sweep-merge=rc:${MERGE_RC}")
+          fi
+          if { [ "$RES_NS3_QUICK" != "skipped" ] || [ "$RES_NS3_FULL" != "skipped" ]; } && [ "$NS3_MERGE_RC" != "0" ]; then
+            FAILED+=("ns3-merge=rc:${NS3_MERGE_RC}")
           fi
           if [ "$ARCHIVE_OK" != "true" ]; then
             FAILED+=("archive-integrity=missing:${ARCHIVE_MISSING}")
