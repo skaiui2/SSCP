@@ -11,7 +11,7 @@ This guide covers SSCP's unit tests, white-box virtual network sweeps, `ns-3.45`
 | **L1 Mechanism Unit Tests (`Unit`)** | Verify `lib/` primitives and core protocol invariants (RTO head retransmit, RFC 8985 RACK scaling/decay, 16/RTT timestamp sampling, SACK omission, zero-window persist, send rollback, overlap drop, lifecycle & 32-bit wrap) | `test/lib.c` + `test/virtual/case_protocol.c` + `case_recovery.c` + `case_handshake.c` + `case_close.c` |
 | **L2a White-Box Virtual Sweeps (`Virtual`)** | High-density `SSCP-SWEEP-v1` sweeps across SSCP's 3 CCs (`prob/cubic/aimd`) on the 1 µs `test/sim/` engine (`0–20%` i.i.d./GE loss, `1..256` flows, jitter/OOO, policer, reverse impairments, M7 sinusoidal Bode) with per-case `core_live == 0`, `flight` conservation, and exact RTO checks | `test/virtual/case_transfer.c` (`sscp_virtual`) + `test/virtual/sweep.py` + `test/sweep/sweep_spec.json` |
 | **L2b `ns-3.45` Cross-Protocol Baseline (`ns-3`)** | Head-to-head evaluation of `sscp-prob/cubic/aimd` vs native `tcp-bbr/cubic/reno` and intercontinental `kcp-nocc`, enforcing Step-0 C1–C5 physical calibration, `FQ-CoDel`/`PIE` AQM, 50/50 coexistence, hetero-RTT, jitter/policer, and M7 Bode | `test/ns3/` (`sscp_ns3_bench`) + `test/sweep/run_ns3.py` + `test/sweep/analyze_plot.py` |
-| **L3 Real-WAN Trace Replay (`WAN`)** | 33 curated trans-Pacific traces + 5 synthetic policer/concurrency scenarios (38 total) on the same 1 µs `test/sim/` engine with side-by-side historical version diff | `test/wan_baseline/` (`wan_bench.c` + `run_wan_baseline.py`) |
+| **L3 Real-WAN Trace Replay (`WAN`)** | 48 curated trans-Pacific traces (28 normal-everyday primary + 20 extreme/anomaly reference) + 5 synthetic policer/concurrency scenarios (53 total) on the same 1 µs `test/sim/` engine with side-by-side historical version diff | `test/wan_baseline/` (`wan_bench.c` + `run_wan_baseline.py`) |
 | **L4 Real UDP & Linux `netns` (`UDP`)** | Real OS socket I/O, 1 GiB file integrity, and 4-namespace pure leaf-qdisc coexistence across 77 dataset-grounded scenarios against real Linux kernel TCP | `test/common/udp_main.c` (`sscp_udp`) + `test/run.py` + `test/netns/run_arena.py` |
 
 ## Building and Running Tests
@@ -81,7 +81,7 @@ python3 test/sweep/run_ns3.py test/build-ns3/ns3/sscp_ns3_bench \
 ### 5. Real-WAN Trace Replay & Linux `netns` Coexistence
 
 ```sh
-# 38 scenarios x 3 CCs (114 runs) real-WAN benchmark
+# 53 scenarios x 3 CCs (159 runs) real-WAN benchmark (28 normal primary first)
 python3 test/wan_baseline/run_wan_baseline.py --out build-wan-baseline
 
 # Side-by-side comparison against a historical ref (e.g. v4.0)
