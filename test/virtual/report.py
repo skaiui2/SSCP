@@ -47,6 +47,7 @@ def case_key(row):
         row.get("scenario", "network"),
         ival(row, "flows", 1),
         ival(row, "mbps"),
+        ival(row, "rev_mbps", ival(row, "mbps")),
         ival(row, "delay_ms"),
         ival(row, "queue_packets"),
         ival(row, "queue_bytes", 0),
@@ -57,6 +58,11 @@ def case_key(row):
         ival(row, "preserve_order", 0),
         row.get("bw_schedule") or "",
         ival(row, "bw_period_ms", 0),
+        ival(row, "ge_loss_ppm", 0),
+        ival(row, "ge_burst_ms", 0),
+        ival(row, "rev_loss_ppm", ival(row, "loss_ppm")),
+        ival(row, "sine_period_ms", 0),
+        ival(row, "steady_s", 0),
         ival(row, "bytes"),
         ival(row, "seconds"),
         ival(row, "loss_ppm"),
@@ -70,6 +76,7 @@ def env_key(row):
         row.get("scenario", "network"),
         ival(row, "flows", 1),
         ival(row, "mbps"),
+        ival(row, "rev_mbps", ival(row, "mbps")),
         ival(row, "delay_ms"),
         ival(row, "queue_packets"),
         ival(row, "queue_bytes", 0),
@@ -80,6 +87,11 @@ def env_key(row):
         ival(row, "preserve_order", 0),
         row.get("bw_schedule") or "",
         ival(row, "bw_period_ms", 0),
+        ival(row, "ge_loss_ppm", 0),
+        ival(row, "ge_burst_ms", 0),
+        ival(row, "rev_loss_ppm", ival(row, "loss_ppm")),
+        ival(row, "sine_period_ms", 0),
+        ival(row, "steady_s", 0),
         ival(row, "bytes"),
         ival(row, "seconds"),
         ival(row, "loss_ppm"),
@@ -182,15 +194,19 @@ def write_report(root, rows, expected=None, baseline_rows=None, baseline_label="
     ]
     by_scen = sorted(groups.items(), key=lambda kv: (kv[0][1:], kv[0][0]))
     for key, group in by_scen:
-        cc_name, scen, flows, mbps, delay, q, qbytes, qms, pburst, jmode, jms, pord, bwsched, bwper, size, seconds, loss_ppm = key
+        (cc_name, scen, flows, mbps, rev_mbps, delay, q, qbytes, qms, pburst,
+         jmode, jms, pord, bwsched, bwper, ge_ppm, ge_bms, rev_lppm, sin_ms,
+         steady_s, size, seconds, loss_ppm) = key
         ok_by_seed = {ival(r, "seed"): r for r in group if passed(r)}
         ok_group = list(ok_by_seed.values())
         active = ok_group or group
         q_str = f"pol{pburst}" if pburst else (f"qb{qbytes}" if qbytes else (f"qm{qms}" if qms else f"q{q}"))
         jit_str = f" / {jmode}:{jms}ms" if jms and jmode != "none" else ""
         bw_str = (f" / bw[{bwsched}]/p{bwper}" if bwper else f" / bw[{bwsched}]") if bwsched else ""
-        label = f"{scen} ({flows}F / {mbps}M / {2 * delay}ms / {q_str}{jit_str}{bw_str})"
-        loss_str = f"{loss_ppm / 10000:g}%"
+        rev_str = f" / rev{rev_mbps}M" if rev_mbps != mbps else ""
+        sin_str = f" / sin{sin_ms}ms" if sin_ms else ""
+        label = f"{scen} ({flows}F / {mbps}M / {2 * delay}ms / {q_str}{jit_str}{bw_str}{rev_str}{sin_str})"
+        loss_str = f"GE {ge_ppm / 10000:g}%" if ge_ppm else f"{loss_ppm / 10000:g}%"
         pass_str = f"{len(ok_group)}/{len(group)}"
 
         med_t = median(fval(r, "time_s") for r in active)
