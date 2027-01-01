@@ -2,7 +2,7 @@
 
 [测试说明 (中文)](../docs/中文/测试说明.md) · [Evaluation Spec](../docs/English/EvaluationSpec.md) · [Simulation Network Model](../docs/English/SimulationNetworkModel.md) · [User Guide](../docs/English/UserGuide.md) · [Transport Tuning](../docs/English/TransportTuning.md) · [README](../README.md)
 
-This guide covers SSCP's unit tests, white-box virtual network sweeps, `ns-3.45` cross-protocol benchmarks (including optional `kcp-nocc` intercontinental comparison), real UDP / Linux `netns` coexistence, real-WAN trace replay, Radar/Bode plotting, and GitHub Actions CI/CD. All steady-state sweeps follow [`SSCP-SWEEP-v1`](../docs/English/EvaluationSpec.md) via the single declarative configuration [`test/sweep/sweep_spec.json`](sweep/sweep_spec.json).
+This guide covers SSCP's unit tests, white-box virtual network sweeps, `ns-3.45` cross-protocol benchmarks (including optional `kcp-nocc` intercontinental comparison), real UDP / Linux `netns` coexistence, real-WAN trace replay, **`log₂` Phase Heatmaps / Winner Territory Maps / 2D DCT-II Spectra / Bode plots**, and GitHub Actions CI/CD. All steady-state sweeps follow [`SSCP-SWEEP-v2`](../docs/English/EvaluationSpec.md) via the single declarative configuration [`test/sweep/sweep_spec.json`](sweep/sweep_spec.json).
 
 ## Test Layers & Environments
 
@@ -53,14 +53,14 @@ ctest --test-dir test/build -L "lib|virtual" --output-on-failure
 ctest --test-dir test/build --output-on-failure
 ```
 
-### 4. `SSCP-SWEEP-v1` Steady-State Sweeps (`sscp_virtual` & `ns-3`)
+### 4. `SSCP-SWEEP-v2` Unified `log₂` Steady-State Sweeps (`sscp_virtual` & `ns-3`)
 
 ```sh
-# Inspect expanded profile sizes (quick=138, scenarios=1362, calibration=19, ns3_quick=186, ns3_full=2532)
+# Inspect expanded profile sizes (quick=186, scenarios=1980, calibration=19, ns3_quick=822, ns3_full=4393)
 python3 test/sweep/spec_loader.py --profile ns3_quick --backend ns3
 python3 test/sweep/spec_loader.py --profile quick --backend virtual
 
-# White-box virtual sweep (SSCP 3 CCs + steady window + Radar/Bode plots)
+# White-box virtual sweep (SSCP 3 CCs + steady window + Heatmaps/Winner/2D-DCT/Bode)
 python3 test/virtual/sweep.py test/build/sscp_virtual \
   --config test/sweep/sweep_spec.json --profile quick --cc all --jobs 4 --out test/results/sweep
 
@@ -68,7 +68,7 @@ python3 test/virtual/sweep.py test/build/sscp_virtual \
 python3 test/sweep/run_ns3.py test/build-ns3/ns3/sscp_ns3_bench \
   --profile calibration --check-calibration --jobs 2 --out test/results/ns3-cal
 
-# ns-3 cross-protocol quick matrix (186 cases covering M1-M7 + intercontinental kcp-nocc, with Radar & Bode plots)
+# ns-3 cross-protocol quick matrix (822 cases covering P2/P3/P4 log2 phase diagrams + M2-M7 + kcp-nocc)
 python3 test/sweep/run_ns3.py test/build-ns3/ns3/sscp_ns3_bench \
   --profile ns3_quick --jobs 2 --out test/results/ns3-quick
 
@@ -96,24 +96,24 @@ sudo python3 test/netns/run_arena.py test/build/sscp_udp --profile full --out te
 ## Raw Trace Analysis & Visualization
 
 - **Packet-level jPlot traces**: `sscp_virtual --trace-dir` writes `packets.csv`, `state.csv`, and `delivery.csv`, analyzed and exported to `.xpl` by `test/sscptrace.py`.
-- **Dual Radar & Control-Theoretic Bode Plots**: `test/sweep/analyze_plot.py` processes `summary.csv` / `results.jsonl` to emit Dual Radar charts (`radar_ab.png/.svg`), 6-protocol Bode plots (`bode_m7.png/.svg`), operating-limit tables, and strictly paired cross-version regression tables.
+- **2D Phase Heatmaps, 2D DCT-II Spectra & Bode Plots**: `test/sweep/analyze_plot.py` processes `summary.csv` / `results.jsonl` to emit Faceted Phase Heatmaps (`heatmap_p*.png/.svg`), Dual Winner Territory Maps (`winner_p*.png/.svg`), 2D DCT-II orthonormal spectra (`dct_p*.png/.svg`) + energy tables, 6-protocol Bode plots (`bode_m7.png/.svg`), operating-limit tables, and strictly paired regression tables.
 
 ## Automated CI/CD Pipeline (GitHub Actions)
 
-All verification and benchmarks are unified in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (**SSCP CI**), giving **1 Commit = 1 Action Run = 1 Unified 90-Day Archive** (`sscp-version-<short_sha>`, tagged with `spec_version: SSCP-SWEEP-v1`). Every `push`/`PR` runs the full core suite plus `ns3-quick`; a daily schedule at 02:00 Beijing time (`18:00 UTC`) runs the complete `ns3-full` matrix:
+All verification and benchmarks are unified in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (**SSCP CI**), giving **1 Commit = 1 Action Run = 1 Unified 90-Day Archive** (`sscp-version-<short_sha>`, tagged with `spec_version: SSCP-SWEEP-v2`). Every `push`/`PR` runs the full core suite plus `ns3-quick`; a daily schedule at 02:00 Beijing time (`18:00 UTC`) runs the complete `ns3-full` matrix:
 
 | Module (`job`) | Trigger | What It Verifies & Publishes |
 |---|---|---|
 | **`verify`** | Every push / PR / schedule | GCC 1 µs (52), GCC 1 ms (45), ASan+UBSan (48), Clang (21). |
-| **`coverage`** | Every push / PR / schedule | 52 CTests + `SSCP-SWEEP-v1` `quick` (138) + 1 ms replays reporting `sscp.c`/`lib/` coverage. |
+| **`coverage`** | Every push / PR / schedule | 52 CTests + `SSCP-SWEEP-v2` `quick` (186) + 1 ms replays reporting `sscp.c`/`lib/` coverage. |
 | **`wan-baseline`** | Every push / PR / schedule | T1–T11 invariants + 38 × 3 (114) real-WAN runs, with optional `baseline_ref` side-by-side diff. |
-| **`quick-sweep`** | Every push / PR / schedule | `SSCP-SWEEP-v1` `quick` white-box virtual sweep (138 cases). |
-| **`sweep`** (8 shards) | Every push / PR / schedule | `SSCP-SWEEP-v1` `scenarios` full white-box virtual sweep (1,362 cases: `0–20%` loss, `1..256` flows, policer, jitter, M7 Bode). |
+| **`quick-sweep`** | Every push / PR / schedule | `SSCP-SWEEP-v2` `quick` white-box virtual sweep (186 cases). |
+| **`sweep`** (8 shards) | Every push / PR / schedule | `SSCP-SWEEP-v2` `scenarios` full white-box virtual sweep (1,980 cases: `P1–P4` `log₂` diagrams, `1..256` flows, policer, jitter, M7 Bode). |
 | **`scale-stress`** | Every push / PR / schedule | 1 GiB virtual & real Linux UDP transfers (3 CCs) plus multi-flow/policer/blackout stress checks. |
 | **`netns-arena`** | Every push / PR / schedule | 4-ns Linux `netns` `--profile full` (77 cases) against real Linux kernel TCP. |
 | **`ns3-sdk`** | Every push / PR / schedule | Cached minimal 5-module `ns-3.45` SDK + `KCP` (<15 s on cache hit) and mandatory **Step-0 C1–C5 calibration gate (19 cases)**. |
-| **`ns3-quick`** (6 shards) | Every push / PR | `SSCP-SWEEP-v1` `ns3_quick` (186 cases across 6 protocols + intercontinental `kcp-nocc`, covering M1–M7) with Radar & Bode plots. |
-| **`ns3-full`** (12 shards) | Daily 02:00 CST / manual `ns3_profile: full` | Complete `SSCP-SWEEP-v1` `ns3_full` cross-protocol matrix (2,532 cases across M1–M7, OOM-guarded concurrency for `N ≥ 64`). |
-| **`summary`** | Final fan-in | Merges all shards, renders Radar & Bode plots, computes strictly paired diffs, and publishes `sscp-version-<short_sha>` (90 days). |
+| **`ns3-quick`** (6 shards) | Every push / PR | `SSCP-SWEEP-v2` `ns3_quick` (822 cases: octave `P2/P3/P4` + `M2–M7` + `kcp-nocc`) with Heatmaps, Winner Maps, 2D DCT-II & Bode plots. |
+| **`ns3-full`** (12 shards) | Daily 02:00 CST / manual `ns3_profile: full` | Complete `SSCP-SWEEP-v2` `ns3_full` half-octave `log₂` matrix (4,393 cases across `P1–P4` and `M1b–M7`). |
+| **`summary`** | Final fan-in | Merges all shards, renders Heatmaps / Winner Maps / 2D DCT-II / Bode plots, computes strictly paired diffs, and publishes `sscp-version-<short_sha>` (90 days). |
 
 > **Manual controls:** `workflow_dispatch` supports `scope: [full, fast]`, `profile: [scenarios, multiflow, quick]`, `ns3_profile: [auto, quick, full, none]`, `cc`, and `baseline_ref`.

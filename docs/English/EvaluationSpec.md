@@ -2,9 +2,9 @@
 
 [评测规范 (中文)](../中文/评测规范.md) · [Simulation Network Model](SimulationNetworkModel.md) · [Testing Guide](../../test/README.md) · [Transport Tuning](TransportTuning.md) · [README](../../README.md)
 
-This document defines the unified evaluation specification for SSCP (version `SSCP-SWEEP-v1`), shared across GitHub CI/CD (`sscp_virtual`, `wan_baseline`, `netns-arena`) and `ns-3` cross-protocol baseline evaluations.
+This document defines the unified evaluation specification for SSCP (version `SSCP-SWEEP-v2`), shared across GitHub CI/CD (`sscp_virtual`, `wan_baseline`, `netns-arena`) and `ns-3.45` cross-protocol baseline evaluations (including intercontinental `kcp-nocc`).
 
-It is organized in two parts: **Part 1** defines the evaluation principles, anti-distortion prerequisites, Step-0 calibration gate, two-layer orthogonal vectors (single-direction link vector `v` and traffic/protocol vector `W`), `n^a` Cartesian sweep matrices, unified metrics, and radar/Bode outputs; **Part 2** maps each execution platform to Part 1.
+It is organized in two parts: **Part 1** defines the evaluation principles, anti-distortion prerequisites, Step-0 calibration gate, two-layer orthogonal vectors on **unified `log₂` uniform grids**, `P1–P4` 2D phase diagrams + `M1b–M7` matrices, unified metrics, and **Phase Heatmaps + Winner Territory Maps + 2D DCT-II Spectral Decomposition + Bode Plots**; **Part 2** maps each execution platform to Part 1.
 
 **Normative & Informative References**: RFC 2914, RFC 5166, RFC 7928, RFC 8985, RFC 9002, RFC 9438, RFC 9743; plus `packetdrill`, `quic-interop-runner`, `Flent`, `Pantheon`, Ware et al. (IMC 2019), and Zeynali et al. (PAM 2024).
 
@@ -36,9 +36,9 @@ Congestion control is a closed-loop feedback control system. Primary benchmarks 
 
 ## 2. Protocol Set & Anti-Distortion Prerequisites
 
-### 2.1 Standard 6-Protocol Set (Uniform Coverage)
+### 2.1 Standard Protocol Set (6 Core Controllers + Intercontinental `kcp-nocc`)
 
-All cross-protocol steady-state sweeps must cover all 6 protocols uniformly:
+All cross-protocol steady-state sweeps cover the 6 core congestion controllers below, and add fast no-CC `kcp-nocc` as an engineering reference on intercontinental / loss×delay phase matrices (`P2`, `M1b`, `M5`):
 
 | Family | Identifier | Description |
 |---|---|---|
@@ -48,6 +48,7 @@ All cross-protocol steady-state sweeps must cover all 6 protocols uniformly:
 | TCP | `tcp-bbr` | Native TCP BBR (pacing enabled: `fq` or `SetPacingStatus(true)`) |
 | TCP | `tcp-cubic` | Native TCP CUBIC (RFC 9438, SACK + PRR) |
 | TCP | `tcp-reno` | Native TCP NewReno / LinuxReno (RFC 5681, SACK + PRR) |
+| KCP | `kcp-nocc` | `skywind3000/kcp` fast no-CC mode (`nodelay=1, interval=10, resend=2, nc=1, wnd=2048`) |
 
 ### 2.2 Mandatory Prerequisites
 
@@ -92,19 +93,19 @@ Before running `SSCP-SWEEP-v1`, the harness must pass all 5 physics checks (C1�
 
 The experiment space is the Cartesian product `E × W` of the **link environment space `E`** and the **workload/protocol space `W`**.
 
-### 4.1 Single-Direction Link Vector `v` (Bidirectional Link `(v_fwd, v_rev) ∈ V × V`)
+### 4.1 Single-Direction Link Vector `v` (Unified `log₂` Uniform Grids, `(v_fwd, v_rev) ∈ V × V`)
 
-Forward (`A → B`) and reverse (`B → A`) channels share one identical physical vector `v = (B, d, Q, J, L/G, Policer, F_sin)` aligned 1-to-1 with [Simulation Network Model](SimulationNetworkModel.md) Sections 1, 3, 4, 6, and 7. No separate "asymmetry ratio" axis is introduced: `v_fwd = v_rev` yields symmetric links, while `v_fwd ≠ v_rev` naturally covers arbitrary directional asymmetry.
+Forward (`A → B`) and reverse (`B → A`) channels share one identical physical vector `v = (B, d, Q, J, L/G, Policer, F_sin)`. All continuous sweep axes (`B`, `d`, `Q/BDP`, `L`, `F_sin`, and concurrency `N`) use **strictly uniform `log₂` spacing** (`Δlog₂ = 1.0` octave or `Δlog₂ = 0.5` half-octave): this simultaneously captures both the `0.1%–0.8%` loss-based collapse regime and the `10%–25.6%` high-loss frontier in minimal runs, satisfies exact uniform-sampling requirements for 2D DCT-II spectral decomposition, and turns constant-BDP contours on `(log₂ B, log₂ RTT)` into exact 45° diagonal lines.
 
-| Component | Single-Direction Meaning | `full` Set | `quick` Subset | Anchor `v₀` |
+| Component | Single-Direction Meaning | `full` `log₂` Grid | `quick` Octave Subset | Anchor `v₀` |
 |---|---|---|---|---|
-| `B` | Egress bandwidth (Mbps) | `{10, 50, 100, 200}` (`sscp_virtual` up to `500`) | `{50, 100}` | `50` |
-| `d` | One-way propagation delay (ms; base RTT `d_fwd + d_rev`) | `{5, 25, 50, 90, 150}` (symmetric RTT `{10, 50, 100, 180, 300} ms`) | `{25, 90}` | `50` |
-| `Q` | Queueing discipline & buffer depth | DropTail `{0.1, 0.2, 0.5, 1, 2, 4, 8, 16}×BDP`, `FQ-CoDel (4×BDP)`, `PIE (4×BDP)` | DropTail `{0.2, 1, 4}×BDP`, `FQ-CoDel (4×BDP)` | `DropTail 1×BDP` |
-| `J` | Stationary random jitter & ordering | `0`; Uniform `U[0, J]` & Exp `Exp(J)`, `J ∈ {5, 15, 30} ms` × `{in-order, reorder}` | `0`, `Exp(15 ms)` × `{in-order, reorder}` | `0` |
-| `L / G` | Exogenous loss (%) | `L` (i.i.d.): `{0, 0.1, 0.5, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 18, 20}`<br>`G` (GE burst): `{1, 2, 4, 6, 8, 10, 12, 15, 20}` @ `20 ms` + `{5, 10, 15}` @ `50 ms` | `L`: `{0, 1, 2, 5, 10, 14, 20}`<br>`G`: `{2, 5, 10, 20}` @ `20 ms` | `0` |
-| `Policer` | Zero-buffer token-bucket burst depth | `off`; `{16, 32, 64, 128} kB` | `off`, `32 kB` | `off` |
-| `F_sin` | Sinusoidal capacity sweep period `T_p` (`B(t) = B₀(1 + α sin(2πt/T_p))`, `α = 0.5`) | `off`; `T_p ∈ {2, 4, 8, 16, 32, 64} s` | `off`; `{4, 16, 64} s` | `off` |
+| `B` | Egress bandwidth (Mbps, `Δlog₂ B = 1.0`) | `{10, 20, 40, 80, 160, 320}` (6 pts) | `{50, 80}` | `50` |
+| `d` | One-way delay (ms; `RTT = 2d`, `Δlog₂ RTT = 0.5`) | `{5, 7, 10, 14, 20, 28, 40, 57, 80, 113, 160}` (RTT `{10..320} ms`, 11 pts) | `{5, 10, 20, 40, 80, 160}` (RTT `{10..320} ms`, 6 pts) | `40` (`80 ms`) |
+| `Q` | Queue discipline & buffer depth (`Δlog₂ Q = 1.0`) | DropTail `{0.125, 0.25, 0.5, 1, 2, 4, 8, 16}×BDP` (8 pts), `FQ-CoDel (4×BDP)`, `PIE (4×BDP)` | DropTail `{0.125, 0.25, 0.5, 1, 4, 16}×BDP`, `FQ-CoDel`, `PIE` | `DropTail 1×BDP` |
+| `J` | Stationary random jitter & ordering | `0`; `Exp(15 ms)` × `{in-order, reorder}` | `0`, `Exp(15 ms)` reorder | `0` |
+| `L / G` | Exogenous loss (%, `Δlog₂ L = 0.5`) | `L`: `0%` anchor + `0.10% × 2^{k/2}` (`0.10, 0.14, 0.20, 0.28, 0.40, 0.57, 0.80, 1.13, 1.60, 2.26, 3.20, 4.53, 6.40, 9.05, 12.80, 18.10, 25.60%`, 17+1 pts)<br>`G` (GE 20 ms): `{0.80, 1.60, 3.20, 6.40, 12.80, 25.60%}` | `L`: `0%` + `{0.10, 0.20, 0.40, 0.80, 1.60, 3.20, 6.40, 12.80, 25.60%}` (9+1 pts) | `0` |
+| `Policer` | Zero-buffer token-bucket burst (`Δlog₂ = 1.0`) | `off`; `{16, 32, 64, 128} kB` | `off`, `32 kB` | `off` |
+| `F_sin` | Sinusoidal capacity period `T_p` (`Δlog₂ = 1.0`) | `off`; `T_p ∈ {2, 4, 8, 16, 32, 64} s` (`α = 0.5`) | `off`; `{4, 16, 64} s` | `off` |
 
 - **Standard Reverse Slices `v_rev` (elements of `V`)**:
   - `rev_clean`: propagation delay `d_rev = d_fwd` only, uncongested and lossless (default baseline);
@@ -117,30 +118,30 @@ Forward (`A → B`) and reverse (`B → A`) channels share one identical physica
 
 | Component | Meaning | `full` Set | `quick` Subset | Anchor `W₀` |
 |---|---|---|---|---|
-| `P` | Single-protocol set | `{sscp-prob, sscp-cubic, sscp-aimd, tcp-bbr, tcp-cubic, tcp-reno}` (6) | Same (6) | — |
-| `M` | 50/50 coexistence pairs | `{prob+cubic, prob+bbr, prob+reno, sscp-cubic+tcp-cubic, bbr+cubic}` (5) | `{prob+cubic, prob+bbr, bbr+cubic}` (3) | none |
-| `N` | Concurrent long-lived flows | `{1, 2, 4, 8, 16, 32, 64, 128, 256}` (9) | `{1, 4, 16, 64, 256}` (5) | `1` |
-| `H` | Access heterogeneous RTT ratios (ms) | `{1:1, 20:60 (3:1), 20:180 (9:1), 10:200 (20:1)}` (4) | `{1:1, 20:180 (9:1)}` (2) | `1:1` |
-| `Stagger` | Flow start pattern | `{sync, 4F@15s, 16F@5s}` (3) | `{sync, 4F@15s}` (2) | `sync` |
-
-- **Seeds `S`**: Deterministic cases (`L = 0, G = 0, J = 0`) deduplicate to `{1}`; stochastic cases run `{1, 7, 42}` (`N ≥ 64` at least `{1, 7}`; `quick` uses `{1, 7}`).
+| `P` | Single-protocol set | `{sscp-prob, sscp-cubic, sscp-aimd, tcp-bbr, tcp-cubic, tcp-reno}` (+ `kcp-nocc` intercontinental) | Same | — |
+| `M` | 50/50 coexistence pairs | `{prob+cubic, prob+bbr, prob+reno, sscp-cubic+tcp-cubic, bbr+cubic}` (+ `prob+kcp-nocc`) | `{prob+cubic, prob+bbr, bbr+cubic}` (3) | none |
+| `N` | Concurrent long-lived flows (`Δlog₂ N = 1.0`) | `{1, 2, 4, 8, 16, 32, 64, 128, 256}` (9 pts) | `{1, 4, 16}` (`virtual` includes `64/128/256`) | `1` |
+| `H` | Access heterogeneous RTT ratios (ms) | `{1:1, 20:60 (3:1), 20:160 (8:1), 10:200 (20:1)}` | `{1:1, 20:160 (8:1)}` | `1:1` |
+| `Stagger` | Flow start pattern | `{sync, 4F@15s}` | `{sync}` | `sync` |
 
 ---
 
-## 5. Standard `n^a` Cartesian Sweep Matrices (`SSCP-SWEEP-v1`)
+## 5. Standard `log₂` Phase Diagrams & Targeted Matrices (`SSCP-SWEEP-v2`)
 
-Each matrix is an explicit Cartesian product (`itertools.product`) of components from Section 4 with automatic zero-randomness deduplication; omitted components remain at `(v₀, rev_clean, W₀)`.
+The benchmark consists of **4 strictly uniform `log₂` 2D phase diagrams (`P1–P4`)** plus **6 targeted physics matrices (`M1b, M2, M3, M5, M6, M7`)**, declared once in [`test/sweep/sweep_spec.json`](../../test/sweep/sweep_spec.json):
 
 | Matrix | Cartesian Product (`v_fwd × v_rev × W`) | Fixed / Notes | Objective |
 |---|---|---|---|
-| **M1a Scale Phase Diagram** | `P × B × d × L{0, 2, 10}` | `Q₀, rev_clean, N₀` (`600×` BDP span: `12.5 kB → 7.5 MB`) | Scale invariance / tuning-free check (RFC 9743 §7.5) |
-| **M1b Full-Range Loss** | `P × d{5, 25, 90} × L`<br>`P × d{25, 90} × G` | `B = 100M` (`B = 50M` for high-loss `d=90`), `rev_clean` (+ `rev_sym` check) | Dense `0%–20%` random & burst loss curves (RFC 9743 §5.1.3 / §6.4) |
-| **M2 Buffer & AQM × Loss** | `P × Q × N{1, 4, 16}` (`L = 0`)<br>`P × Q{dt:1×, dt:4×, fqcodel:4×, pie:4×} × N{1, 4, 16} × L{0, 1, 5, 10, 14, 20}` | `B₀, d₀, rev_clean` | `0.1×–16×BDP` buffer diagram + wireless high-loss AQM interaction (RFC 7928 §3.1/§3.2) |
-| **M3 Multi-Flow Jitter/Reorder & Policer** | `P × J × d{25, 90} × N{1, 4, 16, 64}`<br>`P × Policer × N{1, 4, 16}` | `B = 100M` (`Q = 0` for Policer), `rev_clean` | Multi-flow jitter/reordering coupling, RACK bounds, zero-buffer Policer resilience (RFC 8985) |
-| **M4 Concurrency Scaling** | `P × d{25, 90} × N × L{0, 1, 2, 5, 8, 10, 12, 15, 20}`<br>`P × Q{1×, 4×} × Stagger{4F@15s, 16F@5s}` | `N ≤ 32`: `B = 100M, q = 256`; `N ≥ 64`: `B = 200M` (`100M` at `d=90`), `q = 1024` (`sscp_virtual`: `500M / 200M`) | `1..256` flow high-loss scaling & staggered steady-state convergence (RFC 2914, Zeynali et al. PAM 2024) |
-| **M5 Coexistence** | `M × Q{0.2×, 1×, 4×, FQ-CoDel} × N{2, 8, 32} × L{0, 0.5, 1, 2, 5, 8, 10, 14, 20}` | `B₀, d₀, rev_clean` (50/50 mix; reference pairs may use `N{2, 8}`) | `0%–20%` loss & buffer/AQM coexistence crossover curves (RFC 9743 §5.2.1, Ware et al. IMC 2019) |
-| **M6 Hetero-RTT × Loss & Reverse Stress** | `P × H × Q{1×, 4×, FQ-CoDel} × N{2, 8, 32} × L{0, 1, 2, 5, 10, 14, 20}`<br>`P × d{25, 90} × rev_narrow × N{1, 8, 32} × L{0, 2, 10}` | Hetero-RTT at `B₀`; reverse bottleneck at `B_fwd = 100M, B_rev = 5M` | 3:1 / 9:1 / 20:1 RTT bias up to `20%` loss & ACK-path bottleneck (RFC 5166 §2.3.3, RFC 7928 §6) |
-| **M7 Control-Theoretic Frequency Sweep (Bode)** | `P × F_sin × d{25, 90} × Q{1×, 4×} × L{0, 5}` | `B₀ = 50M, α = 0.5` (`25 ↔ 75 Mbps`), `N₀ = 1`; `≥ 8` full cycles per frequency (first 2 warmup, last `≥ 6` lock-in/FFT) | Magnitude `\|H(jω)\|`, phase lag `∠H(jω)`, resonant peak `M_r`, `-3 dB` tracking bandwidth `f_bw` |
+| **P1 Scale Phase Diagram** | `P × B_log × d_log × L{0, 3.2%}` | `Q₀, rev_clean, N₀` (45° constant-BDP diagonals) | Scale invariance / tuning-free check (RFC 9743 §7.5) |
+| **P2 Loss × Delay Phase Diagram** | `P_intercont × d_log × L_log` | `B = 50M, Q₀` (incl. `kcp-nocc`, `0%` anchor + `0.10%–25.6%`) | Full-plane heatmap, Winner territory map & 2D DCT-II spectrum |
+| **P3 Buffer × Loss Phase Diagram** | `P × Q_log × L_log` | `B = 50M, d = 40 ms` (`0.125×–16×BDP` × `0%–25.6%`) | Buffer depth vs. loss interaction diagram (RFC 7928 §3.1/§3.2) |
+| **P4 Flows × Loss Phase Diagram** | `P × N_log × L_oct` | `1..32F @ 80M/q256`, `64..256F @ 160M(virt 320M)/q1024` | `1..256` flow high-loss scaling & fairness (RFC 2914) |
+| **M1b Burst Loss** | `P_intercont × d{80} × G_log` | `B = 50M, τ_b = 20 ms` (GE burst `0.80%–25.6%`) | Wireless / intercontinental burst loss limit |
+| **M2 AQM × High Loss** | `P × {FQ-CoDel, PIE}(4×BDP) × L_oct` | `B = 50M, d = 40 ms` | High-loss AQM interaction |
+| **M3 Jitter/Reorder & Policer** | `P × Exp(15ms)×{0,1} × N{1,4,16}`<br>`P × Policer{16..128kB} × N{1,4}` | `B = 80M` (`Q = 0` for Policer) | Multi-flow reordering coupling & zero-buffer Policer (RFC 8985) |
+| **M5 Coexistence** | `M × Q{0.25×, 1×, 4×, FQ-CoDel} × N{2, 8} × L{0..12.8%}` | 50/50 mix (plus intercontinental `prob + kcp-nocc`) | Cross-stack share crossover curves (RFC 9743 §5.2.1) |
+| **M6 Hetero-RTT & Reverse Stress** | `P × H × Q{1×, 4×, FQ-CoDel} × N{2, 8} × L{0..12.8%}`<br>`P × d{20, 80} × rev_narrow × N{1, 8}` | Reverse bottleneck `B_fwd = 80M, B_rev = 5M` | RTT bias & ACK-path bottleneck (RFC 5166 §2.3.3) |
+| **M7 Bode Frequency Sweep** | `P × F_sin × d{40, 80} × Q{1×, 4×} × L{0, 3.2%}` | `B₀ = 50M, α = 0.5`; `8` cycles (2 warmup + 6 lock-in) | Magnitude `\|H(jω)\|`, phase lag `∠H(jω)`, `-3 dB` bandwidth |
 
 ---
 
@@ -203,15 +204,25 @@ $$
 
    - Report magnitude `|H(jω)|` (dB), phase lag `∠H(jω)` (deg), resonant peak `M_r = max |H(jω)|`, `-3 dB` tracking bandwidth `f_bw`, and steady-cycle `QDelay p95`.
 
-### 6.3 Radar Charts, Bode Plots & Operating-Limit Summaries
+### 6.3 Phase Heatmaps, Winner Territory Maps, 2D DCT-II Decomposition & Bode Plots
 
-Post-sweep analysis generates three views highlighting advantage regions and physical limits without opaque composite weights:
+Post-sweep analysis (`test/sweep/analyze_plot.py`) generates four complementary spatial + spectral views:
 
-1. **Dual Radar Charts (all 6 protocols overlaid, normalized to `[0, 1]`)**:
-   - **Radar A (Throughput Retention, `Util / 100`)**: 11 axes — high BDP (`M1a`), shallow buffer `0.1–0.2×` (`M2`), deep buffer `4–16×` (`M2`), lossy AQM (`M2`), high i.i.d. loss `10–20%` (`M1b`), high GE burst loss (`M1b`), multi-flow jitter/reordering (`M3`), zero-buffer Policer (`M3`), 256-flow scaling (`M4`), coexistence share (`M5`), hetero-RTT disadvantaged-flow retention (`M6`).
-   - **Radar B (Transport Cost & Control Response)**: 5 dimensionless physical scores — low-queueing `1 / (1 + QDelay_p95 / R₀)`, wire efficiency `1 / OfferAmp`, fairness `Jain`, anti-starvation `1 - zero_flows / N`, normalized `-3 dB` tracking bandwidth (`M7`).
-2. **Bode Plots (`M7`)**: Magnitude `20 log₁₀ |H(jω)|` and phase `∠H(jω)` vs. dimensionless frequency `f · R₀` for all 6 protocols.
-3. **Operating-Limit Tables & Phase Diagrams**: Continuous curves per vector (`Util%`, `QDelay p95`, `OfferAmp`, `Jain`) automatically annotating each protocol's lead region and breakdown threshold (first parameter hitting `Util < 50%`, `OfferAmp > 2.0x`, `Jain < 0.7`, or `zero_flows > 0`).
+1. **Faceted 2D Phase Heatmaps (`heatmap_P1..P4.png/.svg`)**:
+   - Side-by-side `Util% ∈ [0, 100]` color matrices per protocol across `P1` (`log₂ B × log₂ RTT` with 45° constant-BDP guide lines), `P2` (`log₂ RTT × log₂ L`), `P3` (`log₂(Q/BDP) × log₂ L`), and `P4` (`log₂ N × log₂ L`), with a dashed separator isolating the `0%` lossless anchor column.
+2. **Winner-Take-All Territory Maps (`winner_P1..P4.png/.svg`)**:
+   - Left panel colors each cell by the highest-`Util%` protocol (opacity scaled by utilization);
+   - Right panel colors each cell by the quality-adjusted physical score `QScore = Util% / OfferAmp / (1 + QDelay_p95 / RTT)`, separating clean low-queue controllers from queue-blasting protocols such as `kcp-nocc`.
+3. **2D DCT-II Parameter-Space Spectral Decomposition (`dct_P1..P4.png/.svg` + energy table)**:
+   - Evaluated strictly on the uniform `log₂` subgrid (excluding the `0%` anchor) via orthonormal 2D DCT-II (even-symmetric Fourier transform with zero boundary Gibbs leakage and exact Parseval energy conservation):
+
+$$
+C(u, v) = \alpha_M(u)\alpha_N(v)\sum_{i=0}^{M-1}\sum_{j=0}^{N-1} A(i, j)\cos\!\left(\frac{\pi(2i+1)u}{2M}\right)\cos\!\left(\frac{\pi(2j+1)v}{2N}\right)
+$$
+
+   - Decomposes total energy `E_tot = ∑ C(u,v)²` into **overall mean `DC = C(0,0)/√(MN)`**, **pure X-axis sensitivity `E_x%`**, **pure Y-axis sensitivity `E_y%`**, **X×Y nonlinear coupling `E_couple%` (`u ≥ 1, v ≥ 1`)**, and **high-frequency cliff energy `E_high%`**.
+4. **Bode Plots (`bode_m7.png/.svg`) & Operating-Limit Tables**:
+   - Magnitude `20 log₁₀ |H(jω)|` and phase `∠H(jω)` vs. `f · R₀` across all 6 protocols, plus automatic breakdown-threshold tables (`Util < 50%`, peak `OfferAmp`, min `Jain`, max `zero_flows`).
 
 ---
 
@@ -223,7 +234,7 @@ CI/CD and `ns-3` share one declarative JSON schema separating `V` and `W` axes a
 
 ```json
 {
-  "spec_version": "SSCP-SWEEP-v1",
+  "spec_version": "SSCP-SWEEP-v2",
   "defaults": {
     "mss_bytes": 1430,
     "window_cap_mib": 64,
