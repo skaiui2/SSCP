@@ -116,6 +116,8 @@ int netlink_ch_set_pkt_limit(struct netlink_ch *c, uint32_t max_pkts);
 void netlink_ch_set_policer(struct netlink_ch *c, double cap_mbps, double burst_bytes);
 int netlink_ch_set_bw_schedule(struct netlink_ch *c, const struct netlink_bw_seg *segs,
                                size_t n, uint64_t period_ns);
+int netlink_ch_set_sine(struct netlink_ch *c, double base_mbps, double alpha,
+                        uint64_t period_ns);
 int netlink_ch_set_mahimahi(struct netlink_ch *c, const uint64_t *opps_ns,
                             size_t n, uint64_t period_ns, uint64_t max_q_ns);
 

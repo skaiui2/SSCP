@@ -204,3 +204,8 @@ if(SSCP_TEST_TRANSFER)
     $<TARGET_FILE:sscp_virtual> ${CMAKE_CURRENT_BINARY_DIR}/results/replay)
   set_tests_properties(replay_deterministic PROPERTIES LABELS virtual TIMEOUT 60)
 endif()
+
+option(SSCP_ENABLE_NS3 "Build optional ns-3.45 cross-protocol benchmark target" OFF)
+if(SSCP_ENABLE_NS3)
+  add_subdirectory(ns3)
+endif()

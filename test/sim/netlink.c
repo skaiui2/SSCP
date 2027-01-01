@@ -565,6 +565,30 @@ int netlink_ch_set_bw_schedule(struct netlink_ch *c, const struct netlink_bw_seg
     return 0;
 }
 
+int netlink_ch_set_sine(struct netlink_ch *c, double base_mbps, double alpha,
+                        uint64_t period_ns)
+{
+    struct netlink_bw_seg segs[64];
+    size_t k;
+    double pi2;
+
+    if (base_mbps <= 0.0 || alpha < 0.0 || alpha >= 0.99 || period_ns == 0ULL)
+        return -1;
+    pi2 = 6.28318530717958647692;
+    for (k = 0U; k < 64U; ++k) {
+        double phase;
+        double mbps;
+
+        phase = pi2 * ((double)k + 0.5) / 64.0;
+        mbps = base_mbps * (1.0 + alpha * sin(phase));
+        if (mbps < 0.1)
+            mbps = 0.1;
+        segs[k].start_ns = (period_ns * (uint64_t)k) / 64U;
+        segs[k].rate_bps = (uint64_t)(mbps * 125000.0 + 0.5);
+    }
+    return netlink_ch_set_bw_schedule(c, segs, 64U, period_ns);
+}
+
 int netlink_ch_set_mahimahi(struct netlink_ch *c, const uint64_t *opps_ns,
                             size_t n, uint64_t period_ns, uint64_t max_q_ns)
 {

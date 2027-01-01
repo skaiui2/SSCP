@@ -256,8 +256,12 @@ int main(int argc, char **argv)
     uint32_t delay = 10, rate = 100, loss = 0, seed = 1, timeout = 36000000;
     uint32_t backlog = TRANSFER_SEND_BACKLOG_BYTES;
     int backlog_explicit = 0;
-    uint32_t queue_packets = 0, queue_ms = 0, seconds = 0;
+    uint32_t queue_packets = 0, queue_ms = 0, seconds = 0, steady_s = 0;
     uint64_t queue_bytes = 0ULL;
+    uint32_t rev_mbps = 0, rev_delay_ms = 0, rev_loss_ppm = 0;
+    int rev_mbps_set = 0, rev_delay_set = 0, rev_loss_set = 0;
+    uint32_t ge_loss_ppm = 0, ge_burst_ms = 20;
+    uint32_t sine_period_ms = 0, sine_alpha_pct = 50;
     uint32_t reorder_ppm = 0, reorder_delay_ms = 0;
     enum netlink_jitter_mode jitter_mode = NETLINK_JITTER_NONE;
     uint32_t jitter_ms = 0;
@@ -268,10 +272,12 @@ int main(int argc, char **argv)
     const char *bw_schedule_str = "";
     uint32_t policer_burst = 0, blackout_start_ms = 0, blackout_ms = 0;
     const char *trace_dir = NULL;
+    const char *series_csv_path = NULL;
     const char *record_path = NULL;
     const char *replay_path = NULL;
     FILE *rec_fp = NULL;
     FILE *rep_fp = NULL;
+    FILE *series_fp = NULL;
     int cc = SSCP_CC_AIMD;
     int cc_list[MAX_FLOWS];
     int cc_list_len = 0;
@@ -280,10 +286,14 @@ int main(int argc, char **argv)
     struct sscp_transport_class ta[MAX_FLOWS], tb[MAX_FLOWS];
     struct transfer *a, *b;
     uint64_t last_deliv[MAX_FLOWS];
+    uint64_t steady_base[MAX_FLOWS];
+    int steady_captured = 0;
+    uint64_t steady_tick = 0, sample_ticks = 0, next_sample_tick = 0;
     FILE *summary;
-    double srtt_avg, jain = 1.0, wire_amp = 1.0;
-    uint64_t sum_sent = 0, sum_recv = 0, sum_rto_a = 0, sum_rto_b = 0;
-    int completed_flows = 0, zero_delivery_flows = 0, jain_valid = 0, aborted = 0;
+    double srtt_avg, jain = 1.0, steady_jain = 1.0, wire_amp = 1.0, steady_mbps = 0.0;
+    uint64_t sum_sent = 0, sum_recv = 0, sum_steady = 0, sum_rto_a = 0, sum_rto_b = 0;
+    int completed_flows = 0, zero_delivery_flows = 0, steady_zero_flows = 0;
+    int jain_valid = 0, steady_jain_valid = 0, aborted = 0;
     int checksum_ok = 1, cleanup_ok, ok = 0;
     int i, f;
 
@@ -293,6 +303,10 @@ int main(int argc, char **argv)
         if (i + 1 >= argc) return 2;
         if (!strcmp(argv[i], "--trace-dir")) {
             trace_dir = argv[i + 1];
+            continue;
+        }
+        if (!strcmp(argv[i], "--series-csv")) {
+            series_csv_path = argv[i + 1];
             continue;
         }
         if (!strcmp(argv[i], "--record-events")) {
@@ -324,10 +338,18 @@ int main(int argc, char **argv)
         if (*end) return 2;
         if (!strcmp(argv[i], "--bytes")) total = value;
         else if (!strcmp(argv[i], "--seconds")) seconds = (uint32_t)value;
+        else if (!strcmp(argv[i], "--steady-s")) steady_s = (uint32_t)value;
         else if (!strcmp(argv[i], "--flows")) flows = (int)value;
         else if (!strcmp(argv[i], "--delay-ms")) delay = (uint32_t)value;
         else if (!strcmp(argv[i], "--mbps")) rate = (uint32_t)value;
         else if (!strcmp(argv[i], "--loss-ppm")) loss = (uint32_t)value;
+        else if (!strcmp(argv[i], "--rev-mbps")) { rev_mbps = (uint32_t)value; rev_mbps_set = 1; }
+        else if (!strcmp(argv[i], "--rev-delay-ms")) { rev_delay_ms = (uint32_t)value; rev_delay_set = 1; }
+        else if (!strcmp(argv[i], "--rev-loss-ppm")) { rev_loss_ppm = (uint32_t)value; rev_loss_set = 1; }
+        else if (!strcmp(argv[i], "--ge-loss-ppm")) ge_loss_ppm = (uint32_t)value;
+        else if (!strcmp(argv[i], "--ge-burst-ms")) ge_burst_ms = (uint32_t)value;
+        else if (!strcmp(argv[i], "--sine-period-ms")) sine_period_ms = (uint32_t)value;
+        else if (!strcmp(argv[i], "--sine-alpha-pct")) sine_alpha_pct = (uint32_t)value;
         else if (!strcmp(argv[i], "--seed")) seed = (uint32_t)value;
         else if (!strcmp(argv[i], "--queue-packets")) {
             if (value > UINT32_MAX) return 2;
@@ -354,9 +376,15 @@ int main(int argc, char **argv)
     }
 
     if (flows < 1 || flows > MAX_FLOWS || (!total && !seconds) ||
-        loss > 1000000 || !timeout || (record_path && replay_path) ||
+        loss > 1000000 || rev_loss_ppm > 1000000 || ge_loss_ppm > 1000000 ||
+        (steady_s && (!seconds || steady_s >= seconds)) ||
+        (sine_period_ms && (policer_burst || bw_n > 0 || !rate || sine_alpha_pct >= 99)) ||
+        !timeout || (record_path && replay_path) ||
         (bw_n > 0 && policer_burst) || (bw_period_ms && bw_n == 0))
         return 2;
+    if (!rev_mbps_set) rev_mbps = rate;
+    if (!rev_delay_set) rev_delay_ms = delay;
+    if (!rev_loss_set) rev_loss_ppm = loss;
     if (!backlog_explicit && flows >= 32)
         backlog = 65536U;
     if (!cc_list_len) {
@@ -373,9 +401,15 @@ int main(int argc, char **argv)
     b = calloc((size_t)flows, sizeof(*b));
     if (!a || !b) return 2;
     memset(last_deliv, 0, sizeof(last_deliv));
+    memset(steady_base, 0, sizeof(steady_base));
 
     summary = fopen("summary.json", "w");
     if (!summary) return 2;
+    if (series_csv_path) {
+        series_fp = fopen(series_csv_path, "w");
+        if (!series_fp) return 2;
+        fprintf(series_fp, "us,flow_id,mode,received,drops,cwnd_bytes\n");
+    }
     if (trace_dir) {
         char path[512];
         snprintf(path, sizeof(path), "%s/packets.csv", trace_dir);
@@ -410,6 +444,33 @@ int main(int argc, char **argv)
         vnet_policer(rate, policer_burst);
     if (blackout_ms)
         vnet_blackout(blackout_start_ms, blackout_ms);
+    if (ge_loss_ppm > 0U) {
+        struct netlink_ch *fwd = vnet_channel(0);
+        double p_bar = (double)ge_loss_ppm / 1000000.0;
+        double p_bad = (p_bar + 0.05 > 0.90) ? (p_bar + 0.05) : 0.90;
+        if (p_bad > 0.99) p_bad = 0.99;
+        fwd->pre_loss_p = p_bar;
+        netlink_ch_set_ge(fwd, (double)ge_burst_ms, p_bad, 0.0);
+    }
+    if (sine_period_ms > 0U) {
+        if (netlink_ch_set_sine(vnet_channel(0), (double)rate,
+                                (double)sine_alpha_pct / 100.0,
+                                (uint64_t)sine_period_ms * 1000000ULL))
+            return 2;
+    }
+    if (rev_mbps_set || rev_delay_set || rev_loss_set) {
+        struct netlink_ch *rev = vnet_channel(1);
+        if (rev_delay_set)
+            rev->base_prop_ns = (uint64_t)rev_delay_ms * 1000000ULL;
+        if (rev_mbps_set) {
+            if (rev_mbps > 0U)
+                netlink_ch_set_fifo(rev, (double)rev_mbps, 0ULL);
+            else
+                rev->bn_mode = NETLINK_BN_NONE;
+        }
+        if (rev_loss_set)
+            rev->post_loss_p = (double)rev_loss_ppm / 1000000.0;
+    }
     vnet_observe(observe);
     if (record_path) {
         rec_fp = fopen(record_path, "wb");
@@ -455,6 +516,14 @@ int main(int argc, char **argv)
 
     max_steps = seconds ? (uint64_t)seconds * 1000ULL * SSCP_TICK_SCALE
                         : (uint64_t)timeout * SSCP_TICK_SCALE;
+    steady_tick = (uint64_t)steady_s * 1000ULL * SSCP_TICK_SCALE;
+    if (series_fp) {
+        uint32_t samp_ms = sine_period_ms ? (sine_period_ms / 32U) : (delay * 20U);
+        if (samp_ms < 50U) samp_ms = 50U;
+        if (samp_ms > 500U) samp_ms = 500U;
+        sample_ticks = (uint64_t)samp_ms * SSCP_TICK_SCALE;
+        next_sample_tick = sample_ticks;
+    }
     printf("Generated transfer: flows=%d bytes=%" PRIu64 " seconds=%u, %s, %u Mbps/direction, %u ms one-way, %u ppm loss, seed %u\n",
            flows, total, seconds, rate ? "serialized link" : "fixed delay without serialization",
            rate, delay, loss, seed);
@@ -470,6 +539,10 @@ int main(int argc, char **argv)
                 if (exp < target)
                     target = exp;
             }
+            if (!steady_captured && steady_tick > 0ULL && target > steady_tick)
+                target = steady_tick;
+            if (series_fp && next_sample_tick > 0ULL && target > next_sample_tick)
+                target = next_sample_tick;
             if (vnet_step_to(target)) { aborted = 1; break; }
             steps = sscp_now_time();
             for (f = 0; f < flows; ++f) {
@@ -482,6 +555,24 @@ int main(int argc, char **argv)
                 if (!a[f].done || !b[f].done) all_done = 0;
             }
             if (failed) { aborted = 1; break; }
+            if (!steady_captured && steady_tick > 0ULL && steps >= steady_tick) {
+                for (f = 0; f < flows; ++f)
+                    steady_base[f] = b[f].received;
+                steady_captured = 1;
+            }
+            if (series_fp && next_sample_tick > 0ULL && steps >= next_sample_tick) {
+                uint64_t now_us = steps * 1000ULL / SSCP_TICK_SCALE;
+                uint64_t drops = vnet_dropped;
+                for (f = 0; f < flows; ++f) {
+                    uint32_t cw = a[f].stream ? a[f].stream->cwnd : 0U;
+                    const char *mname = (cc_list[f] == SSCP_CC_PROB) ? "sscp-prob"
+                                      : (cc_list[f] == SSCP_CC_CUBIC) ? "sscp-cubic" : "sscp-aimd";
+                    fprintf(series_fp, "%" PRIu64 ",%d,%s,%" PRIu64 ",%" PRIu64 ",%u\n",
+                            now_us, f, mname, b[f].received, drops, cw);
+                }
+                while (next_sample_tick <= steps)
+                    next_sample_tick += sample_ticks;
+            }
             check_invariants((++events & 255U) == 0U);
             if (!sequence_ok) { aborted = 1; break; }
             if (!seconds && all_done) { ok = 1; break; }
@@ -503,13 +594,22 @@ int main(int argc, char **argv)
 
     {
         double sum_g = 0.0, sum_g2 = 0.0;
+        double sum_sg = 0.0, sum_sg2 = 0.0;
+        double win_s = (steady_s && seconds > steady_s)
+            ? (double)(seconds - steady_s)
+            : (steps ? (double)steps / ((double)SSCP_TICK_SCALE * 1000.0) : 0.0);
         for (f = 0; f < flows; ++f) {
+            uint64_t sb = (steady_s && b[f].received >= steady_base[f])
+                ? (b[f].received - steady_base[f]) : b[f].received;
             sum_sent += a[f].sent;
             sum_recv += b[f].received;
+            sum_steady += sb;
             sum_rto_a += timeouts_a[f];
             sum_rto_b += timeouts_b[f];
             if (b[f].received == 0U)
                 ++zero_delivery_flows;
+            if (sb == 0U)
+                ++steady_zero_flows;
             if (!seconds) {
                 if (a[f].done && b[f].done)
                     ++completed_flows;
@@ -527,7 +627,11 @@ int main(int argc, char **argv)
             }
             sum_g += (double)b[f].received;
             sum_g2 += (double)b[f].received * (double)b[f].received;
+            sum_sg += (double)sb;
+            sum_sg2 += (double)sb * (double)sb;
         }
+        if (win_s > 0.0)
+            steady_mbps = (double)sum_steady * 8.0 / (win_s * 1e6);
         if (sum_recv > 0U) {
             jain_valid = 1;
             if (flows > 1 && sum_g2 > 0.0)
@@ -538,6 +642,15 @@ int main(int argc, char **argv)
         } else {
             jain_valid = 0;
             wire_amp = 0.0;
+        }
+        if (sum_steady > 0U) {
+            steady_jain_valid = 1;
+            if (flows > 1 && sum_sg2 > 0.0)
+                steady_jain = (sum_sg * sum_sg) / ((double)flows * sum_sg2);
+            else
+                steady_jain = 1.0;
+        } else {
+            steady_jain_valid = 0;
         }
     }
 
@@ -586,7 +699,17 @@ int main(int argc, char **argv)
         fprintf(summary, "%.6f", jain);
     else
         fprintf(summary, "null");
-    fprintf(summary, ",\"wire_amplification\":%.6f,\"per_flow\":[", wire_amp);
+    fprintf(summary, ",\"steady_s\":%u,\"steady_goodput_mbps\":%.6f,\"steady_zero_delivery_flows\":%d,\"steady_jain_index\":",
+            steady_s, steady_mbps, steady_zero_flows);
+    if (steady_jain_valid)
+        fprintf(summary, "%.6f", steady_jain);
+    else
+        fprintf(summary, "null");
+    fprintf(summary, ",\"rev_mbps\":%u,\"rev_delay_ms\":%u,\"rev_loss_ppm\":%u"
+            ",\"ge_loss_ppm\":%u,\"ge_burst_ms\":%u,\"sine_period_ms\":%u,\"sine_alpha_pct\":%u"
+            ",\"wire_amplification\":%.6f,\"per_flow\":[",
+            rev_mbps, rev_delay_ms, rev_loss_ppm, ge_loss_ppm, ge_burst_ms,
+            sine_period_ms, sine_alpha_pct, wire_amp);
     for (f = 0; f < flows; ++f) {
         double mbps_f = steps ? (double)b[f].received * 8.0 / ((double)steps / SSCP_TICK_SCALE * 1000.0) : 0.0;
         fprintf(summary, "%s{\"flow\":%d,\"cc\":%d,\"received_bytes\":%" PRIu64 ",\"goodput_mbps\":%.3f,\"timeouts\":%" PRIu64 "}",
@@ -609,6 +732,7 @@ int main(int argc, char **argv)
         }
     }
     fclose(summary);
+    if (series_fp) fclose(series_fp);
     if (rec_fp) fclose(rec_fp);
     if (rep_fp) fclose(rep_fp);
     if (g_pkt_csv) fclose(g_pkt_csv);
