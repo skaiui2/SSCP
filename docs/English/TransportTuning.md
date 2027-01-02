@@ -16,23 +16,26 @@ All macros below are guarded by `#ifndef` and can be overridden via `-D<NAME>=<V
 | `SSCP_ACK_DELAY_MS` | `4U * SSCP_TICK_SCALE` | Upper bound for delayed ACK timer (`4 ms`); effective delay is `min(srtt >> 2, SSCP_ACK_DELAY_MS)` with a `1 ms` floor. |
 | `SSCP_MTU` | `1460` | Max SSCP packet size on wire; `SSCP_MSS = SSCP_MTU - sizeof(struct sscp_hdr)` (`30 B` header, default `SSCP_MSS = 1430`). |
 | `SSCP_IW_SEGS` | `10U` | Initial congestion window in segments (RFC 6928 IW10, initial `cwnd = 10 * SSCP_MSS`). |
-| `SSCP_RTO_INIT` | `500U * SSCP_TICK_SCALE` | Initial RTO (`500 ms`); dynamically clamped to `[SSCP_RTO_MIN, SSCP_RTO_MAX]` (`200 ms .. 120000 ms`) once RTT samples arrive. |
+| `SSCP_RTO_INIT` / `SSCP_RTO_MIN` / `SSCP_RTO_MAX` | `500 ms` / `200 ms` / `120000 ms` (scaled by `SSCP_TICK_SCALE`) | Initial RTO and dynamic clamping bounds once RTT samples arrive. |
+| `SSCP_RETRANS_COUNT_MAX` / `SSCP_CTRL_RETRANS_COUNT_MAX` | `15` / `5` | Consecutive timeout retry limits for DATA and control (handshake/FIN) packets. |
+| `SSCP_RTT_BASE_EXPIRE_MS` | `10000U * SSCP_TICK_SCALE` | Sliding baseline min-RTT window (`10 s`). |
 | `SSCP_CWND_WIN_MAX` | `1 << 20` (1 MiB) | Maximum congestion window. Raise for high-BDP long fat pipes. |
 | `SSCP_SEND_WIN_INIT` / `SSCP_RECV_WIN_INIT` / `SSCP_RECV_LIMIT` | `1 << 24` (16 MiB) | Initial flow-control windows and receive buffer ceiling. |
-| `SSCP_TICK_SCALE` | `1000U` | Ticks per millisecond (default `1000U` = 1 μs with `uint64_t sscp_now_time()`; override with e.g. `1U` for 1 ms or `10U` for 100 μs). |
+| `SSCP_TICK_SCALE` | `1000U` | Ticks per millisecond (default `1000U` = 1 μs with `uint64_t sscp_now_time()`; override with e.g. `1U` for 1 ms clocks). |
 
 ---
 
 ## 2. Recommended Profiles by Environment
 
-> **Guideline**: The defaults on `main` target general-purpose links (short-RTT WiFi, finite-queue WAN, and intercontinental paths), preserving clean ACK clocking, HyStart delay sensitivity, and unbiased SRTT estimation. Override macros at compile time when tuning for specialized links.
+> **Guideline**: The defaults on `main` target general-purpose links (short-RTT WiFi, finite-queue WAN, and intercontinental paths), preserving clean ACK clocking, HyStart delay sensitivity, and unbiased SRTT estimation. Override macros at compile time when tuning for specialized links (replace `-B build` with `-S test -B test/build` when building the test suite).
 
 ### 2.1 General / LAN / WiFi (5–50 ms RTT)
 
 Use the built-in defaults:
 
 ```sh
-cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
 ```
 
 - `SSCP_ACK_BATCH_MAX=2U` and `<= 4 ms` dynamic delay (`min(srtt >> 2, 4 ms)`) keep short-RTT ACK clocking responsive and prevent HyStart slow-start overshoot.
@@ -42,7 +45,7 @@ cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
 When running over outer encapsulation (UDP overlay, AEAD/DTLS framing, PPPoE/IPv6) or high-BDP intercontinental links:
 
 ```sh
-cmake -S test -B build -DCMAKE_BUILD_TYPE=Release \
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_FLAGS="-DSSCP_MTU=1200 -DSSCP_ACK_BATCH_MAX=4U -DSSCP_ACK_DELAY_MS='(8U*(SSCP_TICK_SCALE))' -DSSCP_CWND_WIN_MAX='(4U<<20)'"
 ```
 
@@ -55,7 +58,7 @@ cmake -S test -B build -DCMAKE_BUILD_TYPE=Release \
 Useful for A/B regression benchmarks or ultra-low-latency local links:
 
 ```sh
-cmake -S test -B build -DCMAKE_BUILD_TYPE=Release \
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_FLAGS="-DSSCP_ACK_BATCH_MAX=1U"
 ```
 
@@ -108,14 +111,15 @@ SSCP sends discrete packets enqueued in `sscp_send()` without ever re-segmenting
 1. **Immediate SACK deletion (`sscp_sack_delete`)**:
    - The receiver anchors `base_id` so the trimmed bitmap always covers the triggering (or latest) OOO packet.
    - Confirmed SACK bits immediately update RACK delivery state and delete/free the corresponding buffer from `snd_q`, eliminating reneging-induced re-marking and shrinking subsequent queue scans.
-2. **Decoupled loss detection and unified paced output**:
+2. **Dynamic RACK reordering window & unified paced output**:
+   - RFC 8985 RACK dynamically scales its reordering window (`rack_reo_wnd_mult` in `1..4×` `min_rtt / 4`, decaying back after persistent clean rounds), avoiding spurious retransmissions on reordered wireless/ECMP paths.
    - RACK loss detection, TLP tail probes, and RTO all mark unacknowledged segments ready (`in_flight = 0`) instead of bypassing pacing with ad-hoc sends.
-   - `sscp_output()` is the single transmission path for both new data and retransmissions, advancing `tx_next` and scheduling every packet through the unified pacer.
+   - `sscp_output()` is the single transmission path for both new data and retransmissions, advancing `tx_next` and scheduling every packet through persistent-slot budget pacing with **scheduler-debt smoothing** (`h* = h · R / (R + d)` so OS timer lateness recovers smoothly without bursts).
 3. **Explicit flight accounting**:
    - Actual bytes in flight are tracked explicitly in `ss->flight` (incremented on transmit, decremented on ACK/SACK deletion or loss marking).
    - New transmissions are gated by both `snd_wnd` and `cwnd`; previously transmitted packets marked for retransmission remain paced without being deadlocked by `cwnd`.
-4. **RTT echo & portable checksum**:
-   - Pure ACKs with `SSCP_FLAG_SACK` continue to echo DATA timestamps for RTT/RTO estimation.
+4. **Unified 16/RTT timestamp sampling & portable checksum**:
+   - Both cumulative ACKs and SACK ACKs echo DATA timestamps on a unified 16/RTT cadence for unbiased `srtt` / `rtt_base` / `rto` updates.
    - Checksumming uses the portable, strict-aliasing-safe `in_checksum()` (`lib/include/in_cksum.h`) with byte-wise 16-bit accumulation, avoiding unaligned accesses and `-O3` packed-header reordering issues.
 
 ---

@@ -29,22 +29,23 @@ Packets admitted by `cwnd` and peer receive window are scheduled with persistent
 
 ## API Reference
 
-### 1. Engine Initialization
+### 1. Engine Initialization & Shutdown
 
 ```c
 int sscp_init(size_t max_streams);
+void sscp_deinit(void);
 ```
-Initializes the global SSCP subsystem. Must be called once before allocating streams.
+`sscp_init` initializes the global SSCP subsystem; calling it again safely tears down any prior state via `sscp_deinit`. Call `sscp_deinit()` on shutdown to free all remaining streams, timers, and internal hash maps.
 
-### 2. Stream Allocation and Binding
+### 2. Stream Allocation and Freeing
 
 ```c
 struct sscp_stream *sscp_stream_alloc(struct sscp_transport_class *st_class,
                                       int src_fd,
                                       int dst_fd);
+int sscp_stream_free(struct sscp_stream *ss);
 ```
-Allocates an SSCP stream and binds it to packet I/O callbacks (`send`, `recv`, `close`).
-`src_fd` is a local protocol identifier, and `dst_fd` is the peer's identifier.
+Allocates an SSCP stream and binds it to packet I/O callbacks (`send`, `recv`, `close`). `src_fd` is a local protocol identifier, and `dst_fd` is the peer's identifier. Call `sscp_stream_free(ss)` to release a closed or aborted stream individually (any still-live streams are also freed by `sscp_deinit`).
 
 ### 3. Controller Selection
 
@@ -82,15 +83,18 @@ int sscp_send(int fd, const void *buf, size_t len);
 ```
 Queues user payload data into the transmission buffer.
 - Returns `0` on success.
-- Returns `SSCP_ERR_NOBUF` (-2) if send buffers are full; retry after progress.
-- Returns `SSCP_ERR_GENERIC` (-1) on invalid stream or invalid state.
+- Returns `SSCP_ERR_NOBUF` (`-2`) if send buffers are full; retry after progress.
+- Returns `SSCP_ERR_NOMEM` (`-3`) on memory allocation failure (send queue is rolled back atomically).
+- Returns `SSCP_ERR_GENERIC` (`-1`) on invalid stream or invalid state.
 
 ### 7. Receiving Data
 
 ```c
 int sscp_recv(int fd, void *buf, size_t len);
 ```
-Reads sequenced payload data from the receive buffer. Returns bytes copied, or `0` if no data is available.
+Reads sequenced payload data from the receive buffer.
+- Returns bytes copied (`> 0`), or `0` if no data is currently available.
+- Returns `-1` (`SSCP_ERR_GENERIC`) if the stream does not exist, `buf` is `NULL` with `len > 0`, or the stream has closed and its receive buffer is drained.
 
 ### 8. Connection State & Teardown
 

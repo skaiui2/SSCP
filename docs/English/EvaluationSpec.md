@@ -16,7 +16,7 @@ It is organized in two parts: **Part 1** defines the evaluation principles, anti
 
 ### 1.1 Fundamental Principles
 
-Congestion control is a closed-loop feedback control system. Primary benchmarks evaluate steady-state operating points, stability boundaries, convergence equilibria, and concurrency scaling (`1..256` flows) over fixed-link parameter sweeps.
+Congestion control is a closed-loop feedback control system. Primary benchmarks evaluate steady-state operating points, stability boundaries, convergence equilibria, and concurrency scaling (`1..256` flows in `ns-3`, up to `1024` flows in virtual sweeps) over fixed-link parameter sweeps.
 
 1. **Steady-State Sweeps + Dual Dynamic Evaluation (Frequency & Step)**: Primary grids are measured strictly inside the post-warmup steady window `[T_steady, T_total]` (including steady-state `WireAmp / OfferAmp`). Dynamic tracking combines **periodic sinusoidal Bode sweeps (`M7`)** with **RFC 9743 §7.8–7.9 step/transient responses (`M8`: bandwidth step-down/step-up and staggered flow join)**.
 2. **Raw Metrics Only (No Ad-Hoc Composite Scores)**: Every figure and table reports raw physical metrics directly—utilization, `QDelay p95`, `OfferAmp`, `Jain` fairness, Bode magnitude/phase, and step recovery time `T80`—without arbitrary weighted scoring formulas.
@@ -38,7 +38,7 @@ Congestion control is a closed-loop feedback control system. Primary benchmarks 
 
 ### 2.1 Standard Protocol Set (6 Core Controllers + Intercontinental `kcp-nocc`)
 
-All cross-protocol steady-state sweeps cover the 6 core congestion controllers below, and add fast no-CC `kcp-nocc` as an engineering reference on intercontinental / loss×delay phase matrices (`P2`, `M1b`, `M5`):
+All cross-protocol steady-state sweeps cover the 6 core congestion controllers below, with fast no-CC `kcp-nocc` included on selected matrices (`P2`, `M1b`, `M5`) as an objective no-CC comparison:
 
 | Family | Identifier | Description |
 |---|---|---|
@@ -61,9 +61,9 @@ Violating any item below marks the entire batch `INVALID`:
 2. **Linux-Aligned ns-3 TCP Timers**:
    - ns-3.45 `TcpSocketBase` settings: `MinRto = 200 ms`, `ClockGranularity = 200 ms`, `DelAckCount = 2`, `DelAckTimeout = 40 ms`, `DataRetries = 15`, reproducing Linux `tcp_set_rto()`:
 
-$$
+```math
 \mathrm{RTO} = \max\Bigl(\mathrm{SRTT} + \max\bigl(200\text{ ms},\; 4 \cdot \mathrm{RTTVAR}\bigr),\; 200\text{ ms}\Bigr)
-$$
+```
 
    - **Simulator Stack Caveat**: ns-3.45 `TcpSocketBase` implements SACK (RFC 6675) and PRR (RFC 6937), but not RACK-TLP (RFC 8985). Under severe random loss (`≥ 10%`), lost retransmissions fall back to RTO; reports must state this explicitly and cross-check against L4 Linux `netns`.
 3. **Distortion-Free Queueing & Loss Observation**:
@@ -163,32 +163,32 @@ For `N` started long flows with verified steady-window application bytes `ΔB_i`
 
 1. **Per-flow goodput, aggregate goodput, and utilization** (RFC 5166 §2.1.1, RFC 7928 §2.5, RFC 9743 §5.1.1):
 
-$$
+```math
 R_i = \frac{8 \cdot \Delta B_i}{\Delta T \cdot 10^6}, \qquad
 R_{\text{tot}} = \sum_{i=1}^{N} R_i, \qquad
 U = 100 \cdot \frac{R_{\text{tot}}}{C_{\text{mbps}}}
-$$
+```
 
 2. **Jain fairness index and min/max ratio** (RFC 5166 §2.3.1, RFC 9743 §5.1.4):
 
-$$
+```math
 J = \frac{\left(\sum_{i=1}^{N} R_i\right)^2}{N \sum_{i=1}^{N} R_i^2}, \qquad
 \epsilon = \frac{\min_{1 \le i \le N} R_i}{\max_{1 \le i \le N} R_i}
-$$
+```
 
    - `N` includes all started flows (including `R_i = 0` starved flows); if `R_tot = 0`, emit `null` (`N/A` in tables).
    - Report **starved flow count `zero_flows`**: count of flows with `R_i ≤ 1e-6 Mbps` (RFC 2914 §3.2).
 
 3. **Wire amplification, offered amplification, and queue drop rate** (RFC 5166 §2.1.3, RFC 2914 §5):
 
-$$
+```math
 \mathrm{WireAmp} = \frac{\mathrm{TxBytes}_{\text{wire}}}{\mathrm{AppBytes}_{\text{delivered}}}, \qquad
 \mathrm{OfferAmp} = \frac{\mathrm{TxBytes}_{\text{wire}} + \mathrm{QDropBytes}}{\mathrm{AppBytes}_{\text{delivered}}}
-$$
+```
 
-$$
+```math
 \mathrm{QDrop\%} = 100 \cdot \frac{\mathrm{QDrops}}{\mathrm{TxPkts} + \mathrm{QDrops}}
-$$
+```
 
    - Emit `null` when `AppBytes_delivered = 0`.
 
@@ -199,9 +199,9 @@ $$
 5. **Frequency-response transfer function (`M7` sinusoidal sweep)**:
    - Over the final `M ≥ 6` complete steady cycles, demodulate delivered rate `y(t)` against excitation `u(t) = B₀(1 + α sin(ωt))` (`ω = 2π / T_p`):
 
-$$
+```math
 H(j\omega) = \frac{\int_{T_{\text{steady}}}^{T_{\text{total}}} \bigl(y(t) - \bar{y}\bigr) e^{-j\omega t} \, dt}{\int_{T_{\text{steady}}}^{T_{\text{total}}} \bigl(u(t) - B_0\bigr) e^{-j\omega t} \, dt}
-$$
+```
 
    - Report magnitude `|H(jω)|` (dB), phase lag `∠H(jω)` (deg), resonant peak `M_r = max |H(jω)|`, `-3 dB` tracking bandwidth `f_bw`, and steady-cycle `QDelay p95`.
 

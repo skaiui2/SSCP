@@ -22,9 +22,9 @@ On lossy intercontinental links, loss-based TCP (AIMD/CUBIC) mistakes random pac
 
 Rather than embedding point-in-time numbers here, every push runs an automated evaluation suite in GitHub Actions (`.github/workflows/ci.yml`) and archives full reports and raw curves:
 
-- **Cross-Protocol `ns-3.45` & Virtual Sweeps (`SSCP-SWEEP-v2`)**: Unified `log₂` steady-state curves, AQM/policer tests, multi-flow scaling, coexistence, sinusoidal Bode tracking, and step-response benchmarks comparing `SSCP-PROB/CUBIC/AIMD` against `TCP BBR/CUBIC/Reno` and no-CC baselines — see [Evaluation Specification](docs/English/EvaluationSpec.md) and [Testing & CI/CD Guide](test/README.md).
+- **Cross-Protocol `ns-3.45` & Virtual Sweeps (`SSCP-SWEEP-v2`)**: Unified `log₂` steady-state curves, AQM/policer tests, multi-flow scaling, coexistence, sinusoidal Bode tracking, and step-response benchmarks comparing `SSCP-PROB/CUBIC/AIMD` against `TCP BBR/CUBIC/Reno` — see [Evaluation Specification](docs/English/EvaluationSpec.md) and [Testing & CI/CD Guide](test/README.md).
 - **Real-WAN Trace Replay**: Deterministic replay over curated trans-Pacific broadband and multi-access wireless traces with automatic commit-to-commit regression diffs — see [`test/wan_baseline/`](test/wan_baseline/README.md) and [Simulation Network Model](docs/English/SimulationNetworkModel.md).
-- **Real OS & Live Network Validation**: End-to-end Linux `netns` (`fq` / `tbf` / `netem`) coexistence against kernel TCP, ASan/UBSan + coverage checks, and live trans-Pacific WAN captures archived under [`docs/benchmarks/`](docs/benchmarks/wan-1gib-20270101/summary.csv).
+- **Real OS & Live Network Validation**: End-to-end Linux `netns` (`fq` / `tbf` / `netem`) coexistence against kernel TCP, ASan/UBSan + coverage checks, and archived live trans-Pacific comparisons against KCP ([`docs/benchmarks/`](docs/benchmarks/wan-1gib-20270101/summary.csv)).
 
 ## Features
 
@@ -33,7 +33,7 @@ Rather than embedding point-in-time numbers here, every push runs an automated e
 - RFC 8985 RACK-TLP loss detection, out-of-order reassembly, and unified paced retransmission
 - Receiver flow control, dynamic RTT/RTO, 1-RTT & 0-RTT cookie handshake, graceful `FIN` close
 - Pluggable congestion control: `SSCP-PROB` (default), `CUBIC` (RFC 9438 + HyStart), and `AIMD`
-- `cwnd / RTT` persistent-slot budget pacing and `sscp_timer_next()` for `poll`/`epoll`/`kqueue`
+- `cwnd / RTT` persistent-slot budget pacing with scheduler-debt smoothing, plus `sscp_timer_next()` for `poll`/`epoll`/`kqueue`
 - Clean C/C++ header (`extern "C"`, `SSCP_`-prefixed macros), zero external dependencies, easy to embed and deploy
 
 ## Connection State Machine
@@ -60,7 +60,7 @@ stateDiagram-v2
 - **SSCP-PROB**: Combines online self-attributed queuing delay (Form B) with a noise-gated marginal loss derivative `K = (W/(1-p))*(dp/dW)` and a 35% extreme-loss backstop — immune to constant random loss while yielding fairly on shallow queues and policers.
 - **CUBIC**: RFC 9438 cubic growth with jitter-tolerant HyStart slow-start exit.
 - **AIMD**: Classic additive-increase / multiplicative-decrease baseline.
-- **Pacing**: Schedules packets at `cwnd / RTT` intervals and preserves the tail pacing slot across idle gaps.
+- **Pacing**: Schedules packets at `cwnd / RTT` intervals, preserves the tail pacing slot across idle gaps, and smoothly amortizes OS wake-up lateness via scheduler-debt compression (`h* = h · R / (R + d)`).
 
 ## Quick Start
 

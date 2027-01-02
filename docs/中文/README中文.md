@@ -22,9 +22,9 @@
 
 主页不再维护静态跑分数字；所有完整数据、原始曲线与回归对比均由 GitHub Actions（`.github/workflows/ci.yml`）随提交持续产出并归档，详见对应文档：
 
-- **跨协议 `ns-3.45` 与虚拟网络稳态扫参（`SSCP-SWEEP-v2`）**：覆盖全轴 `log₂` 稳态曲线、AQM/限速器、多流扩展、跨协议共存、M7 正弦 Bode 频响与 M8 阶跃响应，将 `SSCP-PROB/CUBIC/AIMD` 与 `TCP BBR/CUBIC/Reno` 等方案同台对比 — 见 [稳态评测规范](评测规范.md) 与 [测试与 CI/CD 说明](测试说明.md)。
+- **跨协议 `ns-3.45` 与虚拟网络稳态扫参（`SSCP-SWEEP-v2`）**：覆盖全轴 `log₂` 稳态曲线、AQM/限速器、多流扩展、跨协议共存、M7 正弦 Bode 频响与 M8 阶跃响应，将 `SSCP-PROB/CUBIC/AIMD` 与 `TCP BBR/CUBIC/Reno` 同台对比 — 见 [稳态评测规范](评测规范.md) 与 [测试与 CI/CD 说明](测试说明.md)。
 - **真实跨洋轨迹回放**：在实采跨太平洋家庭宽带与多接入无线轨迹库上做确定性回放，自动与历史版本做逐项对照 — 见 [`test/wan_baseline/`](../../test/wan_baseline/README.md) 与 [仿真网络模型](仿真网络模型.md)。
-- **真实系统与公网实测**：包含 Linux `netns`（`fq` / `tbf` / `netem`）与真实内核 TCP 的端到端共存验证、ASan/UBSan 与代码覆盖率检查，以及归档在 [`docs/benchmarks/`](../benchmarks/wan-1gib-20270101/summary.csv) 的公网实测记录。
+- **真实系统与公网实测**：包含 Linux `netns`（`fq` / `tbf` / `netem`）与真实内核 TCP 的端到端共存验证、ASan/UBSan 与代码覆盖率检查，以及归档的跨太平洋公网与 KCP 对比数据（[`docs/benchmarks/`](../benchmarks/wan-1gib-20270101/summary.csv)）。
 
 ## 核心特性
 
@@ -33,7 +33,7 @@
 - RFC 8985 RACK-TLP 丢包检测、乱序重组与统一 Pacing 重传
 - 接收窗口流控、动态 RTT/RTO、1-RTT / 0-RTT Cookie 握手与优雅 `FIN` 关闭
 - 可插拔拥塞控制：`SSCP-PROB`（默认）、`CUBIC`（RFC 9438 + HyStart）、`AIMD`
-- `cwnd / RTT` 持久尾槽预算 Pacing，提供 `sscp_timer_next()` 方便 `poll`/`epoll`/`kqueue` 集成
+- `cwnd / RTT` 持久尾槽预算 Pacing（带调度债务平滑补偿），提供 `sscp_timer_next()` 方便 `poll`/`epoll`/`kqueue` 集成
 - 干净的 C/C++ 头文件（`extern "C"`、`SSCP_` 宏前缀），零外部依赖，开箱即嵌即用
 
 ## 连接状态机
@@ -60,7 +60,7 @@ stateDiagram-v2
 - **SSCP-PROB**：结合 Form B 在线自归因时延、带噪声门控的边际丢包导数 `K = (W/(1-p))*(dp/dW)` 与 35% 极端丢包兜底——对恒定随机丢包免疫，同时在浅缓冲与限速器上公平退让。
 - **CUBIC**：RFC 9438 三次方增长曲线，内置抗抖动 HyStart 慢启动退出。
 - **AIMD**：经典加性增大、乘性减小基准。
-- **Pacing**：按 `cwnd / RTT` 均匀调度发包，队列抽空时保留尾槽间隔。
+- **Pacing**：按 `cwnd / RTT` 均匀调度发包，队列抽空时保留尾槽间隔，并通过调度债务压缩（`h* = h · R / (R + d)`）平滑消解 OS 晚醒。
 
 ## 快速上手
 
