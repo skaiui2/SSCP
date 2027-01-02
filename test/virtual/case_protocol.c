@@ -750,6 +750,128 @@ static void test_seq_wrap(void)
     pair_close(&p);
 }
 
+static uint32_t g_debt_tx_cnt;
+static int g_debt_fail_left;
+
+static int debt_mock_send(void *user, const void *buf, size_t len)
+{
+    (void)user;
+    (void)buf;
+    (void)len;
+    if (g_debt_fail_left > 0) {
+        --g_debt_fail_left;
+        return -1;
+    }
+    ++g_debt_tx_cnt;
+    return 0;
+}
+
+/* 10. Scheduler debt: smooth catch-up without bursting, zero false debt, 2*R cap. */
+static void test_pacing_debt(void)
+{
+    struct sscp_transport_class tc = { .send = debt_mock_send, .user = NULL };
+    struct sscp_stream *s;
+    struct sscp_aimd_ctx *ac;
+    uint8_t payload[10 * SSCP_MSS];
+    uint64_t t_due;
+    uint64_t prev_debt;
+    uint64_t h_q32;
+    uint64_t next_q32;
+
+    g_debt_tx_cnt = 0;
+    g_debt_fail_left = 0;
+    memset(payload, 0x5a, sizeof(payload));
+
+    vnet_init(10, 100, 0, 1);
+    assert(sscp_init(16) == 0);
+    s = sscp_stream_alloc(&tc, 1, 2);
+    assert(s != NULL);
+    assert(sscp_set_cc(1, SSCP_CC_AIMD) == 0);
+
+    s->state = SSCP_ESTABLISHED;
+    s->cwnd = 10U * SSCP_MSS;
+    s->snd_wnd = 64U * SSCP_MSS;
+    s->srtt = 10U * SSCP_TICK_SCALE;
+    s->rtt_jitter = 0;
+    s->rto = 200U * SSCP_TICK_SCALE;
+    ac = s->cc_ctx;
+    ac->ssthresh = s->cwnd;
+
+    /* Enqueue 10 MSS: 1st packet goes immediately at t=0, next scheduled at t=1 ms. */
+    assert(sscp_send(1, payload, sizeof(payload)) == 0);
+    assert(g_debt_tx_cnt == 1U);
+    assert(s->pacing_debt_q32 == 0ULL);
+    t_due = s->pacing_next_time;
+    assert(t_due == (uint64_t)SSCP_TICK_SCALE);
+
+    /* Simulate 10 ms OS late wakeup (10*h overdue): must NOT burst 10 packets. */
+    assert(vnet_step_to(t_due + (uint64_t)10U * SSCP_TICK_SCALE) == 0);
+    assert(s->pacing_debt_q32 > 0ULL);
+    if (SSCP_TICK_SCALE == 1U) {
+        /* 1 ms coarse clock: h* = 0.5 ms -> exactly 2 pkts/tick, smoothly decaying. */
+        assert(g_debt_tx_cnt == 3U);
+        prev_debt = s->pacing_debt_q32;
+        assert(vnet_step() == 0);
+        assert(g_debt_tx_cnt == 5U);
+        assert(s->pacing_debt_q32 < prev_debt);
+        prev_debt = s->pacing_debt_q32;
+        assert(vnet_step() == 0);
+        assert(g_debt_tx_cnt == 7U);
+        assert(s->pacing_debt_q32 < prev_debt);
+    } else {
+        /* Fine clock: only 1 packet on wakeup, next slot at +0.5 ms (500 us). */
+        assert(g_debt_tx_cnt == 2U);
+        assert(s->pacing_next_time == sscp_now_time() + (uint64_t)(SSCP_TICK_SCALE / 2U));
+    }
+
+    /* Check Q16 compression accuracy: R=100 ms, d=450 us, h=100 us -> h* ~= 99.55 us. */
+    s->srtt = 100000U;
+    s->pacing_debt_q32 = 450ULL << SSCP_PACING_SHIFT;
+    h_q32 = 100ULL << SSCP_PACING_SHIFT;
+    next_q32 = sscp_pacing_apply_debt(s, h_q32);
+    assert((next_q32 >> SSCP_PACING_SHIFT) == 99ULL);
+    assert((uint32_t)next_q32 > (uint32_t)(0.54 * 4294967296.0));
+    assert((uint32_t)next_q32 < (uint32_t)(0.56 * 4294967296.0));
+
+    /* Fast recovery must clear debt and leave interval untouched. */
+    s->fr_active = 1;
+    assert(sscp_pacing_apply_debt(s, h_q32) == h_q32);
+    assert(s->pacing_debt_q32 == 0ULL);
+    s->fr_active = 0;
+
+    /* 2*R debt cap on extreme OS stall (10*R overdue). */
+    s->srtt = 10U * SSCP_TICK_SCALE;
+    s->pacing_next_time = sscp_now_time();
+    s->pacing_frac_q32 = 0;
+    sscp_pacing_catchup(s, sscp_now_time() + (uint64_t)100U * SSCP_TICK_SCALE);
+    assert(s->pacing_debt_q32 == ((uint64_t)20U * SSCP_TICK_SCALE) << SSCP_PACING_SHIFT);
+
+    /* RTO and idle reset must clear debt. */
+    sscp_output_rto(s);
+    assert(s->pacing_debt_q32 == 0ULL);
+
+    s->pacing_debt_q32 = (uint64_t)5U << SSCP_PACING_SHIFT;
+    sscp_timer_delete(&s->t_pacing);
+    s->pacing_next_time = sscp_now_time();
+    sscp_pacing_reset_idle(s, sscp_now_time() + (uint64_t)5U * SSCP_TICK_SCALE);
+    assert(s->pacing_debt_q32 == 0ULL);
+
+    /* send() < 0 retry must clear debt and avoid turning 1 ms backoff into debt. */
+    s->pacing_debt_q32 = (uint64_t)5U << SSCP_PACING_SHIFT;
+    s->pacing_next_time = sscp_now_time();
+    g_debt_fail_left = 1;
+    sscp_output_loop(s, sscp_now_time());
+    assert(s->pacing_debt_q32 == 0ULL);
+    assert(s->pacing_next_time == sscp_now_time() + SSCP_TICK_SCALE);
+    assert(vnet_step_to(sscp_now_time() + SSCP_TICK_SCALE) == 0);
+    assert(s->pacing_debt_q32 == 0ULL);
+
+    sscp_stream_free(s);
+    sscp_deinit();
+    vnet_free();
+    check_clean_teardown();
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2)
@@ -772,6 +894,8 @@ int main(int argc, char **argv)
         test_lifecycle_guards();
     else if (!strcmp(argv[1], "seq_wrap"))
         test_seq_wrap();
+    else if (!strcmp(argv[1], "pacing_debt"))
+        test_pacing_debt();
     else
         return 2;
     return 0;

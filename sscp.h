@@ -255,6 +255,7 @@ struct sscp_stream {
     uint32_t flight;                    // total bytes of in_flight segments
     uint64_t pacing_next_time;       // next allowed transmit tick
     uint32_t pacing_frac_q32;           // sub-tick fractional accumulator, Q0.32
+    uint64_t pacing_debt_q32;           // uncompensated scheduler lateness, Q32
 
     struct rb_root rcv_buf_q;           // out-of-order receive tree
     struct list_node rcv_data_q;        // in-order delivered data

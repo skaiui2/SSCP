@@ -639,6 +639,7 @@ struct sscp_stream *sscp_stream_alloc(struct sscp_transport_class *st_class, int
             .st_class = st_class,
             .pacing_next_time = sscp_now_time(),
             .pacing_frac_q32 = 0,
+            .pacing_debt_q32 = 0,
             .state = SSCP_CLOSED,
             .iss = 0,
             .rcv_nxt = 0,
@@ -1839,10 +1840,93 @@ static int sscp_can_send_next(const struct sscp_stream *ss)
     return 1;
 }
 
+static uint32_t sscp_pacing_rtt(const struct sscp_stream *ss)
+{
+    return ss->srtt + min(ss->rtt_jitter >> 1, ss->srtt >> 2);
+}
+
+static void sscp_pacing_retry(struct sscp_stream *ss, uint64_t now)
+{
+    ss->pacing_debt_q32 = 0;
+    ss->pacing_next_time = now + SSCP_TICK_SCALE;
+    ss->pacing_frac_q32 = 0;
+    sscp_timer_create(&ss->t_pacing, sscp_pacing_timer_cb, ss, SSCP_TICK_SCALE);
+}
+
+/* Fold overdue pacing timer lateness into debt (capped at 2*R) without bursting. */
+static void sscp_pacing_catchup(struct sscp_stream *ss, uint64_t now)
+{
+    uint32_t rtt;
+    uint64_t late_ticks;
+    uint64_t max_ticks;
+    uint64_t max_debt;
+    uint64_t late_q32;
+
+    if (!SSCP_SEQ_LT_64(ss->pacing_next_time, now))
+        return;
+
+    if (ss->fr_active || ss->timeout_count || !ss->srtt || !sscp_can_send_next(ss)) {
+        ss->pacing_debt_q32 = 0;
+        ss->pacing_next_time = now;
+        ss->pacing_frac_q32 = 0;
+        return;
+    }
+
+    rtt = sscp_pacing_rtt(ss);
+    late_ticks = now - ss->pacing_next_time;
+    max_ticks = min((uint64_t)rtt << 1, (uint64_t)UINT32_MAX >> 1);
+    max_debt = max_ticks << SSCP_PACING_SHIFT;
+    if (late_ticks >= max_ticks) {
+        ss->pacing_debt_q32 = max_debt;
+    } else {
+        late_q32 = (late_ticks << SSCP_PACING_SHIFT) - ss->pacing_frac_q32;
+        ss->pacing_debt_q32 += late_q32;
+        if (ss->pacing_debt_q32 > max_debt)
+            ss->pacing_debt_q32 = max_debt;
+    }
+
+    ss->pacing_next_time = now;
+    ss->pacing_frac_q32 = 0;
+}
+
+/* Compress interval by R / (R + d) in Q16 and deduct repaid debt (h - h*). */
+static uint64_t sscp_pacing_apply_debt(struct sscp_stream *ss,
+                                       uint64_t interval_q32)
+{
+    uint32_t rtt;
+    uint64_t den_q16;
+    uint64_t scale_q16;
+    uint64_t next_q32;
+    uint64_t repaid;
+
+    if (!ss->pacing_debt_q32)
+        return interval_q32;
+
+    if (ss->fr_active || ss->timeout_count || !ss->srtt) {
+        ss->pacing_debt_q32 = 0;
+        return interval_q32;
+    }
+
+    rtt = sscp_pacing_rtt(ss);
+    den_q16 = ((uint64_t)rtt << 16) + (ss->pacing_debt_q32 >> 16);
+    scale_q16 = ((uint64_t)rtt << SSCP_PACING_SHIFT) / den_q16;
+    next_q32 = ((interval_q32 >> 16) * scale_q16) +
+               (((interval_q32 & (SSCP_GAIN_ONE_Q16 - 1U)) * scale_q16) >> 16);
+    repaid = interval_q32 - next_q32;
+    if (!repaid || repaid >= ss->pacing_debt_q32)
+        ss->pacing_debt_q32 = 0;
+    else
+        ss->pacing_debt_q32 -= repaid;
+
+    return next_q32;
+}
+
 static void sscp_pacing_advance(struct sscp_stream *ss, uint64_t interval_q32)
 {
-    uint64_t frac = (uint64_t)ss->pacing_frac_q32 + (uint32_t)interval_q32;
+    uint64_t frac;
 
+    interval_q32 = sscp_pacing_apply_debt(ss, interval_q32);
+    frac = (uint64_t)ss->pacing_frac_q32 + (uint32_t)interval_q32;
     ss->pacing_next_time += (uint64_t)(interval_q32 >> SSCP_PACING_SHIFT) +
                             (uint64_t)(frac >> SSCP_PACING_SHIFT);
     ss->pacing_frac_q32 = (uint32_t)frac;
@@ -1905,6 +1989,7 @@ static void sscp_pacing_reset_idle(struct sscp_stream *ss, uint64_t now)
 
     ss->pacing_next_time = now;
     ss->pacing_frac_q32 = 0;
+    ss->pacing_debt_q32 = 0;
     if (ss->flight == 0U && ss->cc_ops->on_tx_start)
         ss->cc_ops->on_tx_start(ss);
 }
@@ -1945,16 +2030,18 @@ static void sscp_output_loop(struct sscp_stream *ss, uint64_t now)
     int sent_any = 0;
 
     if (sscp_output_tlp(ss, now) < 0) {
-        sscp_timer_create(&ss->t_pacing, sscp_pacing_timer_cb, ss, SSCP_TICK_SCALE);
+        sscp_pacing_retry(ss, now);
         return;
     }
+
+    sscp_pacing_catchup(ss, now);
 
     while (sscp_can_send_next(ss)) {
         if (SSCP_SEQ_GT_64(ss->pacing_next_time, now))
             break;
 
         if (sscp_output_seg(ss, ss->tx_next) < 0) {
-            sscp_timer_create(&ss->t_pacing, sscp_pacing_timer_cb, ss, SSCP_TICK_SCALE);
+            sscp_pacing_retry(ss, now);
             return;
         }
         sent_any = 1;
@@ -1982,6 +2069,7 @@ static void sscp_output_rto(struct sscp_stream *ss)
     uint64_t now = sscp_now_time();
     struct sscp_buf *sb = ss->tx_next;
 
+    ss->pacing_debt_q32 = 0;
     sscp_pacing_reset_idle(ss, now);
     if (sb && sb->sent_once) {
         if (SSCP_SEQ_GT_64(ss->pacing_next_time, now)) {
@@ -1989,7 +2077,7 @@ static void sscp_output_rto(struct sscp_stream *ss)
             ss->pacing_frac_q32 = 0;
         }
         if (sscp_output_seg(ss, sb) < 0) {
-            sscp_timer_create(&ss->t_pacing, sscp_pacing_timer_cb, ss, SSCP_TICK_SCALE);
+            sscp_pacing_retry(ss, now);
             return;
         }
         ss->tlp_sent = 0;
@@ -2723,7 +2811,7 @@ static uint64_t sscp_bp_interval(const struct sscp_stream *ss,
     if (!ss->srtt)
         return (uint64_t)SSCP_TICK_SCALE << SSCP_PACING_SHIFT;
 
-    rtt = ss->srtt + min(ss->rtt_jitter >> 1, ss->srtt >> 2);
+    rtt = sscp_pacing_rtt(ss);
     inv_gain_q16 = ((uint64_t)SSCP_GAIN_ONE_Q16 << 16) / bp->gain_q16;
     scaled = (uint64_t)frag_len * (uint64_t)rtt * inv_gain_q16;
     hi = scaled / ss->cwnd;
