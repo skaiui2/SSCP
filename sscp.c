@@ -2878,6 +2878,7 @@ static uint64_t sscp_pacing_work_from_window(const struct sscp_stream *ss,
 #define SSCP_PROB_ALPHA0              0.125
 #define SSCP_PROB_UPD_RTTS            25U
 #define SSCP_PROB_MIN_SAMPLES         10U
+#define SSCP_PROB_LOSS_SLOTS_MAX      4U
 #define SSCP_PROB_ENV_MIN_MS          (20U * SSCP_TICK_SCALE)
 #define SSCP_PROB_ENV_MAX_MS          (50U * SSCP_TICK_SCALE)
 
@@ -2911,7 +2912,9 @@ struct sscp_prob_ctx {
     uint16_t cong_q_delay;
     uint8_t phase;
     uint8_t dec_by_loss;
+    uint8_t last_steps;
     uint64_t dec_until;
+    uint64_t loss_ts;
     uint32_t w_fast;
     uint32_t w_slow;
     uint32_t loss_wnd;
@@ -3076,17 +3079,30 @@ static void sscp_prob_update_loss(struct sscp_stream *ss)
     uint32_t deliv = ss->delivered_cnt - pc->last_deliv_cnt;
     uint32_t lost = ss->lost_cnt - pc->last_lost_cnt;
     uint32_t total = deliv + lost;
-    uint32_t wnd;
+    uint64_t now = sscp_now_time();
+    uint64_t elapsed;
+    uint32_t rtt;
+    uint32_t slot;
+    uint32_t steps;
+    uint32_t i;
     uint64_t p_raw;
     uint32_t p_sample;
     uint32_t w_sample;
 
-    /* Scale-invariant ~1/4 RTT outcome window (4 updates per RTT) */
-    wnd = (ss->cwnd / (uint32_t)SSCP_MSS) >> 2;
-    wnd = max(wnd, 8U);
-    wnd = min(wnd, 512U);
-    if (total < wnd)
+    /* Equal-timescale 1/4 RTT slots; catch up elapsed slots up to 1 RTT. */
+    if (!pc->loss_ts)
+        pc->loss_ts = now;
+    rtt = ss->srtt;
+    if (!rtt)
+        rtt = ss->rtt_base;
+    if (!rtt)
+        rtt = SSCP_RTO_MIN;
+    slot = max(rtt >> 2, 1U);
+    elapsed = (uint64_t)(now - pc->loss_ts);
+    if (!total || elapsed < slot)
         return;
+    steps = (uint32_t)min(elapsed / slot, (uint64_t)SSCP_PROB_LOSS_SLOTS_MAX);
+    pc->loss_ts = now;
 
     p_raw = ((uint64_t)lost << 16) / total;
     p_sample = (uint32_t)min(p_raw, 65535ULL);
@@ -3102,6 +3118,7 @@ static void sscp_prob_update_loss(struct sscp_stream *ss)
     if (pc->w_fast == 0U) {
         pc->w_fast = w_sample;
         pc->w_slow = w_sample;
+        steps = 1U;
     } else {
         float dp_s = ((float)p_sample - (float)pc->last_p_sample) / 65536.0f;
         float half_d2 = 0.5f * dp_s * dp_s;
@@ -3110,14 +3127,16 @@ static void sscp_prob_update_loss(struct sscp_stream *ss)
             pc->p_diff2_ema = half_d2;
         else
             pc->p_diff2_ema = (pc->p_diff2_ema * 15.0f + half_d2) * (1.0f / 16.0f);
-
-        pc->w_fast = (pc->w_fast * 3U + w_sample) >> 2;
-        pc->w_slow = (pc->w_slow * 15U + w_sample) >> 4;
     }
 
+    pc->last_steps = (uint8_t)steps;
     pc->last_p_sample = p_sample;
-    pc->p = (pc->p * 3U + p_sample) >> 2;
-    pc->p_ema = (pc->p_ema * 15U + p_sample) >> 4;
+    for (i = 0U; i < steps; i++) {
+        pc->w_fast = (pc->w_fast * 3U + w_sample) >> 2;
+        pc->w_slow = (pc->w_slow * 15U + w_sample) >> 4;
+        pc->p = (pc->p * 3U + p_sample) >> 2;
+        pc->p_ema = (pc->p_ema * 15U + p_sample) >> 4;
+    }
     pc->last_deliv_cnt = ss->delivered_cnt;
     pc->last_lost_cnt = ss->lost_cnt;
 }
@@ -3160,9 +3179,10 @@ static uint16_t sscp_prob_loss_deriv(const struct sscp_prob_ctx *pc)
 
     pf = (float)pc->p / 65536.0f;
     ps = (float)pc->p_ema / 65536.0f;
-    var_iid = (ps * (1.0f - ps)) / (float)max(pc->loss_wnd, 8U);
+    var_iid = (ps * (1.0f - ps)) / (float)max(pc->loss_wnd, 1U);
     gate = SSCP_PROB_DP_SIGMA_K *
-           sqrtf(max(var_iid, pc->p_diff2_ema) / SSCP_PROB_DP_VAR_INV);
+           sqrtf(max(var_iid, pc->p_diff2_ema) *
+                 (float)max(pc->last_steps, 1U) / SSCP_PROB_DP_VAR_INV);
 
     if (pc->w_fast > pc->w_slow && pc->p > pc->p_ema) {
         dp = pf - ps;
