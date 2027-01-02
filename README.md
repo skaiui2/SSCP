@@ -10,31 +10,21 @@
 
 On lossy intercontinental links, loss-based TCP (AIMD/CUBIC) mistakes random packet loss for a full queue and collapses. Brute-force UDP protocols go to the opposite extreme — disabling congestion control and flooding the link with retransmissions, wasting bandwidth and blowing up latency.
 
-## Validation & Real-World Use
+## Where `SSCP-PROB` Excels
 
-- **Daily Real-World Use**: Used daily by the author as a long-running intercontinental reliable transport over consumer broadband and multi-access wireless links, carrying tens of thousands of real concurrent streams and multi-gigabyte workloads without crashes or leaks.
-- **Real WAN Corpus & CI**: Continuously tested against recorded long-distance WAN and multi-access wireless traces (clean links, wireless jitter, uplink stalls, high random/burst loss, bufferbloat, route changes) in GitHub Actions ([`test/wan_baseline/`](test/wan_baseline/README.md)), diffing `prob`, `cubic`, and `aimd` on every push.
-- **Stress & Multi-Flow Suites**: Verified in deterministic virtual networks and Linux `netns`/`netem` across 1 GiB transfers, ASan/UBSan, zero-buffer policers, shallow queues, mixed long/short flows, and up to 256 concurrent flows.
-- **Portability Example (MCU)**: Early prototypes also ran on an STM32F103C8T6 (20 KB SRAM) for inter-node data transfer in [skaiui2/lttit](https://github.com/skaiui2/lttit) (a dynamically programmable distributed real-time operating system).
+- **Lossy, high-RTT WAN & wireless links**: Separates exogenous random/burst loss from true queue buildup, maintaining high utilization where loss-based TCP collapses.
+- **Low latency & anti-bufferbloat**: Uses online self-attributed queuing delay (Form B) rather than filling bottleneck buffers, keeping queuing delay bounded even behind deep DropTail queues.
+- **Wire efficiency without blind flooding**: Preserves true congestion control with paced, selective RACK-TLP recovery—avoiding the bandwidth waste and queue blowup of no-CC UDP stacks.
+- **Policer safety & multi-flow fairness**: A noise-gated marginal loss derivative (`K = (W/(1-p))·(dp/dW)`) yields cleanly on zero-buffer policers and shallow queues while budget pacing keeps concurrent flows balanced.
+- **Zero tuning, zero dependencies**: One parameter set across LAN, cellular, and intercontinental paths in pure C (tested from daily production Linux deployments down to an STM32F103C8T6 MCU in [skaiui2/lttit](https://github.com/skaiui2/lttit)).
 
-### Real-World Trans-Pacific Benchmark (SSCP-PROB vs mKCP)
+## Benchmarks & Verification
 
-Measured over a live trans-Pacific consumer-broadband-to-cloud path (~180 ms base RTT) using daily default authenticated/encrypted UDP configurations on both stacks, with kernel-level UDP byte accounting (`iptables`) for exact wire amplification:
+Rather than embedding point-in-time numbers here, every push runs an automated evaluation suite in GitHub Actions (`.github/workflows/ci.yml`) and archives full reports and raw curves:
 
-![Trans-Pacific Real-WAN Benchmark: SSCP-PROB vs mKCP](docs/benchmarks/wan-1gib-20270101/fig_wan_1gib_sscp_vs_mkcp.png)
-
-| Workload | Protocol | Goodput (Mbps) | Duration (s) | Jain Fairness | Primary UDP Amp | Bidir Wire Bytes | Raw Time-Series CSV |
-|---|---|---:|---:|---:|---:|---:|---|
-| **1F Uplink (100 MiB)** | **SSCP-PROB** | **36.28** | **23.1** | 1.000 | **1.14×** | **123.4 MB** (`1.18×`) | [`sscp_1f_ul_100mib.csv`](docs/benchmarks/wan-1gib-20270101/sscp_1f_ul_100mib.csv) |
-| **1F Uplink (100 MiB)** | mKCP | 13.63 | 61.5 | 1.000 | 2.47× | 260.5 MB (`2.48×`) | [`mkcp_1f_ul_100mib.csv`](docs/benchmarks/wan-1gib-20270101/mkcp_1f_ul_100mib.csv) |
-| **1F Downlink (100 MiB)** | **SSCP-PROB** | **42.41** | **19.8** | 1.000 | 1.49× | 168.0 MB (`1.60×`) | [`sscp_1f_dl_100mib.csv`](docs/benchmarks/wan-1gib-20270101/sscp_1f_dl_100mib.csv) |
-| **1F Downlink (100 MiB)** | mKCP | 35.07 | 23.9 | 1.000 | **1.48×** | **157.0 MB** (`1.50×`) | [`mkcp_1f_dl_100mib.csv`](docs/benchmarks/wan-1gib-20270101/mkcp_1f_dl_100mib.csv) |
-| **4F Uplink (1 GiB)** | **SSCP-PROB** | **38.19** | **224.9** | **0.9985** | **1.13×** | **1.24 GB** (`1.16×`) | [`sscp_4f_ul_1gib.csv`](docs/benchmarks/wan-1gib-20270101/sscp_4f_ul_1gib.csv) |
-| **4F Uplink (1 GiB)** | mKCP | 17.84 | 481.4 | 0.9305 | 2.50× | 2.70 GB (`2.51×`) | [`mkcp_4f_ul_1gib.csv`](docs/benchmarks/wan-1gib-20270101/mkcp_4f_ul_1gib.csv) |
-| **4F Downlink (1 GiB)** | **SSCP-PROB** | **131.59** | **65.3** | **1.0000** | **1.52×** | **1.74 GB** (`1.62×`) | [`sscp_4f_dl_1gib.csv`](docs/benchmarks/wan-1gib-20270101/sscp_4f_dl_1gib.csv) |
-| **4F Downlink (1 GiB)** | mKCP | 101.01 | 85.0 | 0.9783 | 1.73× | 1.87 GB (`1.75×`) | [`mkcp_4f_dl_1gib.csv`](docs/benchmarks/wan-1gib-20270101/mkcp_4f_dl_1gib.csv) |
-
-Across the combined **2 GiB** 4-flow transfers (1 GiB UL + 1 GiB DL), **SSCP-PROB** finishes **1.95× faster** (`290.2 s` vs `566.5 s`) while consuming **34.7% less bidirectional wire traffic** (`2.98 GB` / `1.39×` vs `4.57 GB` / `2.13×`), with all four 256 MiB downlink flows completing within `0.75 s` of each other (`64.5–65.3 s`, `0 s` stall, `Jain = 1.0000`). Full summary CSV: [`docs/benchmarks/wan-1gib-20270101/summary.csv`](docs/benchmarks/wan-1gib-20270101/summary.csv).
+- **Cross-Protocol `ns-3.45` & Virtual Sweeps (`SSCP-SWEEP-v2`)**: Unified `log₂` steady-state curves, AQM/policer tests, multi-flow scaling, coexistence, sinusoidal Bode tracking, and step-response benchmarks comparing `SSCP-PROB/CUBIC/AIMD` against `TCP BBR/CUBIC/Reno` and no-CC baselines — see [Evaluation Specification](docs/English/EvaluationSpec.md) and [Testing & CI/CD Guide](test/README.md).
+- **Real-WAN Trace Replay**: Deterministic replay over curated trans-Pacific broadband and multi-access wireless traces with automatic commit-to-commit regression diffs — see [`test/wan_baseline/`](test/wan_baseline/README.md) and [Simulation Network Model](docs/English/SimulationNetworkModel.md).
+- **Real OS & Live Network Validation**: End-to-end Linux `netns` (`fq` / `tbf` / `netem`) coexistence against kernel TCP, ASan/UBSan + coverage checks, and live trans-Pacific WAN captures archived under [`docs/benchmarks/`](docs/benchmarks/wan-1gib-20270101/summary.csv).
 
 ## Features
 

@@ -1,6 +1,5 @@
 #include "sscp.h"
 #include "vnet.h"
-#include "../common/transfer.h"
 #include <assert.h>
 #include <inttypes.h>
 #include <stdio.h>

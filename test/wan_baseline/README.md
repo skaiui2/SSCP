@@ -4,7 +4,7 @@ Compact, deterministic real-world trans-Pacific WAN trace benchmark suite organi
 
 On every push/PR to `main`, CI builds `wan_bench.c` at `-O3 -DNDEBUG`, runs all 53 scenarios across `prob`, `cubic`, and `aimd`, reports **Normal Primary (28)** separately from **Extreme / Anomaly (20)** and **Overall (53)**, automatically downloads the previous `main` run's `sscp-version-*` archive (`wan/results.json`) for per-CC inline regression diffs, and publishes the Markdown scorecard plus CSV/JSON artifacts.
 
-The unified 1 µs simulator under `test/sim/` (`trace.c` + `netlink.c` + `vnet.c`, see [Simulation Network Model](../../docs/English/SimulationNetworkModel.md)) models per-packet stochastic loss, continuous-time Gilbert-Elliott bursts, explicit long outages, per-flow FIFO delivery clamping, and separate uplink/downlink loss rather than hard-slot replay (calibrated by `verify_netsim.py` invariants T1–T11 and the RFC 6534 bi-packet probe under `tools/wan-probe/`).
+The unified 1 µs simulator under `test/sim/` (`trace.c` + `netlink.c` + `vnet.c`, see [Simulation Network Model](../../docs/English/SimulationNetworkModel.md)) models per-packet stochastic loss, continuous-time Gilbert-Elliott bursts, explicit long outages, per-flow FIFO delivery clamping, and separate uplink/downlink loss rather than hard-slot replay (calibrated by `verify_netsim.py` invariants T1–T10 and the RFC 6534 bi-packet probe under `tools/wan-probe/`).
 
 ## Suite Contents (53 Cases, Normal-First)
 

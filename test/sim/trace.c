@@ -17,8 +17,6 @@ static void parse_comment(struct sim_trace *tr, const char *line)
 {
     const char *p;
 
-    if (strstr(line, "v2") != NULL)
-        tr->is_v2 = 1;
     p = strstr(line, "seed=0x");
     if (p != NULL)
         tr->seed = strtoull(p + 7, NULL, 16);
@@ -49,24 +47,6 @@ static int parse_v2_row(const char *line, struct sim_trace_slot *s)
     s->up_ns = ms_to_ns(up_ms);
     s->blk_dn = bd ? 1U : 0U;
     s->blk_up = bu ? 1U : 0U;
-    return 0;
-}
-
-static int parse_v1_row(const char *line, struct sim_trace_slot *s)
-{
-    int seq;
-    int lost;
-    double t_ms;
-    double up_ms;
-    double dn_ms;
-
-    if (sscanf(line, "%d,%lf,%d,%lf,%lf", &seq, &t_ms, &lost, &up_ms, &dn_ms) < 5)
-        return -1;
-    s->t_ns = ms_to_ns(t_ms);
-    s->up_ns = ms_to_ns(up_ms);
-    s->dn_ns = ms_to_ns(dn_ms);
-    s->legacy_lost = lost ? 1U : 0U;
-    s->p_dn = lost ? 1.0 : 0.0;
     return 0;
 }
 
@@ -115,19 +95,13 @@ int sim_trace_load(struct sim_trace *tr, const char *path)
         }
         if (line[0] == '\n' || line[0] == '\r')
             continue;
-        if (strncmp(line, "t_ms,", 5) == 0) {
-            tr->is_v2 = 1;
+        if (strncmp(line, "t_ms,", 5) == 0)
             continue;
-        }
-        if (strncmp(line, "seq,", 4) == 0) {
-            tr->is_v2 = 0;
-            continue;
-        }
         if (tr->n_slots >= cap && grow_slots(tr, &cap) != 0)
             goto fail;
 
         memset(&s, 0, sizeof(s));
-        rc = tr->is_v2 ? parse_v2_row(line, &s) : parse_v1_row(line, &s);
+        rc = parse_v2_row(line, &s);
         if (rc != 0)
             continue;
         tr->slots[tr->n_slots++] = s;

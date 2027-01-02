@@ -45,7 +45,6 @@ def preflight():
         "bbr": "bbr" in cc_avail,
         "cubic": "cubic" in cc_avail,
         "reno": "reno" in cc_avail,
-        "picoquic": shutil.which("picoquicdemo") is not None,
     }
 
 
@@ -311,7 +310,6 @@ def build_suite(profile):
             ("WAN 50M/50ms", "dyn_stagger_prob_vs_cubic", wan_50m, [{"proto": "sscp:prob"}, {"proto": "tcp:cubic", "stagger": 2}]),
         ]
 
-    # Dataset-grounded full suite (homogeneous RTT, all 3 SSCP CCs vs Linux TCP)
     lan_100m = dict(rate_mbps=100, delay_ms=5, loss_pct=0.0, buffer_kb=256, policer=False)
     r01_clean = dict(rate_mbps=100, delay_ms=90, loss_pct=0.0, buffer_kb=2048, policer=False)
     r14_ripple = dict(rate_mbps=50, delay_ms=90, jitter_ms=15, loss_pct=3.5, buffer_kb=1024, policer=False)
@@ -322,103 +320,58 @@ def build_suite(profile):
     s1_shallow = dict(rate_mbps=50, delay_ms=90, loss_pct=0.0, buffer_kb=50, policer=False)
     r25_bloat = dict(rate_mbps=30, delay_ms=90, loss_pct=0.0, buffer_kb=4096, policer=False)
 
+    def solo_cases(grp, prefix, env, protos):
+        return [(grp, f"{prefix}_{p.replace(':', '_')}", env, [{"proto": p}]) for p in protos]
+
+    all6 = ("sscp:prob", "sscp:cubic", "sscp:aimd", "tcp:cubic", "tcp:bbr", "tcp:reno")
+    top5 = ("sscp:prob", "sscp:cubic", "sscp:aimd", "tcp:cubic", "tcp:bbr")
+    top4 = ("sscp:prob", "sscp:cubic", "tcp:cubic", "tcp:bbr")
+    top3 = ("sscp:prob", "tcp:cubic", "tcp:bbr")
+
     return [
-        # 1. LAN 100M / 10ms RTT — same-CC stack comparison + multi-flow
-        ("1. LAN 100M/10ms", "lan_solo_sscp_prob", lan_100m, [{"proto": "sscp:prob"}]),
-        ("1. LAN 100M/10ms", "lan_solo_sscp_cubic", lan_100m, [{"proto": "sscp:cubic"}]),
-        ("1. LAN 100M/10ms", "lan_solo_sscp_aimd", lan_100m, [{"proto": "sscp:aimd"}]),
-        ("1. LAN 100M/10ms", "lan_solo_tcp_cubic", lan_100m, [{"proto": "tcp:cubic"}]),
-        ("1. LAN 100M/10ms", "lan_solo_tcp_bbr", lan_100m, [{"proto": "tcp:bbr"}]),
-        ("1. LAN 100M/10ms", "lan_solo_tcp_reno", lan_100m, [{"proto": "tcp:reno"}]),
+        *solo_cases("1. LAN 100M/10ms", "lan_solo", lan_100m, all6),
         ("1. LAN 100M/10ms", "lan_4f_sscp_prob", lan_100m, nflows("sscp:prob", 4)),
         ("1. LAN 100M/10ms", "lan_coex_2sscp_cubic_vs_2tcp_cubic", lan_100m, nflows("sscp:cubic", 2) + nflows("tcp:cubic", 2)),
 
-        # 2. WAN 50M / 50ms RTT — clean baseline, same-CC & multi-flow fairness
-        ("2. WAN 50M/50ms", "wan_solo_sscp_prob", wan_50m, [{"proto": "sscp:prob"}]),
-        ("2. WAN 50M/50ms", "wan_solo_sscp_cubic", wan_50m, [{"proto": "sscp:cubic"}]),
-        ("2. WAN 50M/50ms", "wan_solo_sscp_aimd", wan_50m, [{"proto": "sscp:aimd"}]),
-        ("2. WAN 50M/50ms", "wan_solo_tcp_cubic", wan_50m, [{"proto": "tcp:cubic"}]),
-        ("2. WAN 50M/50ms", "wan_solo_tcp_bbr", wan_50m, [{"proto": "tcp:bbr"}]),
-        ("2. WAN 50M/50ms", "wan_solo_tcp_reno", wan_50m, [{"proto": "tcp:reno"}]),
-        ("2. WAN 50M/50ms", "wan_2f_sscp_prob", wan_50m, nflows("sscp:prob", 2)),
-        ("2. WAN 50M/50ms", "wan_4f_sscp_prob", wan_50m, nflows("sscp:prob", 4)),
-        ("2. WAN 50M/50ms", "wan_8f_sscp_prob", wan_50m, nflows("sscp:prob", 8)),
+        *solo_cases("2. WAN 50M/50ms", "wan_solo", wan_50m, all6),
+        *[("2. WAN 50M/50ms", f"wan_{n}f_sscp_prob", wan_50m, nflows("sscp:prob", n)) for n in (2, 4, 8)],
         ("2. WAN 50M/50ms", "wan_coex_prob_vs_tcp_cubic", wan_50m, [{"proto": "sscp:prob"}, {"proto": "tcp:cubic"}]),
         ("2. WAN 50M/50ms", "wan_coex_prob_vs_tcp_bbr", wan_50m, [{"proto": "sscp:prob"}, {"proto": "tcp:bbr"}]),
         ("2. WAN 50M/50ms", "wan_coex_sscp_cubic_vs_tcp_cubic", wan_50m, [{"proto": "sscp:cubic"}, {"proto": "tcp:cubic"}]),
         ("2. WAN 50M/50ms", "wan_coex_2prob_vs_2tcp_cubic", wan_50m, nflows("sscp:prob", 2) + nflows("tcp:cubic", 2)),
         ("2. WAN 50M/50ms", "wan_stagger_prob_vs_tcp_cubic", wan_50m, [{"proto": "sscp:prob"}, {"proto": "tcp:cubic", "stagger": 2}]),
 
-        # 3. Intercontinental Clean 5G (mirrors R01: 100M, 180ms RTT, 0% loss)
-        ("3. R01 Clean 100M/180ms", "r01_solo_sscp_prob", r01_clean, [{"proto": "sscp:prob"}]),
-        ("3. R01 Clean 100M/180ms", "r01_solo_sscp_cubic", r01_clean, [{"proto": "sscp:cubic"}]),
-        ("3. R01 Clean 100M/180ms", "r01_solo_sscp_aimd", r01_clean, [{"proto": "sscp:aimd"}]),
-        ("3. R01 Clean 100M/180ms", "r01_solo_tcp_cubic", r01_clean, [{"proto": "tcp:cubic"}]),
-        ("3. R01 Clean 100M/180ms", "r01_solo_tcp_bbr", r01_clean, [{"proto": "tcp:bbr"}]),
+        *solo_cases("3. R01 Clean 100M/180ms", "r01_solo", r01_clean, top5),
         ("3. R01 Clean 100M/180ms", "r01_4f_sscp_prob", r01_clean, nflows("sscp:prob", 4)),
         ("3. R01 Clean 100M/180ms", "r01_coex_sscp_cubic_vs_tcp_cubic", r01_clean, [{"proto": "sscp:cubic"}, {"proto": "tcp:cubic"}]),
         ("3. R01 Clean 100M/180ms", "r01_coex_prob_vs_tcp_cubic", r01_clean, [{"proto": "sscp:prob"}, {"proto": "tcp:cubic"}]),
 
-        # 4. Wireless Ripple + Light Loss (mirrors R14: 50M, 180ms ± 30ms, 3.5% loss)
-        ("4. R14 WiFi Jitter+3.5%", "r14_solo_sscp_prob", r14_ripple, [{"proto": "sscp:prob"}]),
-        ("4. R14 WiFi Jitter+3.5%", "r14_solo_sscp_cubic", r14_ripple, [{"proto": "sscp:cubic"}]),
-        ("4. R14 WiFi Jitter+3.5%", "r14_solo_sscp_aimd", r14_ripple, [{"proto": "sscp:aimd"}]),
-        ("4. R14 WiFi Jitter+3.5%", "r14_solo_tcp_cubic", r14_ripple, [{"proto": "tcp:cubic"}]),
-        ("4. R14 WiFi Jitter+3.5%", "r14_solo_tcp_bbr", r14_ripple, [{"proto": "tcp:bbr"}]),
+        *solo_cases("4. R14 WiFi Jitter+3.5%", "r14_solo", r14_ripple, top5),
         ("4. R14 WiFi Jitter+3.5%", "r14_4f_sscp_prob", r14_ripple, nflows("sscp:prob", 4)),
         ("4. R14 WiFi Jitter+3.5%", "r14_coex_prob_vs_tcp_cubic", r14_ripple, [{"proto": "sscp:prob"}, {"proto": "tcp:cubic"}]),
 
-        # 5. Peak Bursty GE Loss (mirrors R08/R63: 50M, 180ms RTT, ~9% GE bursts)
-        ("5. R08/R63 GE Burst ~9%", "r08_ge_solo_sscp_prob", r08_ge, [{"proto": "sscp:prob"}]),
-        ("5. R08/R63 GE Burst ~9%", "r08_ge_solo_sscp_cubic", r08_ge, [{"proto": "sscp:cubic"}]),
-        ("5. R08/R63 GE Burst ~9%", "r08_ge_solo_tcp_cubic", r08_ge, [{"proto": "tcp:cubic"}]),
-        ("5. R08/R63 GE Burst ~9%", "r08_ge_solo_tcp_bbr", r08_ge, [{"proto": "tcp:bbr"}]),
+        *solo_cases("5. R08/R63 GE Burst ~9%", "r08_ge_solo", r08_ge, top4),
         ("5. R08/R63 GE Burst ~9%", "r08_ge_2f_sscp_prob", r08_ge, nflows("sscp:prob", 2)),
 
-        # 6. Corporate 5G WiFi 14% Pure i.i.d. Loss (mirrors R44 — SSCP-PROB showcase)
-        ("6. R44 14% i.i.d. 180ms", "r44_14pct_solo_sscp_prob", r44_iid14, [{"proto": "sscp:prob"}]),
-        ("6. R44 14% i.i.d. 180ms", "r44_14pct_solo_sscp_cubic", r44_iid14, [{"proto": "sscp:cubic"}]),
-        ("6. R44 14% i.i.d. 180ms", "r44_14pct_solo_sscp_aimd", r44_iid14, [{"proto": "sscp:aimd"}]),
-        ("6. R44 14% i.i.d. 180ms", "r44_14pct_solo_tcp_cubic", r44_iid14, [{"proto": "tcp:cubic"}]),
-        ("6. R44 14% i.i.d. 180ms", "r44_14pct_solo_tcp_bbr", r44_iid14, [{"proto": "tcp:bbr"}]),
+        *solo_cases("6. R44 14% i.i.d. 180ms", "r44_14pct_solo", r44_iid14, top5),
         ("6. R44 14% i.i.d. 180ms", "r44_14pct_2f_sscp_prob", r44_iid14, nflows("sscp:prob", 2)),
         ("6. R44 14% i.i.d. 180ms", "r44_14pct_coex_prob_vs_tcp_bbr", r44_iid14, [{"proto": "sscp:prob"}, {"proto": "tcp:bbr"}]),
 
-        # 7. Pre-Dawn Heavy 20% Pure Loss (mirrors R40/R61)
-        ("7. R40 20% i.i.d. 180ms", "r40_20pct_solo_sscp_prob", r40_iid20, [{"proto": "sscp:prob"}]),
-        ("7. R40 20% i.i.d. 180ms", "r40_20pct_solo_tcp_cubic", r40_iid20, [{"proto": "tcp:cubic"}]),
-        ("7. R40 20% i.i.d. 180ms", "r40_20pct_solo_tcp_bbr", r40_iid20, [{"proto": "tcp:bbr"}]),
+        *solo_cases("7. R40 20% i.i.d. 180ms", "r40_20pct_solo", r40_iid20, top3),
 
-        # 8. Mid-RTT 50ms Loss Ladder (1% & 5%)
-        ("8. WAN 50ms 1% & 5% Loss", "wan_loss1_sscp_prob", wan_loss1, [{"proto": "sscp:prob"}]),
-        ("8. WAN 50ms 1% & 5% Loss", "wan_loss1_sscp_cubic", wan_loss1, [{"proto": "sscp:cubic"}]),
-        ("8. WAN 50ms 1% & 5% Loss", "wan_loss1_tcp_cubic", wan_loss1, [{"proto": "tcp:cubic"}]),
-        ("8. WAN 50ms 1% & 5% Loss", "wan_loss1_tcp_bbr", wan_loss1, [{"proto": "tcp:bbr"}]),
+        *solo_cases("8. WAN 50ms 1% & 5% Loss", "wan_loss1", wan_loss1, top4),
         ("8. WAN 50ms 1% & 5% Loss", "wan_loss1_coex_prob_vs_tcp_cubic", wan_loss1, [{"proto": "sscp:prob"}, {"proto": "tcp:cubic"}]),
-        ("8. WAN 50ms 1% & 5% Loss", "wan_loss5_sscp_prob", wan_loss5, [{"proto": "sscp:prob"}]),
-        ("8. WAN 50ms 1% & 5% Loss", "wan_loss5_sscp_cubic", wan_loss5, [{"proto": "sscp:cubic"}]),
-        ("8. WAN 50ms 1% & 5% Loss", "wan_loss5_tcp_cubic", wan_loss5, [{"proto": "tcp:cubic"}]),
-        ("8. WAN 50ms 1% & 5% Loss", "wan_loss5_tcp_bbr", wan_loss5, [{"proto": "tcp:bbr"}]),
+        *solo_cases("8. WAN 50ms 1% & 5% Loss", "wan_loss5", wan_loss5, top4),
         ("8. WAN 50ms 1% & 5% Loss", "wan_loss5_4f_sscp_prob", wan_loss5, nflows("sscp:prob", 4)),
 
-        # 9. Zero-Buffer Policer (mirrors P1/P2 + WAN policer)
-        ("9. P1/P2 Policer", "p1_policer_sscp_prob", p1_policer, [{"proto": "sscp:prob"}]),
-        ("9. P1/P2 Policer", "p1_policer_sscp_cubic", p1_policer, [{"proto": "sscp:cubic"}]),
-        ("9. P1/P2 Policer", "p1_policer_tcp_cubic", p1_policer, [{"proto": "tcp:cubic"}]),
-        ("9. P1/P2 Policer", "p1_policer_tcp_bbr", p1_policer, [{"proto": "tcp:bbr"}]),
+        *solo_cases("9. P1/P2 Policer", "p1_policer", p1_policer, top4),
         ("9. P1/P2 Policer", "p2_policer_2f_sscp_prob", p1_policer, nflows("sscp:prob", 2)),
         ("9. P1/P2 Policer", "wan_policer_coex_prob_vs_tcp_cubic", wan_policer, [{"proto": "sscp:prob"}, {"proto": "tcp:cubic"}]),
         ("9. P1/P2 Policer", "wan_policer_4f_sscp_prob", wan_policer, nflows("sscp:prob", 4)),
 
-        # 10. Shallow Buffer (S1) & Cellular Bufferbloat (R25)
-        ("10. S1 Shallow & R25 Bloat", "s1_shallow_sscp_prob", s1_shallow, [{"proto": "sscp:prob"}]),
-        ("10. S1 Shallow & R25 Bloat", "s1_shallow_sscp_cubic", s1_shallow, [{"proto": "sscp:cubic"}]),
-        ("10. S1 Shallow & R25 Bloat", "s1_shallow_tcp_cubic", s1_shallow, [{"proto": "tcp:cubic"}]),
+        *solo_cases("10. S1 Shallow & R25 Bloat", "s1_shallow", s1_shallow, ("sscp:prob", "sscp:cubic", "tcp:cubic")),
         ("10. S1 Shallow & R25 Bloat", "s1_shallow_2f_sscp_prob", s1_shallow, nflows("sscp:prob", 2)),
-        ("10. S1 Shallow & R25 Bloat", "r25_bloat_sscp_prob", r25_bloat, [{"proto": "sscp:prob"}]),
-        ("10. S1 Shallow & R25 Bloat", "r25_bloat_sscp_cubic", r25_bloat, [{"proto": "sscp:cubic"}]),
-        ("10. S1 Shallow & R25 Bloat", "r25_bloat_tcp_cubic", r25_bloat, [{"proto": "tcp:cubic"}]),
-        ("10. S1 Shallow & R25 Bloat", "r25_bloat_tcp_bbr", r25_bloat, [{"proto": "tcp:bbr"}]),
+        *solo_cases("10. S1 Shallow & R25 Bloat", "r25_bloat", r25_bloat, top4),
     ]
 
 
@@ -460,7 +413,7 @@ def main():
     lines = [
         f"# Linux netns Cross-Protocol Arena (`{args.profile}`, {len(results)} cases)",
         "",
-        f"Capabilities: `bbr={caps['bbr']}`, `cubic={caps['cubic']}`, `reno={caps['reno']}`, `picoquic={caps['picoquic']}`",
+        f"Capabilities: `bbr={caps['bbr']}`, `cubic={caps['cubic']}`, `reno={caps['reno']}`",
         "",
         "| Group | Case | Status | Total Mbps | Jain | Per-Flow Goodput |",
         "|:---|:---|:---:|---:|---:|:---|",

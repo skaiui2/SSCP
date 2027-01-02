@@ -8,7 +8,7 @@ SSCP is a lightweight, stream-oriented reliable transport protocol implemented o
 
 SSCP requires a monotonically increasing `uint64_t` clock in ticks. `SSCP_TICK_SCALE` defines ticks per millisecond:
 - Default is `1000U` (1 μs per tick).
-- Override at compile time via `-DSSCP_TICK_SCALE=<N>` (e.g., `1U` for 1 ms clocks on constrained targets, `10U` for 100 μs WAN benchmarks).
+- Override at compile time via `-DSSCP_TICK_SCALE=<N>` (e.g., `1U` for 1 ms clocks on constrained targets; `1000U` is used across standard and WAN benchmarks).
 
 ```c
 extern uint64_t sscp_now_time(void);
@@ -20,13 +20,12 @@ Physical timeout constants scale with the clock:
 
 ## Pacing Policy
 
-Packets admitted by `cwnd` and peer receive window are scheduled with per-packet intervals:
-`gap = payload_bytes * RTT / (gain * cwnd)`
+Packets admitted by `cwnd` and peer receive window are scheduled with persistent-slot budget pacing:
+`gap = payload_bytes * RTT / cwnd`
 
-- Batches start at `max(next_slot, now)`.
-- Each packet advances the persistent `next_slot` by its interval.
-- AIMD uses fixed gains: Q16 `90852` (`2 ln 2`) in Slow Start, and Q16 `107998` (`3 ln 3 / 2`) in Congestion Avoidance.
-- PROB uses the CA gain throughout.
+- Batches start at `max(next_slot, now)`, and each packet advances the persistent `next_slot` by its paced interval even across idle gaps.
+- When OS scheduling wakes late by `d = now - next_slot`, scheduler-debt pacing compresses subsequent intervals via `h* = h * R / (R + d)` so pacing recovers smoothly without emitting a burst.
+- See [Transport Tuning](TransportTuning.md) for full details on pacing and congestion controllers.
 
 ## API Reference
 

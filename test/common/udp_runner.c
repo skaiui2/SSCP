@@ -283,6 +283,7 @@ int transfer_udp_run(int sender, const char *peer_ip, uint64_t bytes,
 cleanup:
     for (i = 0; i < initialized; ++i) transfer_cleanup(&apps[i]);
     for (i = 0; i < flows; ++i) if (links[i].socket != UDP_INVALID) udp_close(links[i].socket);
+    sscp_deinit();
 #ifdef _WIN32
     WSACleanup();
 #endif

@@ -188,7 +188,7 @@ case "${1:-setup}" in
         shift || true
         setup "$@"
         ;;
-    clean)
+    clean|teardown)
         need_root "$@"
         cleanup
         ;;

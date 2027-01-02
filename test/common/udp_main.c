@@ -62,7 +62,7 @@ int main(int argc, char **argv)
     } else {
         if (!strcmp(mode, "prob")) cc = SSCP_CC_PROB;
         else if (!strcmp(mode, "cubic")) cc = SSCP_CC_CUBIC;
-        else if (strcmp(mode, "aimd") && strcmp(mode, "pacing")) goto usage;
+        else if (strcmp(mode, "aimd")) goto usage;
         if (pos >= 3 && !seconds) bytes = amount;
         if (!bytes && !seconds) goto usage;
     }
@@ -70,6 +70,6 @@ int main(int argc, char **argv)
     return transfer_udp_run(sender, peer_ip, bytes, cc, flows, seconds,
                             !strcmp(mode, "prob-aimd"), file_path, base_port);
 usage:
-    fprintf(stderr, "usage: %s A|B [peer-ip] [bytes|seconds] [aimd|prob|cubic|pacing|prob-prob|prob-aimd] [--file path] [--port N] [--seconds S]\n", argv[0]);
+    fprintf(stderr, "usage: %s A|B [peer-ip] [bytes|seconds] [aimd|prob|cubic|prob-prob|prob-aimd] [--file path] [--port N] [--seconds S]\n", argv[0]);
     return 2;
 }

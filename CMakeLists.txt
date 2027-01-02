@@ -18,9 +18,14 @@ target_include_directories(sscp PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/lib/include
 )
-target_link_libraries(sscp PUBLIC m)
+if(WIN32)
+  target_include_directories(sscp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/test/virtual/compat)
+  target_link_libraries(sscp PUBLIC ws2_32)
+else()
+  target_link_libraries(sscp PUBLIC m)
+endif()
 
-if(SSCP_BUILD_EXAMPLES)
+if(SSCP_BUILD_EXAMPLES AND NOT WIN32)
   add_executable(sscp_udp_echo examples/udp_echo.c)
   target_link_libraries(sscp_udp_echo PRIVATE sscp)
 endif()

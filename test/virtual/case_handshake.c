@@ -119,6 +119,7 @@ static int run_0rtt_suite(void)
     ok &= run_0rtt_case(peer, c, 512, 14300, SSCP_FLAG_CONNECT_ACK, &c2, &first, &rsp) &&
           c2 == c && rsp <= 130U * SSCP_TICK_SCALE;
 
+    sscp_deinit();
     vnet_free();
     printf("%s [0rtt]: cookie=0x%x\n", ok ? "PASS" : "FAIL", c);
     return ok ? 0 : 1;
@@ -178,6 +179,7 @@ int main(int argc, char **argv)
     }
     transfer_cleanup(&a);
     transfer_cleanup(&b);
+    sscp_deinit();
     vnet_free();
     printf("%s [%s]: dropped=%u est_ms=%.1f a_srtt=%.1f b_srtt=%.1f\n",
            ok ? "PASS" : "FAIL", argv[1], dropped,

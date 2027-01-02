@@ -101,20 +101,11 @@ jobs:
           GCC1MS: ${{ steps.gcc1ms.outcome }}
           SAN: ${{ steps.san.outcome }}
           CLANG: ${{ steps.clang.outcome }}
+        shell: bash
         run: |
           mkdir -p results/verify
-          python3 - <<'PY'
-          import json, os, pathlib
-          data = {
-              "gcc_1us": os.environ["GCC1US"],
-              "gcc_1ms": os.environ["GCC1MS"],
-              "asan_ubsan": os.environ["SAN"],
-              "clang": os.environ["CLANG"],
-          }
-          pathlib.Path("results/verify/status.json").write_text(
-              json.dumps(data, indent=2) + "\n", encoding="utf-8"
-          )
-          PY
+          printf '{\n  "gcc_1us": "%s",\n  "gcc_1ms": "%s",\n  "asan_ubsan": "%s",\n  "clang": "%s"\n}\n' \
+            "$GCC1US" "$GCC1MS" "$SAN" "$CLANG" > results/verify/status.json
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -133,11 +124,8 @@ jobs:
         shell: bash
         run: |
           echo "gcc_1us=$GCC1US gcc_1ms=$GCC1MS asan_ubsan=$SAN clang=$CLANG"
-          if [ "$GCC1US" != "success" ] || [ "$GCC1MS" != "success" ] || \
-             [ "$SAN" != "success" ] || [ "$CLANG" != "success" ]; then
-            echo "ERROR: One or more verification checks failed."
-            exit 1
-          fi
+          [ "$GCC1US" = "success" ] && [ "$GCC1MS" = "success" ] && \
+            [ "$SAN" = "success" ] && [ "$CLANG" = "success" ]
 
   coverage:
     name: Coverage (gcovr)
@@ -167,8 +155,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 test/virtual/sweep.py build/sscp_virtual \
-            --config test/sweep/sweep_spec.json --profile quick --cc all --jobs 2 --out quick
+          python3 test/sweep/run_sweep.py build/sscp_virtual \
+            --backend virtual --profile quick --cc all --jobs 2 --no-plot --out quick
 
       - name: Replay timeout and send queue rollback cases at 1 ms
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -220,7 +208,6 @@ jobs:
           CC_INPUT: ${{ inputs.cc || 'all' }}
         run: |
           case "$CC_INPUT" in
-            all)   WAN_CC="prob,cubic,aimd" ;;
             both)  WAN_CC="aimd,cubic" ;;
             aimd)  WAN_CC="aimd" ;;
             cubic) WAN_CC="cubic" ;;
@@ -241,115 +228,32 @@ jobs:
           REF_SHA="$(git rev-parse "$BASELINE_REF" 2>/dev/null || echo "$BASELINE_REF")"
           git worktree add baseline-src "$BASELINE_REF"
           python3 test/wan_baseline/run_wan_baseline.py \
-            --sscp-dir baseline-src \
-            --cc "$WAN_CC" \
-            --jobs 4 \
-            --out build-wan-base
+            --sscp-dir baseline-src --cc "$WAN_CC" --jobs 4 --out build-wan-base
           git worktree remove --force baseline-src
           echo "BASELINE_ARGS=--baseline build-wan-base/results.json --baseline-label $BASELINE_REF" >> "$GITHUB_ENV"
-          PARENT_SHA="$PARENT_SHA" REF_SHA="$REF_SHA" BASELINE_REF="$BASELINE_REF" python3 - <<'PY'
-          import json, os, pathlib
-          pathlib.Path("build-wan-baseline/baseline_meta.json").write_text(json.dumps({
-              "parent_sha": os.environ["PARENT_SHA"],
-              "baseline_sha": os.environ["REF_SHA"],
-              "baseline_match": "explicit",
-              "baseline_label": os.environ["BASELINE_REF"],
-          }, indent=2) + "\n", encoding="utf-8")
-          PY
+          printf '{\n  "parent_sha": "%s",\n  "baseline_sha": "%s",\n  "baseline_match": "explicit",\n  "baseline_label": "%s"\n}\n' \
+            "$PARENT_SHA" "$REF_SHA" "$BASELINE_REF" > build-wan-baseline/baseline_meta.json
 
       - name: Download parent-commit main WAN baseline
         if: ${{ inputs.baseline_ref == '' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          CUR_RUN_ID: ${{ github.run_id }}
           CC_INPUT: ${{ inputs.cc || 'all' }}
         run: |
-          set -euo pipefail
-          mkdir -p prev-baseline build-wan-baseline
-          PARENT_SHA="$(git rev-parse HEAD^ 2>/dev/null || true)"
-          PARENT_SHORT="${PARENT_SHA:0:7}"
-          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 25 \
-            --json databaseId,headSha,conclusion \
-            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha)\"" 2>/dev/null || true)
+          python3 test/sweep/run_sweep.py --fetch-baseline wan \
+            --meta-out build-wan-baseline/baseline_meta.json --out prev-baseline --cc "$CC_INPUT"
 
-          MATCH_KIND="none"
-          MATCH_SHA=""
-          MATCH_LABEL=""
-
-          try_run() {
-            local prev_id="$1"
-            local prev_full="$2"
-            local kind="$3"
-            local prev_short="${prev_full:0:7}"
-            rm -rf prev-baseline/*
-            if gh run download "$prev_id" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
-              local cand mf ok_cfg
-              cand=$(find prev-baseline -type f -path '*/wan/results.json' | head -n 1 || true)
-              mf=$(find prev-baseline -type f -name 'manifest.json' | head -n 1 || true)
-              ok_cfg=1
-              if [ -n "$mf" ]; then
-                ok_cfg=$(MF="$mf" CC_INPUT="$CC_INPUT" python3 -c 'import json,os; m=json.load(open(os.environ["MF"])); print(1 if m.get("cc","all")==os.environ["CC_INPUT"] else 0)' 2>/dev/null || echo 1)
-              fi
-              if [ -n "$cand" ] && [ "$ok_cfg" = "1" ]; then
-                MATCH_KIND="$kind"
-                MATCH_SHA="$prev_full"
-                if [ "$kind" = "parent" ]; then
-                  MATCH_LABEL="parent-${prev_short}(run-${prev_id})"
-                else
-                  MATCH_LABEL="fallback-${prev_short}(parent-${PARENT_SHORT:-none}-unavailable,run-${prev_id})"
-                fi
-                echo "BASELINE_ARGS=--baseline $cand --baseline-label $MATCH_LABEL" >> "$GITHUB_ENV"
-                return 0
-              fi
-            fi
-            return 1
-          }
-
-          if [ -n "$PARENT_SHA" ]; then
-            while read -r PREV_ID PREV_FULL; do
-              [ -z "$PREV_ID" ] && continue
-              [ "$PREV_FULL" != "$PARENT_SHA" ] && continue
-              if try_run "$PREV_ID" "$PREV_FULL" "parent"; then
-                break
-              fi
-            done <<< "$RUNS"
-          fi
-
-          if [ "$MATCH_KIND" = "none" ]; then
-            while read -r PREV_ID PREV_FULL; do
-              [ -z "$PREV_ID" ] && continue
-              if try_run "$PREV_ID" "$PREV_FULL" "fallback"; then
-                break
-              fi
-            done <<< "$RUNS"
-          fi
-
-          PARENT_SHA="$PARENT_SHA" MATCH_SHA="$MATCH_SHA" MATCH_KIND="$MATCH_KIND" MATCH_LABEL="$MATCH_LABEL" python3 - <<'PY'
-          import json, os, pathlib
-          pathlib.Path("build-wan-baseline/baseline_meta.json").write_text(json.dumps({
-              "parent_sha": os.environ["PARENT_SHA"],
-              "baseline_sha": os.environ["MATCH_SHA"],
-              "baseline_match": os.environ["MATCH_KIND"],
-              "baseline_label": os.environ["MATCH_LABEL"],
-          }, indent=2) + "\n", encoding="utf-8")
-          PY
-
-      - name: Verify WAN link simulator invariants (T1-T11)
+      - name: Verify WAN link simulator invariants (T1-T10)
         shell: bash
-        run: |
-          set -euo pipefail
-          python3 test/wan_baseline/verify_netsim.py
+        run: python3 test/wan_baseline/verify_netsim.py
 
       - name: Run Real-WAN dataset baseline suite (observation only)
         shell: bash
         run: |
           set -euo pipefail
           python3 test/wan_baseline/run_wan_baseline.py \
-            --cc "$WAN_CC" \
-            --jobs 4 \
-            --out build-wan-baseline \
-            ${BASELINE_ARGS:-}
+            --cc "$WAN_CC" --jobs 4 --out build-wan-baseline ${BASELINE_ARGS:-}
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -363,7 +267,8 @@ jobs:
           retention-days: 7
 
   quick-sweep:
-    name: Quick Sweep (Single + 1..256 Multi-Flow)
+    name: Quick Sweep (Fast Scope)
+    if: ${{ inputs.scope == 'fast' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -382,78 +287,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          CUR_RUN_ID: ${{ github.run_id }}
           CC_INPUT: ${{ inputs.cc || 'all' }}
         run: |
-          set -euo pipefail
-          mkdir -p prev-baseline results/quick
-          PARENT_SHA="$(git rev-parse HEAD^ 2>/dev/null || true)"
-          PARENT_SHORT="${PARENT_SHA:0:7}"
-          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 25 \
-            --json databaseId,headSha,conclusion \
-            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha)\"" 2>/dev/null || true)
-
-          MATCH_KIND="none"
-          MATCH_SHA=""
-          MATCH_LABEL=""
-
-          try_run() {
-            local prev_id="$1"
-            local prev_full="$2"
-            local kind="$3"
-            local prev_short="${prev_full:0:7}"
-            rm -rf prev-baseline/*
-            if gh run download "$prev_id" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
-              local cand mf ok_cfg
-              cand=$(find prev-baseline -type f -path '*/quick/sweep.csv' | head -n 1 || true)
-              mf=$(find prev-baseline -type f -name 'manifest.json' | head -n 1 || true)
-              ok_cfg=1
-              if [ -n "$mf" ]; then
-                ok_cfg=$(MF="$mf" CC_INPUT="$CC_INPUT" python3 -c 'import json,os; m=json.load(open(os.environ["MF"])); print(1 if m.get("cc","all")==os.environ["CC_INPUT"] else 0)' 2>/dev/null || echo 1)
-              fi
-              if [ -n "$cand" ] && [ "$ok_cfg" = "1" ]; then
-                MATCH_KIND="$kind"
-                MATCH_SHA="$prev_full"
-                if [ "$kind" = "parent" ]; then
-                  MATCH_LABEL="parent-${prev_short}(run-${prev_id})"
-                else
-                  MATCH_LABEL="fallback-${prev_short}(parent-${PARENT_SHORT:-none}-unavailable,run-${prev_id})"
-                fi
-                echo "BASELINE_ARGS=--baseline $cand --baseline-label $MATCH_LABEL" >> "$GITHUB_ENV"
-                return 0
-              fi
-            fi
-            return 1
-          }
-
-          if [ -n "$PARENT_SHA" ]; then
-            while read -r PREV_ID PREV_FULL; do
-              [ -z "$PREV_ID" ] && continue
-              [ "$PREV_FULL" != "$PARENT_SHA" ] && continue
-              if try_run "$PREV_ID" "$PREV_FULL" "parent"; then
-                break
-              fi
-            done <<< "$RUNS"
-          fi
-
-          if [ "$MATCH_KIND" = "none" ]; then
-            while read -r PREV_ID PREV_FULL; do
-              [ -z "$PREV_ID" ] && continue
-              if try_run "$PREV_ID" "$PREV_FULL" "fallback"; then
-                break
-              fi
-            done <<< "$RUNS"
-          fi
-
-          PARENT_SHA="$PARENT_SHA" MATCH_SHA="$MATCH_SHA" MATCH_KIND="$MATCH_KIND" MATCH_LABEL="$MATCH_LABEL" python3 - <<'PY'
-          import json, os, pathlib
-          pathlib.Path("results/quick/baseline_meta.json").write_text(json.dumps({
-              "parent_sha": os.environ["PARENT_SHA"],
-              "baseline_sha": os.environ["MATCH_SHA"],
-              "baseline_match": os.environ["MATCH_KIND"],
-              "baseline_label": os.environ["MATCH_LABEL"],
-          }, indent=2) + "\n", encoding="utf-8")
-          PY
+          python3 test/sweep/run_sweep.py --fetch-baseline quick \
+            --meta-out results/quick/baseline_meta.json --out prev-baseline --cc "$CC_INPUT"
 
       - name: Run deduplicated quick network sweep (SSCP-SWEEP-v2)
         shell: bash
@@ -461,9 +298,8 @@ jobs:
           CC: ${{ inputs.cc || 'all' }}
         run: |
           set -euo pipefail
-          python3 test/virtual/sweep.py build/sscp_virtual \
-            --config test/sweep/sweep_spec.json \
-            --profile quick --cc "$CC" --jobs 4 \
+          python3 test/sweep/run_sweep.py build/sscp_virtual \
+            --backend virtual --profile quick --cc "$CC" --jobs 4 --no-plot \
             --out results/quick ${BASELINE_ARGS:-}
 
       - uses: actions/upload-artifact@v4
@@ -502,20 +338,19 @@ jobs:
           CC: ${{ inputs.cc || 'all' }}
         run: |
           set -euo pipefail
-          python3 test/virtual/sweep.py build/sscp_virtual \
-            --config test/sweep/sweep_spec.json \
-            --profile "$PROFILE" --cc "$CC" \
+          python3 test/sweep/run_sweep.py build/sscp_virtual \
+            --backend virtual --profile "$PROFILE" --cc "$CC" \
             --shard-index ${{ matrix.shard }} --shard-count 8 \
-            --jobs 2 --out results/shard-${{ matrix.shard }}
+            --jobs 2 --no-plot --out results/shard-${{ matrix.shard }}
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: ci-part-sweep-shard-${{ matrix.shard }}
           path: |
-            results/**/*.json
-            results/**/*.csv
-            results/**/*.md
+            results/**/plan.json
+            results/**/results.jsonl
+            results/**/sweep.csv
             results/**/failure.log
           retention-days: 7
 
@@ -569,15 +404,10 @@ jobs:
           mkdir -p results/stress
           rc=0
           run_case() {
-            local name="$1"
-            shift
+            local name="$1"; shift
             rm -f results/stress/summary.json
-            if ! (cd results/stress && ../../build/sscp_virtual "$@"); then
-              rc=1
-            fi
-            if [ -f results/stress/summary.json ]; then
-              mv results/stress/summary.json "results/stress/${name}.json"
-            fi
+            (cd results/stress && ../../build/sscp_virtual "$@") || rc=1
+            [ -f results/stress/summary.json ] && mv results/stress/summary.json "results/stress/${name}.json"
           }
           run_case prob_8f_fifo --flows 8 --cc 0 --seconds 10 --mbps 100 --delay-ms 25 --queue-packets 100
           run_case prob_16f_fifo --flows 16 --cc 0 --seconds 8 --mbps 100 --delay-ms 25 --queue-packets 256
@@ -611,10 +441,7 @@ jobs:
         shell: bash
         run: |
           echo "virtual_1g=$VIRT1G udp_1g=$UDP1G stress=$STRESS"
-          if [ "$VIRT1G" != "success" ] || [ "$UDP1G" != "success" ] || [ "$STRESS" != "success" ]; then
-            echo "ERROR: One or more scale/stress checks failed."
-            exit 1
-          fi
+          [ "$VIRT1G" = "success" ] && [ "$UDP1G" = "success" ] && [ "$STRESS" = "success" ]
 
   netns-arena:
     name: Linux netns Arena (Dataset & Multi-CC vs TCP)
@@ -624,17 +451,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build sscp_udp
+      - name: Build sscp_udp and run Linux netns cross-protocol arena
         shell: bash
         run: |
           set -euo pipefail
           cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target sscp_udp -j2
-
-      - name: Run Linux netns cross-protocol arena
-        shell: bash
-        run: |
-          set -euo pipefail
           sudo python3 test/netns/run_arena.py build/sscp_udp --profile full --out results/arena
 
       - uses: actions/upload-artifact@v4
@@ -649,8 +471,28 @@ jobs:
     if: ${{ (inputs.ns3_profile || 'auto') != 'none' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      ns3_profile: ${{ steps.plan.outputs.ns3_profile }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Plan ns-3 sweep matrix
+        id: plan
+        env:
+          NS3_IN: ${{ inputs.ns3_profile || 'auto' }}
+        shell: bash
+        run: |
+          if [ "$NS3_IN" = "quick" ]; then
+            echo "ns3_profile=ns3_quick" >> "$GITHUB_OUTPUT"
+            echo "shard_count=6" >> "$GITHUB_OUTPUT"
+            echo "shards=[0,1,2,3,4,5]" >> "$GITHUB_OUTPUT"
+          else
+            echo "ns3_profile=ns3_full" >> "$GITHUB_OUTPUT"
+            echo "shard_count=12" >> "$GITHUB_OUTPUT"
+            echo "shards=[0,1,2,3,4,5,6,7,8,9,10,11]" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Restore ns-3.45 minimal SDK + KCP cache
         id: ns3-cache
@@ -664,17 +506,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ninja-build
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build
           mkdir -p "$HOME/.cache/ns3-3.45-sdk"
           git clone --depth 1 --branch ns-3.45 https://gitlab.com/nsnam/ns-3-dev.git "$RUNNER_TEMP/ns3-src"
           cmake -S "$RUNNER_TEMP/ns3-src" -B "$RUNNER_TEMP/ns3-build" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$HOME/.cache/ns3-3.45-sdk" \
-            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.cache/ns3-3.45-sdk" -DCMAKE_INSTALL_LIBDIR=lib \
             -DNS3_ENABLE_MODULES="core;network;internet;point-to-point;traffic-control" \
-            -DNS3_EXAMPLES=OFF -DNS3_TESTS=OFF -DNS3_PYTHON_BINDINGS=OFF \
-            -DNS3_WARNINGS_AS_ERRORS=OFF
+            -DNS3_EXAMPLES=OFF -DNS3_TESTS=OFF -DNS3_PYTHON_BINDINGS=OFF -DNS3_WARNINGS_AS_ERRORS=OFF
           cmake --build "$RUNNER_TEMP/ns3-build" -j4
           cmake --install "$RUNNER_TEMP/ns3-build"
           git clone --depth 1 https://github.com/skywind3000/kcp.git "$HOME/.cache/ns3-3.45-sdk/kcp"
@@ -687,24 +525,23 @@ jobs:
           path: ~/.cache/ns3-3.45-sdk
           key: ns3-3.45-min5-kcp-ubuntu2404-v1
 
-      - name: Build sscp_ns3_bench (SSCP + ns-3.45 + KCP)
+      - name: Build sscp_ns3_bench and run Step-0 Physical Calibration Gate (C1-C5)
         shell: bash
         run: |
           set -euo pipefail
           cmake -S test -B build-ns3 -DCMAKE_BUILD_TYPE=Release \
-            -DSSCP_ENABLE_NS3=ON \
-            -DCMAKE_PREFIX_PATH="$HOME/.cache/ns3-3.45-sdk" \
+            -DSSCP_ENABLE_NS3=ON -DCMAKE_PREFIX_PATH="$HOME/.cache/ns3-3.45-sdk" \
             -DSSCP_KCP_DIR="$HOME/.cache/ns3-3.45-sdk/kcp"
           cmake --build build-ns3 --target sscp_ns3_bench -j4
-
-      - name: Run Step-0 Physical Calibration Gate (C1-C5)
-        shell: bash
-        run: |
-          set -euo pipefail
           LD_LIBRARY_PATH="$HOME/.cache/ns3-3.45-sdk/lib:${LD_LIBRARY_PATH:-}" \
-            python3 test/sweep/run_ns3.py build-ns3/ns3/sscp_ns3_bench \
-              --profile calibration --check-calibration --jobs 2 --no-plot \
-              --out results/ns3-cal
+            python3 test/sweep/run_sweep.py build-ns3/ns3/sscp_ns3_bench \
+              --backend ns3 --profile calibration --check-calibration --jobs 2 --no-plot --out results/ns3-cal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-part-ns3-bin
+          path: build-ns3/ns3/sscp_ns3_bench
+          retention-days: 1
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -718,96 +555,39 @@ jobs:
             results/ns3-cal/runs/**/failure.log
           retention-days: 7
 
-  ns3-quick:
-    name: ns-3 Cross-Protocol Quick (shard ${{ matrix.shard }}/6)
+  ns3-sweep:
+    name: ns-3 Cross-Protocol ${{ needs.ns3-sdk.outputs.ns3_profile }} (shard ${{ matrix.shard }}/${{ needs.ns3-sdk.outputs.shard_count }})
     needs: [ns3-sdk]
-    if: ${{ inputs.scope != 'fast' && inputs.ns3_profile == 'quick' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Restore ns-3.45 minimal SDK + KCP cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/ns3-3.45-sdk
-          key: ns3-3.45-min5-kcp-ubuntu2404-v1
-
-      - name: Build sscp_ns3_bench
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmake -S test -B build-ns3 -DCMAKE_BUILD_TYPE=Release \
-            -DSSCP_ENABLE_NS3=ON \
-            -DCMAKE_PREFIX_PATH="$HOME/.cache/ns3-3.45-sdk" \
-            -DSSCP_KCP_DIR="$HOME/.cache/ns3-3.45-sdk/kcp"
-          cmake --build build-ns3 --target sscp_ns3_bench -j4
-
-      - name: Run ns-3 SSCP-SWEEP-v2 quick shard
-        shell: bash
-        run: |
-          set -euo pipefail
-          LD_LIBRARY_PATH="$HOME/.cache/ns3-3.45-sdk/lib:${LD_LIBRARY_PATH:-}" \
-            python3 test/sweep/run_ns3.py build-ns3/ns3/sscp_ns3_bench \
-              --profile ns3_quick \
-              --shard-index ${{ matrix.shard }} --shard-count 6 \
-              --jobs 2 --no-plot \
-              --out results/shard-${{ matrix.shard }}
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ci-part-ns3-shard-${{ matrix.shard }}
-          path: |
-            results/**/plan.json
-            results/**/results.jsonl
-            results/**/summary.csv
-            results/**/failure.log
-          retention-days: 7
-
-  ns3-full:
-    name: ns-3 Cross-Protocol Full Matrix (shard ${{ matrix.shard }}/12)
-    needs: [ns3-sdk]
-    if: ${{ inputs.scope != 'fast' && (inputs.ns3_profile || 'auto') != 'none' && (inputs.ns3_profile || 'auto') != 'quick' }}
+    if: ${{ inputs.scope != 'fast' && (inputs.ns3_profile || 'auto') != 'none' }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: ${{ fromJson(needs.ns3-sdk.outputs.shards) }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Restore ns-3.45 minimal SDK + KCP cache
-        uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ns3-3.45-sdk
           key: ns3-3.45-min5-kcp-ubuntu2404-v1
 
-      - name: Build sscp_ns3_bench
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmake -S test -B build-ns3 -DCMAKE_BUILD_TYPE=Release \
-            -DSSCP_ENABLE_NS3=ON \
-            -DCMAKE_PREFIX_PATH="$HOME/.cache/ns3-3.45-sdk" \
-            -DSSCP_KCP_DIR="$HOME/.cache/ns3-3.45-sdk/kcp"
-          cmake --build build-ns3 --target sscp_ns3_bench -j4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-part-ns3-bin
+          path: build-ns3/ns3
 
-      - name: Run ns-3 SSCP-SWEEP-v2 full shard
+      - name: Run ns-3 SSCP-SWEEP-v2 shard
         shell: bash
         run: |
           set -euo pipefail
+          chmod +x build-ns3/ns3/sscp_ns3_bench
           LD_LIBRARY_PATH="$HOME/.cache/ns3-3.45-sdk/lib:${LD_LIBRARY_PATH:-}" \
-            python3 test/sweep/run_ns3.py build-ns3/ns3/sscp_ns3_bench \
-              --profile ns3_full \
-              --shard-index ${{ matrix.shard }} --shard-count 12 \
-              --jobs 2 --no-plot \
-              --out results/shard-${{ matrix.shard }}
+            python3 test/sweep/run_sweep.py build-ns3/ns3/sscp_ns3_bench \
+              --backend ns3 --profile "${{ needs.ns3-sdk.outputs.ns3_profile }}" \
+              --shard-index ${{ matrix.shard }} --shard-count ${{ needs.ns3-sdk.outputs.shard_count }} \
+              --jobs 2 --no-plot --out results/shard-${{ matrix.shard }}
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -822,7 +602,7 @@ jobs:
 
   summary:
     name: Version Archive & Summary
-    needs: [verify, coverage, wan-baseline, quick-sweep, sweep, scale-stress, netns-arena, ns3-sdk, ns3-quick, ns3-full]
+    needs: [verify, coverage, wan-baseline, quick-sweep, sweep, scale-stress, netns-arena, ns3-sdk, ns3-sweep]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -835,12 +615,9 @@ jobs:
         id: meta
         shell: bash
         run: |
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          PARENT_SHA="$(git rev-parse HEAD^ 2>/dev/null || true)"
-          TS_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
-          echo "parent_sha=$PARENT_SHA" >> "$GITHUB_OUTPUT"
-          echo "timestamp_utc=$TS_UTC" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "parent_sha=$(git rev-parse HEAD^ 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          echo "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           mkdir -p version-archive
 
       - uses: actions/download-artifact@v4
@@ -862,18 +639,21 @@ jobs:
           path: version-archive/wan
 
       - uses: actions/download-artifact@v4
+        if: ${{ needs.quick-sweep.result != 'skipped' }}
         continue-on-error: true
         with:
           name: ci-part-quick
           path: version-archive/quick
 
       - uses: actions/download-artifact@v4
+        if: ${{ needs.scale-stress.result != 'skipped' }}
         continue-on-error: true
         with:
           name: ci-part-transfers
           path: version-archive/transfers
 
       - uses: actions/download-artifact@v4
+        if: ${{ needs.netns-arena.result != 'skipped' }}
         continue-on-error: true
         with:
           name: ci-part-arena
@@ -895,217 +675,80 @@ jobs:
           path: version-archive/ns3-cal
 
       - uses: actions/download-artifact@v4
-        if: ${{ needs.ns3-quick.result != 'skipped' || needs.ns3-full.result != 'skipped' }}
+        if: ${{ needs.ns3-sweep.result != 'skipped' }}
         continue-on-error: true
         with:
           pattern: ci-part-ns3-shard-*
           merge-multiple: true
           path: ns3-shards
 
-      - name: Setup matplotlib environment for Raw-Data Curve and Bode plots
+      - name: Setup matplotlib environment for plots
+        if: ${{ needs.sweep.result != 'skipped' || needs.ns3-sweep.result != 'skipped' }}
         shell: bash
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/plot"
           "$RUNNER_TEMP/plot/bin/pip" install --quiet matplotlib
 
-      - name: Download parent-commit main sweep baseline
+      - name: Merge virtual sweep shards
+        id: merge
         if: ${{ needs.sweep.result != 'skipped' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          CUR_RUN_ID: ${{ github.run_id }}
           PARENT_SHA: ${{ steps.meta.outputs.parent_sha }}
-          PROFILE_INPUT: ${{ inputs.profile || 'scenarios' }}
-          CC_INPUT: ${{ inputs.cc || 'all' }}
-        run: |
-          set -euo pipefail
-          mkdir -p prev-baseline version-archive/sweep
-          PARENT_SHORT="${PARENT_SHA:0:7}"
-          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 25 \
-            --json databaseId,headSha,conclusion \
-            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha)\"" 2>/dev/null || true)
-
-          MATCH_KIND="none"
-          MATCH_SHA=""
-          MATCH_LABEL=""
-
-          try_run() {
-            local prev_id="$1"
-            local prev_full="$2"
-            local kind="$3"
-            local prev_short="${prev_full:0:7}"
-            rm -rf prev-baseline/*
-            if gh run download "$prev_id" -p "sscp-version*" -D prev-baseline 2>/dev/null; then
-              local cand mf ok_cfg
-              cand=$(find prev-baseline -type f -path '*/sweep/sweep.csv' | head -n 1 || true)
-              mf=$(find prev-baseline -type f -name 'manifest.json' | head -n 1 || true)
-              ok_cfg=1
-              if [ -n "$mf" ]; then
-                ok_cfg=$(MF="$mf" PROFILE_INPUT="$PROFILE_INPUT" CC_INPUT="$CC_INPUT" python3 -c 'import json,os; m=json.load(open(os.environ["MF"])); print(1 if (m.get("profile","scenarios")==os.environ["PROFILE_INPUT"] and m.get("cc","all")==os.environ["CC_INPUT"]) else 0)' 2>/dev/null || echo 1)
-              fi
-              if [ -n "$cand" ] && [ "$ok_cfg" = "1" ]; then
-                MATCH_KIND="$kind"
-                MATCH_SHA="$prev_full"
-                if [ "$kind" = "parent" ]; then
-                  MATCH_LABEL="parent-${prev_short}(run-${prev_id})"
-                else
-                  MATCH_LABEL="fallback-${prev_short}(parent-${PARENT_SHORT:-none}-unavailable,run-${prev_id})"
-                fi
-                echo "BASELINE_ARGS=--baseline $cand --baseline-label $MATCH_LABEL" >> "$GITHUB_ENV"
-                return 0
-              fi
-            fi
-            return 1
-          }
-
-          if [ -n "$PARENT_SHA" ]; then
-            while read -r PREV_ID PREV_FULL; do
-              [ -z "$PREV_ID" ] && continue
-              [ "$PREV_FULL" != "$PARENT_SHA" ] && continue
-              if try_run "$PREV_ID" "$PREV_FULL" "parent"; then
-                break
-              fi
-            done <<< "$RUNS"
-          fi
-
-          if [ "$MATCH_KIND" = "none" ]; then
-            while read -r PREV_ID PREV_FULL; do
-              [ -z "$PREV_ID" ] && continue
-              if try_run "$PREV_ID" "$PREV_FULL" "fallback"; then
-                break
-              fi
-            done <<< "$RUNS"
-          fi
-
-          PARENT_SHA="$PARENT_SHA" MATCH_SHA="$MATCH_SHA" MATCH_KIND="$MATCH_KIND" MATCH_LABEL="$MATCH_LABEL" python3 - <<'PY'
-          import json, os, pathlib
-          pathlib.Path("version-archive/sweep/baseline_meta.json").write_text(json.dumps({
-              "parent_sha": os.environ["PARENT_SHA"],
-              "baseline_sha": os.environ["MATCH_SHA"],
-              "baseline_match": os.environ["MATCH_KIND"],
-              "baseline_label": os.environ["MATCH_LABEL"],
-          }, indent=2) + "\n", encoding="utf-8")
-          PY
-
-      - name: Merge sweep shards and archive sweep outputs
-        id: merge
-        if: ${{ needs.sweep.result != 'skipped' }}
-        shell: bash
+          PROFILE: ${{ inputs.profile || 'scenarios' }}
+          CC: ${{ inputs.cc || 'all' }}
         run: |
           set -euo pipefail
           mkdir -p version-archive/sweep
+          python3 test/sweep/run_sweep.py --fetch-baseline sweep \
+            --meta-out version-archive/sweep/baseline_meta.json --out prev-sweep \
+            --profile "$PROFILE" --cc "$CC"
+          BASE_ARGS=()
+          CAND=$(find prev-sweep -type f -path '*/sweep/sweep.csv' | head -n 1 || true)
+          LBL=$(python3 -c 'import json; print(json.load(open("version-archive/sweep/baseline_meta.json")).get("baseline_label",""))')
+          [ -n "$CAND" ] && [ -n "$LBL" ] && BASE_ARGS=(--baseline "$CAND" --baseline-label "$LBL")
           MERGE_RC=0
           if compgen -G "sweep-shards/shard-*" > /dev/null; then
-            "$RUNNER_TEMP/plot/bin/python" test/virtual/sweep.py --merge sweep-shards ${BASELINE_ARGS:-} || MERGE_RC=$?
-            [ -f sweep-shards/report.md ] && cp sweep-shards/report.md version-archive/sweep/report.md || true
-            [ -f sweep-shards/sweep.csv ] && cp sweep-shards/sweep.csv version-archive/sweep/sweep.csv || true
+            "$RUNNER_TEMP/plot/bin/python" test/sweep/run_sweep.py --merge sweep-shards \
+              --backend virtual --profile "$PROFILE" ${BASE_ARGS[@]+"${BASE_ARGS[@]}"} || MERGE_RC=$?
+            for f in report.md sweep.csv results.jsonl; do
+              [ -f "sweep-shards/$f" ] && cp "sweep-shards/$f" "version-archive/sweep/$f" || true
+            done
             [ -d sweep-shards/plots ] && cp -r sweep-shards/plots version-archive/sweep/plots || true
-            FAIL_LOGS=$(find sweep-shards -name 'failure.log' 2>/dev/null || true)
-            if [ -n "$FAIL_LOGS" ]; then
-              mkdir -p version-archive/sweep/failures
-              while IFS= read -r flog; do
-                [ -z "$flog" ] && continue
-                rel="${flog#sweep-shards/}"
-                flat="${rel//\//__}"
-                cp "$flog" "version-archive/sweep/failures/$flat"
-              done <<< "$FAIL_LOGS"
-            fi
+            find sweep-shards -name 'failure.log' -exec bash -c 'mkdir -p version-archive/sweep/failures; for p; do r="${p#sweep-shards/}"; cp "$p" "version-archive/sweep/failures/${r//\//__}"; done' _ {} +
           else
             MERGE_RC=1
           fi
           echo "merge_rc=$MERGE_RC" >> "$GITHUB_OUTPUT"
 
-      - name: Download parent-commit ns-3 baseline and merge ns-3 shards
+      - name: Merge ns-3 sweep shards
         id: ns3-merge
-        if: ${{ needs.ns3-quick.result != 'skipped' || needs.ns3-full.result != 'skipped' }}
+        if: ${{ needs.ns3-sweep.result != 'skipped' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          CUR_RUN_ID: ${{ github.run_id }}
           PARENT_SHA: ${{ steps.meta.outputs.parent_sha }}
-          RES_NS3_FULL: ${{ needs.ns3-full.result }}
+          NS3_PROF: ${{ needs.ns3-sdk.outputs.ns3_profile || 'ns3_full' }}
         run: |
           set -euo pipefail
-          mkdir -p prev-ns3 version-archive/ns3
-          NS3_PROF="ns3_quick"
-          if [ "$RES_NS3_FULL" != "skipped" ]; then
-            NS3_PROF="ns3_full"
-          fi
-          PARENT_SHORT="${PARENT_SHA:0:7}"
-          RUNS=$(gh run list --workflow ci.yml --branch main --status completed --limit 25 \
-            --json databaseId,headSha,conclusion \
-            --jq ".[] | select(.databaseId != $CUR_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\")) | \"\(.databaseId) \(.headSha)\"" 2>/dev/null || true)
-          MATCH_KIND="none"
-          MATCH_SHA=""
-          MATCH_LABEL=""
-          NS3_BASE_ARGS=()
-
-          try_ns3() {
-            local prev_id="$1"
-            local prev_full="$2"
-            local kind="$3"
-            local prev_short="${prev_full:0:7}"
-            rm -rf prev-ns3/*
-            if gh run download "$prev_id" -p "sscp-version*" -D prev-ns3 2>/dev/null; then
-              local cand
-              cand=$(find prev-ns3 -type f -path '*/ns3/results.jsonl' | head -n 1 || true)
-              if [ -n "$cand" ]; then
-                MATCH_KIND="$kind"
-                MATCH_SHA="$prev_full"
-                if [ "$kind" = "parent" ]; then
-                  MATCH_LABEL="parent-${prev_short}(run-${prev_id})"
-                else
-                  MATCH_LABEL="fallback-${prev_short}(parent-${PARENT_SHORT:-none}-unavailable,run-${prev_id})"
-                fi
-                NS3_BASE_ARGS=(--baseline "$cand" --baseline-label "$MATCH_LABEL")
-                return 0
-              fi
-            fi
-            return 1
-          }
-
-          if [ -n "$PARENT_SHA" ]; then
-            while read -r PREV_ID PREV_FULL; do
-              [ -z "$PREV_ID" ] && continue
-              [ "$PREV_FULL" != "$PARENT_SHA" ] && continue
-              if try_ns3 "$PREV_ID" "$PREV_FULL" "parent"; then break; fi
-            done <<< "$RUNS"
-          fi
-          if [ "$MATCH_KIND" = "none" ]; then
-            while read -r PREV_ID PREV_FULL; do
-              [ -z "$PREV_ID" ] && continue
-              if try_ns3 "$PREV_ID" "$PREV_FULL" "fallback"; then break; fi
-            done <<< "$RUNS"
-          fi
-
-          PARENT_SHA="$PARENT_SHA" MATCH_SHA="$MATCH_SHA" MATCH_KIND="$MATCH_KIND" MATCH_LABEL="$MATCH_LABEL" python3 - <<'PY'
-          import json, os, pathlib
-          pathlib.Path("version-archive/ns3/baseline_meta.json").write_text(json.dumps({
-              "parent_sha": os.environ["PARENT_SHA"],
-              "baseline_sha": os.environ["MATCH_SHA"],
-              "baseline_match": os.environ["MATCH_KIND"],
-              "baseline_label": os.environ["MATCH_LABEL"],
-          }, indent=2) + "\n", encoding="utf-8")
-          PY
-
+          mkdir -p version-archive/ns3
+          python3 test/sweep/run_sweep.py --fetch-baseline ns3 \
+            --meta-out version-archive/ns3/baseline_meta.json --out prev-ns3
+          BASE_ARGS=()
+          CAND=$(find prev-ns3 -type f -path '*/ns3/results.jsonl' | head -n 1 || true)
+          LBL=$(python3 -c 'import json; print(json.load(open("version-archive/ns3/baseline_meta.json")).get("baseline_label",""))')
+          [ -n "$CAND" ] && [ -n "$LBL" ] && BASE_ARGS=(--baseline "$CAND" --baseline-label "$LBL")
           NS3_MERGE_RC=0
           if compgen -G "ns3-shards/shard-*" > /dev/null; then
-            "$RUNNER_TEMP/plot/bin/python" test/sweep/run_ns3.py --merge ns3-shards --profile "$NS3_PROF" ${NS3_BASE_ARGS[@]+"${NS3_BASE_ARGS[@]}"} || NS3_MERGE_RC=$?
+            "$RUNNER_TEMP/plot/bin/python" test/sweep/run_sweep.py --merge ns3-shards \
+              --backend ns3 --profile "$NS3_PROF" ${BASE_ARGS[@]+"${BASE_ARGS[@]}"} || NS3_MERGE_RC=$?
             for f in results.jsonl summary.csv report.md; do
               [ -f "ns3-shards/$f" ] && cp "ns3-shards/$f" "version-archive/ns3/$f" || true
             done
             [ -d ns3-shards/plots ] && cp -r ns3-shards/plots version-archive/ns3/plots || true
-            FAIL_LOGS=$(find ns3-shards -name 'failure.log' 2>/dev/null || true)
-            if [ -n "$FAIL_LOGS" ]; then
-              mkdir -p version-archive/ns3/failures
-              while IFS= read -r flog; do
-                [ -z "$flog" ] && continue
-                rel="${flog#ns3-shards/}"
-                flat="${rel//\//__}"
-                cp "$flog" "version-archive/ns3/failures/$flat"
-              done <<< "$FAIL_LOGS"
-            fi
+            find ns3-shards -name 'failure.log' -exec bash -c 'mkdir -p version-archive/ns3/failures; for p; do r="${p#ns3-shards/}"; cp "$p" "version-archive/ns3/failures/${r//\//__}"; done' _ {} +
           else
             NS3_MERGE_RC=1
           fi
@@ -1129,144 +772,11 @@ jobs:
           RES_SCALE: ${{ needs.scale-stress.result }}
           RES_ARENA: ${{ needs.netns-arena.result }}
           RES_NS3_SDK: ${{ needs.ns3-sdk.result }}
-          RES_NS3_QUICK: ${{ needs.ns3-quick.result }}
-          RES_NS3_FULL: ${{ needs.ns3-full.result }}
+          RES_NS3_SWEEP: ${{ needs.ns3-sweep.result }}
           MERGE_RC: ${{ steps.merge.outputs.merge_rc || '0' }}
           NS3_MERGE_RC: ${{ steps.ns3-merge.outputs.ns3_merge_rc || '0' }}
-        run: |
-          python3 - <<'PY'
-          import csv, json, os, pathlib
-
-          root = pathlib.Path("version-archive")
-          jobs = {
-              "verify": os.environ["RES_VERIFY"],
-              "coverage": os.environ["RES_COVERAGE"],
-              "wan-baseline": os.environ["RES_WAN"],
-              "quick-sweep": os.environ["RES_QUICK"],
-              "sweep": os.environ["RES_SWEEP"],
-              "scale-stress": os.environ["RES_SCALE"],
-              "netns-arena": os.environ["RES_ARENA"],
-              "ns3-sdk": os.environ["RES_NS3_SDK"],
-              "ns3-quick": os.environ["RES_NS3_QUICK"],
-              "ns3-full": os.environ["RES_NS3_FULL"],
-          }
-          if jobs["sweep"] != "skipped":
-              jobs["sweep-merge"] = "success" if os.environ["MERGE_RC"] == "0" else "failure"
-          ns3_ran = (jobs["ns3-quick"] != "skipped" or jobs["ns3-full"] != "skipped")
-          if ns3_ran:
-              jobs["ns3-merge"] = "success" if os.environ["NS3_MERGE_RC"] == "0" else "failure"
-
-          required = []
-          if jobs["verify"] != "skipped":
-              required.append("verify/status.json")
-          if jobs["coverage"] != "skipped":
-              required += ["coverage/summary.json", "coverage/lines.txt"]
-          if jobs["wan-baseline"] != "skipped":
-              required += ["wan/results.json", "wan/results.csv", "wan/report.md"]
-          if jobs["quick-sweep"] != "skipped":
-              required += ["quick/sweep.csv", "quick/report.md"]
-          if jobs["sweep"] != "skipped":
-              required += ["sweep/sweep.csv", "sweep/report.md"]
-          if jobs["netns-arena"] != "skipped":
-              required += ["arena/results.json", "arena/report.md"]
-          if jobs["ns3-sdk"] != "skipped":
-              required += ["ns3-cal/results.jsonl", "ns3-cal/report.md"]
-          if ns3_ran:
-              required += ["ns3/results.jsonl", "ns3/summary.csv", "ns3/report.md"]
-
-          missing = [rel for rel in required if not (root / rel).exists()]
-          if jobs["scale-stress"] != "skipped":
-              if not list((root / "transfers" / "stress").glob("*.json")):
-                  missing.append("transfers/stress/*.json")
-              if not list((root / "transfers" / "transfers").glob("*/report.md")):
-                  missing.append("transfers/transfers/*/report.md")
-
-          jobs["archive-integrity"] = "success" if not missing else "failure"
-
-          baselines = {}
-          for mod in ("wan", "quick", "sweep", "ns3"):
-              bm = root / mod / "baseline_meta.json"
-              if bm.exists():
-                  baselines[mod] = json.loads(bm.read_text(encoding="utf-8"))
-
-          metrics = {}
-          vpath = root / "verify" / "status.json"
-          if vpath.exists():
-              metrics["verify"] = json.loads(vpath.read_text(encoding="utf-8"))
-
-          cpath = root / "coverage" / "summary.json"
-          if cpath.exists():
-              cov = json.loads(cpath.read_text(encoding="utf-8"))
-              metrics["coverage"] = {
-                  "line_percent": cov.get("line_percent"),
-                  "function_percent": cov.get("function_percent"),
-                  "branch_percent": cov.get("branch_percent"),
-                  "line_covered": cov.get("line_covered"),
-                  "line_total": cov.get("line_total"),
-              }
-
-          for name in ("quick", "sweep"):
-              spath = root / name / "sweep.csv"
-              if spath.exists():
-                  with spath.open(encoding="utf-8") as f:
-                      rows = list(csv.DictReader(f))
-                  counts = {"PASS": 0, "FAIL": 0, "TIMEOUT": 0, "INVALID": 0}
-                  for r in rows:
-                      st = r.get("status") or ("PASS" if str(r.get("success", "")).lower() == "true" else "FAIL")
-                      counts[st] = counts.get(st, 0) + 1
-                  metrics[name] = {"passed": counts["PASS"], "total": len(rows), "counts": counts}
-
-          wpath = root / "wan" / "results.json"
-          if wpath.exists():
-              wdata = json.loads(wpath.read_text(encoding="utf-8"))
-              results = wdata.get("results", {})
-              if isinstance(results, dict):
-                  metrics["wan"] = {
-                      "scenarios": len(results),
-                      "ccs": wdata.get("ccs", []),
-                      "total_runs": sum(len(v) for v in results.values() if isinstance(v, dict)),
-                      "failed_tasks": len(wdata.get("failed", [])),
-                  }
-
-          apath = root / "arena" / "results.json"
-          if apath.exists():
-              adata = json.loads(apath.read_text(encoding="utf-8"))
-              cases = adata.get("results", []) if isinstance(adata, dict) else []
-              metrics["arena"] = {
-                  "total": len(cases),
-                  "passed": sum(1 for c in cases if c.get("status") == "PASS"),
-                  "skipped": sum(1 for c in cases if c.get("status") == "SKIP"),
-                  "failed": sum(1 for c in cases if c.get("status") == "FAIL"),
-                  "timeout": sum(1 for c in cases if c.get("status") == "TIMEOUT"),
-                  "invalid": sum(1 for c in cases if c.get("status") == "INVALID"),
-              }
-
-          manifest = {
-              "spec_version": "SSCP-SWEEP-v2",
-              "commit": os.environ["GITHUB_SHA"],
-              "short_sha": os.environ["SHORT_SHA"],
-              "parent_sha": os.environ["PARENT_SHA"],
-              "ref": os.environ["GITHUB_REF"],
-              "event": os.environ["GITHUB_EVENT_NAME"],
-              "run_id": os.environ["GITHUB_RUN_ID"],
-              "run_number": os.environ["GITHUB_RUN_NUMBER"],
-              "timestamp_utc": os.environ["TIMESTAMP_UTC"],
-              "scope": os.environ["SCOPE"],
-              "profile": os.environ["PROFILE"],
-              "cc": os.environ["CC"],
-              "baseline_ref": os.environ["BASELINE_REF"],
-              "baselines": baselines,
-              "jobs": jobs,
-              "archive_missing": missing,
-              "metrics": metrics,
-          }
-          (root / "manifest.json").write_text(
-              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-          )
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
-              gh_out.write(f"archive_ok={'true' if not missing else 'false'}\n")
-              gh_out.write(f"archive_missing={','.join(missing)}\n")
-          PY
+        shell: bash
+        run: python3 test/sweep/run_sweep.py --ci-manifest version-archive
 
       - uses: actions/upload-artifact@v4
         id: archive
@@ -1276,179 +786,10 @@ jobs:
           path: version-archive/
           retention-days: 90
 
-      - name: Publish unified version summary
+      - name: Publish unified version summary and enforce pipeline status
         if: always()
         env:
           SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
           ARCHIVE_URL: ${{ steps.archive.outputs.artifact-url }}
-        run: |
-          python3 - <<'PY'
-          import json, os, pathlib
-
-          root = pathlib.Path("version-archive")
-          manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-          parts = []
-
-          parts.append(f"# SSCP CI Version Report (`{os.environ['SHORT_SHA']}`)\n")
-          parent_short = (manifest.get("parent_sha") or "")[:7] or "none"
-          parts.append(
-              f"- **Commit**: `{manifest['commit']}` | **Parent**: `{parent_short}` | "
-              f"**Ref**: `{manifest['ref']}` | **Scope**: `{manifest['scope']}` | "
-              f"**UTC**: `{manifest['timestamp_utc']}`\n"
-          )
-          if os.environ.get("ARCHIVE_URL"):
-              parts.append(
-                  f"- **Unified Version Archive (90d)**: "
-                  f"[Download `sscp-version-{os.environ['SHORT_SHA']}`]({os.environ['ARCHIVE_URL']})\n"
-              )
-
-          if manifest.get("baselines"):
-              parts.append("\n### Baseline Provenance\n")
-              parts.append("| Module | Match | Baseline SHA | Label |")
-              parts.append("|:---|:---:|:---|:---|")
-              for mod, info in manifest["baselines"].items():
-                  bsha = (info.get("baseline_sha") or "")[:7] or "none"
-                  parts.append(
-                      f"| `{mod}` | `{info.get('baseline_match', 'none')}` | "
-                      f"`{bsha}` | `{info.get('baseline_label', '') or '-'}` |"
-                  )
-
-          if manifest.get("archive_missing"):
-              parts.append(
-                  "\n> [!CAUTION]\n> Missing required archive artifacts: `"
-                  + "`, `".join(manifest["archive_missing"]) + "`\n"
-              )
-
-          badge = {
-              "success": "PASS",
-              "failure": "FAIL",
-              "cancelled": "CANCELLED",
-              "skipped": "SKIPPED",
-          }
-          parts.append("\n## Module Status\n")
-          parts.append("| Module | Result |")
-          parts.append("|:---|:---:|")
-          for k, v in manifest["jobs"].items():
-              parts.append(f"| `{k}` | **{badge.get(v, v)}** |")
-
-          vstat = manifest.get("metrics", {}).get("verify")
-          if vstat:
-              parts.append("\n### Verify Breakdown\n")
-              parts.append("| Check | Result |")
-              parts.append("|:---|:---:|")
-              for k, v in vstat.items():
-                  parts.append(f"| `{k}` | **{badge.get(v, v)}** |")
-
-          cpath = root / "coverage" / "summary.json"
-          if cpath.exists():
-              cov = json.loads(cpath.read_text(encoding="utf-8"))
-              parts.append("\n## Coverage (`sscp.c` + `lib/`)\n")
-              parts.append("| Source | Lines | Functions | Branches |")
-              parts.append("|:---|---:|---:|---:|")
-              for row in cov["files"] + [dict(cov, filename="Total")]:
-                  cells = [
-                      f"{row[k + '_covered']}/{row[k + '_total']} ({row[k + '_percent']}%)"
-                      for k in ("line", "function", "branch")
-                  ]
-                  parts.append(f"| {row['filename']} | " + " | ".join(cells) + " |")
-
-          def append_md(title, rel_path):
-              p = root / rel_path
-              if p.exists():
-                  parts.append(f"\n---\n\n## {title}\n\n" + p.read_text(encoding="utf-8").strip() + "\n")
-
-          append_md("Real-WAN Dataset Baseline", "wan/report.md")
-          if manifest["jobs"].get("sweep") != "skipped":
-              if (root / "sweep" / "report.md").exists():
-                  append_md("Full Network Sweep", "sweep/report.md")
-              else:
-                  parts.append("\n---\n\n## Full Network Sweep\n\nFAIL: merged sweep report was not produced.\n")
-          append_md("Quick Network Sweep", "quick/report.md")
-
-          stress_dir = root / "transfers" / "stress"
-          transfer_dir = root / "transfers" / "transfers"
-          if stress_dir.exists() or transfer_dir.exists():
-              parts.append("\n---\n\n## Scale & Multi-Flow Stress\n")
-              if stress_dir.exists():
-                  parts.append("| Case | OK | Flows | Received (MiB) | Jain | Wire | RTOs |")
-                  parts.append("|:---|:---:|---:|---:|---:|---:|---:|")
-                  for p in sorted(stress_dir.glob("*.json")):
-                      d = json.loads(p.read_text(encoding="utf-8"))
-                      j = d.get("jain_index")
-                      j_str = "N/A" if j is None else f"{j:.3f}"
-                      parts.append(
-                          f"| {p.stem} | {'PASS' if d.get('success') else 'FAIL'} | "
-                          f"{d.get('flows', 1)} | {d.get('received_bytes', 0) / 2**20:.2f} | "
-                          f"{j_str} | {d.get('wire_amplification', 1.0):.3f}x | {d.get('timeouts', 0)} |"
-                      )
-              if transfer_dir.exists():
-                  for r in sorted(transfer_dir.glob("*/report.md")):
-                      parts.append("\n" + r.read_text(encoding="utf-8").strip() + "\n")
-
-          append_md("Linux netns Cross-Protocol Arena", "arena/report.md")
-          append_md("ns-3 Step-0 Physical Calibration (C1-C5)", "ns3-cal/report.md")
-          append_md("ns-3 Cross-Protocol Sweep (SSCP-SWEEP-v2)", "ns3/report.md")
-
-          text = "\n".join(parts) + "\n"
-          max_bytes = 900 * 1024
-          raw = text.encode("utf-8")
-          if len(raw) > max_bytes:
-              text = raw[:max_bytes].decode("utf-8", errors="ignore") + (
-                  "\n\n> Summary truncated to stay within GitHub Step Summary 1 MiB limit. "
-                  "Download the unified version archive above for full reports.\n"
-              )
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
-              out.write(text)
-          PY
-
-      - name: Enforce overall pipeline status
-        env:
-          RES_VERIFY: ${{ needs.verify.result }}
-          RES_COVERAGE: ${{ needs.coverage.result }}
-          RES_WAN: ${{ needs.wan-baseline.result }}
-          RES_QUICK: ${{ needs.quick-sweep.result }}
-          RES_SWEEP: ${{ needs.sweep.result }}
-          RES_SCALE: ${{ needs.scale-stress.result }}
-          RES_ARENA: ${{ needs.netns-arena.result }}
-          RES_NS3_SDK: ${{ needs.ns3-sdk.result }}
-          RES_NS3_QUICK: ${{ needs.ns3-quick.result }}
-          RES_NS3_FULL: ${{ needs.ns3-full.result }}
-          MERGE_RC: ${{ steps.merge.outputs.merge_rc || '0' }}
-          NS3_MERGE_RC: ${{ steps.ns3-merge.outputs.ns3_merge_rc || '0' }}
-          ARCHIVE_OK: ${{ steps.manifest.outputs.archive_ok || 'false' }}
-          ARCHIVE_MISSING: ${{ steps.manifest.outputs.archive_missing || '' }}
         shell: bash
-        run: |
-          set -euo pipefail
-          FAILED=()
-          check_job() {
-            local name="$1"
-            local res="$2"
-            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
-              FAILED+=("${name}=${res}")
-            fi
-          }
-          check_job "verify" "$RES_VERIFY"
-          check_job "coverage" "$RES_COVERAGE"
-          check_job "wan-baseline" "$RES_WAN"
-          check_job "quick-sweep" "$RES_QUICK"
-          check_job "sweep" "$RES_SWEEP"
-          check_job "scale-stress" "$RES_SCALE"
-          check_job "netns-arena" "$RES_ARENA"
-          check_job "ns3-sdk" "$RES_NS3_SDK"
-          check_job "ns3-quick" "$RES_NS3_QUICK"
-          check_job "ns3-full" "$RES_NS3_FULL"
-          if [ "$RES_SWEEP" != "skipped" ] && [ "$MERGE_RC" != "0" ]; then
-            FAILED+=("sweep-merge=rc:${MERGE_RC}")
-          fi
-          if { [ "$RES_NS3_QUICK" != "skipped" ] || [ "$RES_NS3_FULL" != "skipped" ]; } && [ "$NS3_MERGE_RC" != "0" ]; then
-            FAILED+=("ns3-merge=rc:${NS3_MERGE_RC}")
-          fi
-          if [ "$ARCHIVE_OK" != "true" ]; then
-            FAILED+=("archive-integrity=missing:${ARCHIVE_MISSING}")
-          fi
-          if [ "${#FAILED[@]}" -gt 0 ]; then
-            echo "ERROR: CI failed modules: ${FAILED[*]}"
-            exit 1
-          fi
-          echo "All executed CI modules succeeded."
+        run: python3 test/sweep/run_sweep.py --ci-summary version-archive

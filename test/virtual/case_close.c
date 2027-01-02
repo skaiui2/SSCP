@@ -106,6 +106,7 @@ int main(void)
     vnet_free();
     puts("PASS: close immediately after enqueue; all data acknowledged before FIN");
     test_slow_reader_close(data);
+    sscp_deinit();
     free(data);
     return 0;
 }

@@ -5,10 +5,9 @@
  *   synth <p_bar> <tau_b_ms> <p_b> <p_g> <rate_mbps> <dur_s> <seed_hex> <out_bin>
  *   fifo <cap_mbps> <max_q_ms> <offered_mbps> <dur_s>
  *   policer <cap_mbps> <burst_kb> <offered_mbps> <dur_s>
- *   mahimahi <max_q_ms> <offered_mbps> <dur_s>
- *   trace <csv_path> <hard_slot> <tau_b_ms> <p_b> <p_g> <rate_mbps> <dur_s> <out_bin> [ack_mult]
+ *   trace <csv_path> <tau_b_ms> <p_b> <p_g> <rate_mbps> <dur_s> <out_bin> [ack_mult]
  *   jitter <uniform|exp> <param_ms> <preserve_order> <n_pkts> <seed_hex>
- *   bwstep <drop52|step3>
+ *   bwstep <drop52|step3|periodic>
  */
 #include "netlink.h"
 #include <stdio.h>
@@ -222,84 +221,9 @@ static int run_policer(char **argv)
     return 0;
 }
 
-static int run_mahimahi(char **argv)
-{
-    double max_q;
-    double offered;
-    double dur_s;
-    size_t cap_opps;
-    uint64_t *opps;
-    size_t n_opps;
-    double cur;
-    struct netlink_ch ch;
-    double wire_bytes;
-    double dt_ms;
-    uint64_t n_pkts;
-    uint64_t sec_bytes[64];
-    uint64_t i;
-    int s;
-
-    max_q = atof(argv[2]);
-    offered = atof(argv[3]);
-    dur_s = atof(argv[4]);
-
-    cap_opps = 200000U;
-    opps = (uint64_t *)malloc(cap_opps * sizeof(*opps));
-    if (!opps)
-        return 1;
-    n_opps = 0U;
-    cur = 0.0;
-    while (cur < dur_s * 1000.0 && n_opps < cap_opps) {
-        double mbps;
-        double step_ms;
-
-        if (cur < 10000.0)
-            mbps = 20.0;
-        else if (cur < 20000.0)
-            mbps = 60.0;
-        else
-            mbps = 10.0;
-        step_ms = (1500.0 * 8.0) / (mbps * 1000.0);
-        opps[n_opps++] = ms_to_ns_u64(cur);
-        cur += step_ms;
-    }
-
-    netlink_ch_init(&ch, 0, ms_to_ns_u64(20.0), 0x12345678ULL);
-    netlink_ch_set_mahimahi(&ch, opps, n_opps, ms_to_ns_u64(dur_s * 1000.0), ms_to_ns_u64(max_q));
-
-    wire_bytes = 1500.0;
-    dt_ms = (wire_bytes * 8.0) / (offered * 1000.0);
-    n_pkts = (uint64_t)((dur_s * 1000.0) / dt_ms);
-    memset(sec_bytes, 0, sizeof(sec_bytes));
-
-    for (i = 0; i < n_pkts; ++i) {
-        double t_ms;
-        uint64_t deliv_ns;
-        uint64_t q_ns;
-
-        t_ms = (double)i * dt_ms;
-        if (netlink_step(&ch, ms_to_ns_u64(t_ms), 0U, (size_t)wire_bytes, 0ULL, &deliv_ns, &q_ns) == NETLINK_PASS) {
-            int sec;
-
-            sec = (int)(t_ms / 1000.0);
-            if (sec >= 0 && sec < 64)
-                sec_bytes[sec] += (uint64_t)wire_bytes;
-        }
-    }
-
-    printf("MAHIMAHI");
-    for (s = 0; s < (int)dur_s && s < 64; ++s)
-        printf(" s%d=%.2f", s, (double)sec_bytes[s] * 8.0 / 1e6);
-    printf("\n");
-    free(opps);
-    netlink_ch_free(&ch);
-    return 0;
-}
-
 static int run_trace(int argc, char **argv)
 {
     const char *csv_path;
-    int hard_slot;
     double tau_b;
     double p_b;
     double p_g;
@@ -320,14 +244,13 @@ static int run_trace(int argc, char **argv)
     uint64_t i;
 
     csv_path = argv[2];
-    hard_slot = atoi(argv[3]);
-    tau_b = atof(argv[4]);
-    p_b = atof(argv[5]);
-    p_g = atof(argv[6]);
-    rate_mbps = atof(argv[7]);
-    dur_s = atof(argv[8]);
-    out_bin = (argc >= 10 && strcmp(argv[9], "-") != 0) ? argv[9] : NULL;
-    ack_mult = (argc >= 11) ? atoi(argv[10]) : 1;
+    tau_b = atof(argv[3]);
+    p_b = atof(argv[4]);
+    p_g = atof(argv[5]);
+    rate_mbps = atof(argv[6]);
+    dur_s = atof(argv[7]);
+    out_bin = (argc >= 9 && strcmp(argv[8], "-") != 0) ? argv[8] : NULL;
+    ack_mult = (argc >= 10) ? atoi(argv[9]) : 1;
 
     if (sim_trace_load(&tr, csv_path) != 0) {
         fprintf(stderr, "Failed to load trace: %s\n", csv_path);
@@ -336,13 +259,11 @@ static int run_trace(int argc, char **argv)
 
     netlink_ch_init(&ch[0], 0, ms_to_ns_u64(90.0), NETLINK_DEFAULT_SEED);
     netlink_ch_init(&ch[1], 1, ms_to_ns_u64(90.0), NETLINK_DEFAULT_SEED);
-    ch[0].hard_slot_legacy = hard_slot;
-    ch[1].hard_slot_legacy = hard_slot;
     ch[0].enforce_flow_fifo = 1;
     ch[1].enforce_flow_fifo = 1;
     netlink_ch_set_trace(&ch[0], &tr);
     netlink_ch_set_trace(&ch[1], &tr);
-    if (!hard_slot && tau_b > 0.0)
+    if (tau_b > 0.0)
         netlink_ch_set_ge(&ch[0], tau_b, p_b, p_g);
 
     fp = out_bin ? fopen(out_bin, "wb") : NULL;
@@ -654,7 +575,7 @@ static int run_bwstep(char **argv)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Usage: netsim_probe synth|fifo|policer|mahimahi|trace|jitter|bwstep ...\n");
+        fprintf(stderr, "Usage: netsim_probe synth|fifo|policer|trace|jitter|bwstep ...\n");
         return 1;
     }
     if (strcmp(argv[1], "synth") == 0 && argc >= 9)
@@ -663,9 +584,7 @@ int main(int argc, char **argv)
         return run_fifo(argv);
     if (strcmp(argv[1], "policer") == 0 && argc >= 6)
         return run_policer(argv);
-    if (strcmp(argv[1], "mahimahi") == 0 && argc >= 5)
-        return run_mahimahi(argv);
-    if (strcmp(argv[1], "trace") == 0 && argc >= 9)
+    if (strcmp(argv[1], "trace") == 0 && argc >= 8)
         return run_trace(argc, argv);
     if (strcmp(argv[1], "jitter") == 0 && argc >= 7)
         return run_jitter(argv);

@@ -591,6 +591,7 @@ struct Lab {
     double sine_alpha = 0.0;
     double sine_period_s = 0.0;
     uint32_t sine_step_ms = 50;
+    uint64_t last_sample_us = 0;
 
     void StartFlow(unsigned i)
     {
@@ -664,6 +665,7 @@ struct Lab {
     void Sample()
     {
         uint64_t now = lab_now_us();
+        last_sample_us = now;
         double dt_s = static_cast<double>(sample_ms) / 1000.0;
         for (auto &f : flows) {
             if (now > g_steady_start_us && f.started) {
@@ -1083,7 +1085,9 @@ int main(int argc, char **argv)
 
     if (lab_now_us() != static_cast<uint64_t>(duration_s) * 1000000ULL)
         throw std::runtime_error("incomplete simulation");
-    if (duration_s * 1000ULL % lab.sample_ms == 0) lab.Sample();
+    if (lab.last_sample_us < static_cast<uint64_t>(duration_s) * 1000000ULL &&
+        duration_s * 1000ULL % lab.sample_ms == 0)
+        lab.Sample();
     for (const auto &f : lab.flows) {
         if (!f.started || f.done || f.received >= f.target_bytes)
             throw std::runtime_error("long flow did not cover measurement interval");

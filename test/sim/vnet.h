@@ -4,7 +4,6 @@
 #include "netlink.h"
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 
 struct transfer;
 
@@ -21,22 +20,6 @@ enum {
     VNET_INPUT_RETURNED = 2,
 };
 
-enum {
-    VNET_REC_TX   = 1,
-    VNET_REC_DROP = 2,
-    VNET_REC_RX   = 3,
-};
-
-struct vnet_rec_hdr {
-    uint64_t time_ns;
-    uint32_t fid;
-    uint16_t len;
-    uint8_t dir;
-    uint8_t kind;
-    uint8_t reason;
-    uint8_t pad[3];
-};
-
 struct vnet_endpoint {
     unsigned direction;
     uint32_t fid;
@@ -49,8 +32,6 @@ struct netlink_ch *vnet_channel(unsigned direction);
 void vnet_observe(vnet_observer callback);
 void vnet_on_qdelay(vnet_qdelay_fn callback);
 void vnet_filter(vnet_filter_fn callback);
-void vnet_record(FILE *fp);
-int vnet_replay_open(FILE *fp);
 
 void vnet_attach_with(struct transfer *a, struct transfer *b, vnet_transfer_fn fn);
 void vnet_attach_flow_with(int fd, struct transfer *t, vnet_transfer_fn fn);

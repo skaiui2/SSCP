@@ -1,6 +1,9 @@
 #include "sscp.h"
 #include "vnet.h"
 #include "rbtree.h"
+#ifndef SSCP_MTU
+#define SSCP_MTU MTU
+#endif
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -11,7 +14,6 @@
 
 #define VNET_MAX_FDS     4096
 #define VNET_NS_PER_TICK (1000000ULL / (uint64_t)SSCP_TICK_SCALE)
-#define VNET_REC_MAGIC   0x564E4556U
 
 struct vnet_pkt {
     struct rb_node rb;
@@ -35,13 +37,6 @@ struct vnet_state {
     vnet_observer observer;
     vnet_qdelay_fn qdelay_cb;
     vnet_filter_fn filter;
-    FILE *rec_fp;
-    FILE *rep_fp;
-    struct vnet_rec_hdr rep_hdr;
-    uint8_t *rep_buf;
-    int rep_has_next;
-    int rep_err;
-    int replaying;
 };
 
 static struct vnet_state g_vnet;
@@ -80,27 +75,6 @@ static void tree_clear(struct rb_root *root)
     }
 }
 
-static void rec_write(uint64_t time_ns, unsigned dir, uint32_t fid,
-                      uint8_t kind, uint8_t reason,
-                      const void *buf, size_t len)
-{
-    struct vnet_rec_hdr h;
-
-    if (!g_vnet.rec_fp)
-        return;
-    h = (struct vnet_rec_hdr) {
-        .time_ns = time_ns,
-        .fid = fid,
-        .len = (uint16_t)len,
-        .dir = (uint8_t)dir,
-        .kind = kind,
-        .reason = reason,
-    };
-    fwrite(&h, sizeof(h), 1, g_vnet.rec_fp);
-    if (kind == VNET_REC_RX && len > 0)
-        fwrite(buf, 1, len, g_vnet.rec_fp);
-}
-
 uint64_t sscp_now_time(void)
 {
     return g_vnet.clock_tick;
@@ -124,17 +98,6 @@ void vnet_on_qdelay(vnet_qdelay_fn callback)
 void vnet_filter(vnet_filter_fn callback)
 {
     g_vnet.filter = callback;
-}
-
-void vnet_record(FILE *fp)
-{
-    uint32_t magic;
-
-    g_vnet.rec_fp = fp;
-    if (fp) {
-        magic = VNET_REC_MAGIC;
-        fwrite(&magic, sizeof(magic), 1, fp);
-    }
 }
 
 void vnet_attach_with(struct transfer *a, struct transfer *b, vnet_transfer_fn fn)
@@ -268,13 +231,6 @@ void vnet_free(void)
     g_vnet.observer = NULL;
     g_vnet.qdelay_cb = NULL;
     g_vnet.filter = NULL;
-    g_vnet.rec_fp = NULL;
-    free(g_vnet.rep_buf);
-    g_vnet.rep_buf = NULL;
-    g_vnet.rep_fp = NULL;
-    g_vnet.rep_has_next = 0;
-    g_vnet.rep_err = 0;
-    g_vnet.replaying = 0;
 }
 
 void vnet_init(uint32_t delay_ms, uint32_t mbps, uint32_t loss_ppm, uint32_t seed)
@@ -329,15 +285,11 @@ int vnet_send(void *user, const void *buf, size_t len)
     vnet_packets++;
     if (g_vnet.observer)
         g_vnet.observer(ep->direction & 1U, VNET_SEND, buf, len, g_vnet.clock_tick);
-    if (g_vnet.replaying)
-        return (int)len;
-    rec_write(now_ns, ep->direction & 1U, ep->fid, VNET_REC_TX, 0U, buf, len);
 
     if (g_vnet.filter) {
         extra_us = g_vnet.filter(ep->direction & 1U, buf, len, now_ns / 1000ULL);
         if (extra_us < 0) {
             vnet_dropped++;
-            rec_write(now_ns, ep->direction & 1U, ep->fid, VNET_REC_DROP, NETLINK_DROP_BLK, NULL, 0U);
             return (int)len;
         }
     }
@@ -352,7 +304,6 @@ int vnet_send(void *user, const void *buf, size_t len)
             if ((ep->direction & 1U) == 0U)
                 vnet_fwd_queue_dropped_bytes += (uint64_t)len;
         }
-        rec_write(now_ns, ep->direction & 1U, ep->fid, VNET_REC_DROP, (uint8_t)rc, NULL, 0U);
         return (int)len;
     }
     if (g_vnet.qdelay_cb)
@@ -413,121 +364,11 @@ static struct vnet_pkt *pop_arrived(struct vnet_dir *ch, uint64_t now_ns)
     return pkt;
 }
 
-static void replay_prefetch(void)
-{
-    struct vnet_rec_hdr h;
-    uint8_t *buf;
-    size_t n;
-
-    g_vnet.rep_has_next = 0;
-    if (!g_vnet.rep_fp)
-        return;
-    for (;;) {
-        n = fread(&h, 1, sizeof(h), g_vnet.rep_fp);
-        if (n == 0U) {
-            if (ferror(g_vnet.rep_fp))
-                g_vnet.rep_err = 1;
-            return;
-        }
-        if (n != sizeof(h)) {
-            g_vnet.rep_err = 1;
-            return;
-        }
-        if (h.dir > 1U || h.kind < VNET_REC_TX || h.kind > VNET_REC_RX) {
-            g_vnet.rep_err = 1;
-            return;
-        }
-        if (h.kind != VNET_REC_RX)
-            continue;
-        if (h.len > SSCP_MTU) {
-            g_vnet.rep_err = 1;
-            return;
-        }
-        buf = (uint8_t *)malloc(h.len ? h.len : 1U);
-        if (!buf) {
-            g_vnet.rep_err = 1;
-            return;
-        }
-        if (h.len > 0 && fread(buf, 1, h.len, g_vnet.rep_fp) != h.len) {
-            free(buf);
-            g_vnet.rep_err = 1;
-            return;
-        }
-        g_vnet.rep_hdr = h;
-        g_vnet.rep_buf = buf;
-        g_vnet.rep_has_next = 1;
-        return;
-    }
-}
-
-int vnet_replay_open(FILE *fp)
-{
-    uint32_t magic;
-
-    if (!fp)
-        return -1;
-    if (fread(&magic, sizeof(magic), 1, fp) != 1 || magic != VNET_REC_MAGIC)
-        return -1;
-    free(g_vnet.rep_buf);
-    g_vnet.rep_buf = NULL;
-    g_vnet.rep_fp = fp;
-    g_vnet.rep_has_next = 0;
-    g_vnet.rep_err = 0;
-    g_vnet.replaying = 1;
-    replay_prefetch();
-    return g_vnet.rep_err ? -1 : 0;
-}
-
-static int step_replay_to(uint64_t target_tick)
-{
-    uint64_t next;
-    uint64_t now_ns;
-
-    if (g_vnet.rep_err)
-        return -1;
-    next = target_tick;
-    if (g_vnet.rep_has_next) {
-        uint64_t rx_tick;
-
-        rx_tick = (g_vnet.rep_hdr.time_ns + VNET_NS_PER_TICK - 1ULL) / VNET_NS_PER_TICK;
-        if (rx_tick < next)
-            next = rx_tick;
-    }
-    if (next <= g_vnet.clock_tick)
-        next = g_vnet.clock_tick + 1ULL;
-
-    g_vnet.clock_tick = next;
-    now_ns = next * VNET_NS_PER_TICK;
-
-    while (g_vnet.rep_has_next && g_vnet.rep_hdr.time_ns <= now_ns) {
-        unsigned dir;
-        size_t len;
-        uint8_t *buf;
-        int result;
-
-        dir = g_vnet.rep_hdr.dir & 1U;
-        len = g_vnet.rep_hdr.len;
-        buf = g_vnet.rep_buf;
-        g_vnet.rep_buf = NULL;
-        replay_prefetch();
-        result = dispatch_buf(dir, buf, len);
-        free(buf);
-        if (result < 0 || g_vnet.rep_err)
-            return -1;
-    }
-
-    sscp_timer_process();
-    return 0;
-}
-
 int vnet_step_to(uint64_t target_tick)
 {
     uint64_t next;
     uint64_t now_ns;
     unsigned d;
-
-    if (g_vnet.replaying)
-        return step_replay_to(target_tick);
 
     next = target_tick;
     for (d = 0; d < 2U; ++d) {
@@ -555,7 +396,6 @@ int vnet_step_to(uint64_t target_tick)
         while ((pkt = pop_arrived(&g_vnet.ch[d], now_ns)) != NULL) {
             int result;
 
-            rec_write(now_ns, d, pkt->fid, VNET_REC_RX, 0U, pkt->data, pkt->len);
             result = dispatch_buf(d, pkt->data, pkt->len);
             free(pkt);
             if (result < 0)

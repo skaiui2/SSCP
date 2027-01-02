@@ -221,7 +221,7 @@ def shard_cases(cases: list[dict[str, Any]], shard_index: int, shard_count: int)
 if __name__ == "__main__":
     import argparse
 
-    ap = argparse.ArgumentParser(description="Inspect SSCP-SWEEP-v1 expanded profiles.")
+    ap = argparse.ArgumentParser(description="Inspect SSCP-SWEEP-v2 expanded profiles.")
     ap.add_argument("--spec", type=Path, default=SPEC_PATH)
     ap.add_argument("--profile", default="ns3_quick")
     ap.add_argument("--backend", choices=("ns3", "virtual"), default="ns3")

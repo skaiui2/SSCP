@@ -12,7 +12,6 @@ struct sim_trace_slot {
     double p_up;
     uint8_t blk_dn;
     uint8_t blk_up;
-    uint8_t legacy_lost;
 };
 
 struct sim_trace {
@@ -23,7 +22,6 @@ struct sim_trace {
     double tau_b_ms;
     double p_b;
     double p_g;
-    int is_v2;
 };
 
 int sim_trace_load(struct sim_trace *tr, const char *path);

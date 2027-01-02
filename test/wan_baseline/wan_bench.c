@@ -2,7 +2,7 @@
  * wan_bench.c — Real-WAN Trace & Torture Benchmark Harness on unified test/sim/vnet
  *
  * Modes:
- *   single    <trace_csv> <dur_s> <cap_mbps> <cc:prob|cubic|aimd> [--hard-slot]
+ *   single    <trace_csv> <dur_s> <cap_mbps> <cc:prob|cubic|aimd>
  *   policer   <nflows> <dur_s> <cap_mbps> <rtt_ms> <burst_kb> <cc>
  *   shallow   <nflows> <dur_s> <cap_mbps> <rtt_ms> <maxq_ms> <cc>
  *   mixed     <trace_csv> <dur_s> <cap_mbps> <cc>
@@ -24,7 +24,6 @@
 #include "sscp.h"
 #include "vnet.h"
 
-#define SSCP_CORE_INCLUDED
 #include "sscp.c"
 
 #define WAN_WIRE_OVERHEAD 42U
@@ -195,6 +194,12 @@ static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, int staggere
     sample_step = 10ULL * tpm;
     next_sample = m_after;
     qs = (double *)malloc((size_t)(dur_s * 100.0 + 32.0) * sizeof(*qs));
+    if (!qs) {
+#ifndef SSCP_LEGACY_CORE
+        sscp_deinit();
+#endif
+        return 1;
+    }
     nq = 0U;
     t = 0ULL;
 
@@ -272,6 +277,9 @@ static int run_nflows(int nflows, double dur_s, enum sscp_cc_id cc, int staggere
            mbps, q50, q95, wire, jain, (nflows > 1 ? min_r : mbps),
            (unsigned long long)ch0->q_drops,
            (unsigned long long)(ch0->fifo_clamped + ch1->fifo_clamped));
+#ifndef SSCP_LEGACY_CORE
+    sscp_deinit();
+#endif
     return 0;
 }
 
@@ -368,6 +376,12 @@ static int run_mixed(double dur_s, enum sscp_cc_id cc)
     sample_step = 10ULL * tpm;
     next_sample = m_after;
     qs = (double *)malloc((size_t)(dur_s * 100.0 + 32.0) * sizeof(*qs));
+    if (!qs) {
+#ifndef SSCP_LEGACY_CORE
+        sscp_deinit();
+#endif
+        return 1;
+    }
     nq = 0U;
     t = 0ULL;
 
@@ -496,10 +510,13 @@ static int run_mixed(double dur_s, enum sscp_cc_id cc)
 
     printf("MIXED long_mbps=%.2f long_jain=%.4f min_long_mbps=%.2f short_comp=%d/%d fct_p50_ms=%.0f fct_p95_ms=%.0f q95_ms=%.2f\n",
            s1, jain, min_l, nf, WAN_MIX_SHORT, p50, p95, q95);
+#ifndef SSCP_LEGACY_CORE
+    sscp_deinit();
+#endif
     return 0;
 }
 
-static void setup_wan_base(double rtt_ms, const struct sim_trace *tr, int hard_slot)
+static void setup_wan_base(double rtt_ms, const struct sim_trace *tr)
 {
     struct netlink_ch *ch0;
     struct netlink_ch *ch1;
@@ -515,8 +532,6 @@ static void setup_wan_base(double rtt_ms, const struct sim_trace *tr, int hard_s
     ch1->wire_overhead = WAN_WIRE_OVERHEAD;
     ch0->enforce_flow_fifo = 1;
     ch1->enforce_flow_fifo = 1;
-    ch0->hard_slot_legacy = hard_slot;
-    ch1->hard_slot_legacy = hard_slot;
     netlink_ch_reseed(ch0, NETLINK_DEFAULT_SEED);
     netlink_ch_reseed(ch1, NETLINK_DEFAULT_SEED);
     if (tr) {
@@ -541,23 +556,20 @@ int main(int argc, char **argv)
     rc = 0;
 
     if (strcmp(argv[1], "single") == 0 && argc >= 6) {
-        int hard_slot;
-
-        hard_slot = (argc >= 7 && strcmp(argv[6], "--hard-slot") == 0) ? 1 : 0;
         if (sim_trace_load(&tr, argv[2]) != 0) {
             fprintf(stderr, "trace load err: %s\n", argv[2]);
             return 2;
         }
         has_trace = 1;
-        setup_wan_base(180.0, &tr, hard_slot);
+        setup_wan_base(180.0, &tr);
         netlink_ch_set_fifo(vnet_channel(0), atof(argv[4]), ms_to_ns_u64(250.0));
         rc = run_nflows(1, atof(argv[3]), parse_cc(argv[5]), 0);
     } else if (strcmp(argv[1], "policer") == 0 && argc >= 8) {
-        setup_wan_base(atof(argv[5]), NULL, 0);
+        setup_wan_base(atof(argv[5]), NULL);
         netlink_ch_set_policer(vnet_channel(0), atof(argv[4]), atof(argv[6]) * 1024.0);
         rc = run_nflows(atoi(argv[2]), atof(argv[3]), parse_cc(argv[7]), 0);
     } else if (strcmp(argv[1], "shallow") == 0 && argc >= 8) {
-        setup_wan_base(atof(argv[5]), NULL, 0);
+        setup_wan_base(atof(argv[5]), NULL);
         netlink_ch_set_fifo(vnet_channel(0), atof(argv[4]), ms_to_ns_u64(atof(argv[6])));
         rc = run_nflows(atoi(argv[2]), atof(argv[3]), parse_cc(argv[7]), 0);
     } else if (strcmp(argv[1], "mixed") == 0 && argc >= 6) {
@@ -566,7 +578,7 @@ int main(int argc, char **argv)
             return 2;
         }
         has_trace = 1;
-        setup_wan_base(180.0, &tr, 0);
+        setup_wan_base(180.0, &tr);
         netlink_ch_set_fifo(vnet_channel(0), atof(argv[4]), ms_to_ns_u64(250.0));
         rc = run_mixed(atof(argv[3]), parse_cc(argv[5]));
     } else if (strcmp(argv[1], "multiflow") == 0 && argc >= 7) {
@@ -575,7 +587,7 @@ int main(int argc, char **argv)
             return 2;
         }
         has_trace = 1;
-        setup_wan_base(180.0, &tr, 0);
+        setup_wan_base(180.0, &tr);
         netlink_ch_set_fifo(vnet_channel(0), atof(argv[5]), ms_to_ns_u64(250.0));
         rc = run_nflows(atoi(argv[3]), atof(argv[4]), parse_cc(argv[6]), 1);
     } else {

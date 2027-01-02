@@ -10,31 +10,21 @@
 
 在跨洲高丢包链路上，基于丢包的 TCP（AIMD/CUBIC）把随机丢包当成队列打满，吞吐直接崩溃；而跨洲链路上的各种粗暴 UDP 协议走向另一个极端——关掉拥塞控制、靠疯狂重传硬灌带宽，结果是成倍的带宽浪费与队列爆炸。
 
-## 实测与验证
+## `SSCP-PROB` 的核心优势
 
-- **作者日常实战运行**：作为作者本人在跨洲宽带与多接入无线网络上的日常可靠传输底层长期运行，稳定承载数万条真实并发流与 GB 级流量，无崩溃与内存泄漏。
-- **真实广域网语料与 CI**：持续采集远距离广域网及多接入无线真实工况（干净链路、无线抖动、上行停顿、高随机/突发丢包、缓冲膨胀、路由切换），接入 GitHub Actions 基线（[`test/wan_baseline/`](../../test/wan_baseline/README.md)），每次推送自动对比 `prob`、`cubic`、`aimd`。
-- **压力与多流测试**：在确定性虚拟网络与 Linux `netns`/`netem` 中持续覆盖 1 GiB 完整性、ASan/UBSan、零缓冲限速器、浅缓冲队列、长短流混合与最高 256 流并发。
-- **可移植性示例（单片机）**：早期原型也跑通在仅有 20 KB SRAM 的 STM32F103C8T6 上，用于可动态编程的分布式实时操作系统 [skaiui2/lttit](https://github.com/skaiui2/lttit) 的节点数据传输。
+- **高丢包、长时延跨洲与无线链路**：把外生随机/突发丢包与真实队列拥塞解耦，在基于丢包的 TCP 吞吐崩盘的高损长链路上依然保持高带宽利用率。
+- **低延迟与抗缓冲膨胀**：依托在线自归因排队时延（Form B）主动控制排队，而不像传统算法靠塞满深队列探测带宽，深缓冲下排队时延依然保持克制。
+- **低重传开销，拒绝暴力灌包**：保持完整拥塞控制与 Pacing + RACK-TLP 精准恢复，避免无拥塞控制 UDP 方案的带宽浪费与队列爆炸。
+- **限速器友好与多流公平**：通过带噪声门控的边际丢包导数 `K = (W/(1-p))·(dp/dW)` 在零缓冲限速器和浅缓冲上及时退让，并借助预算 Pacing 保持多流并发公平。
+- **免逐链路调参、零依赖可移植**：同一套默认参数覆盖局域网、无线蜂窝与跨洲广域网；纯 C 零外部依赖，既在 Linux 公网长期日常运行，早期原型亦曾运行在 STM32F103C8T6 单片机上（[skaiui2/lttit](https://github.com/skaiui2/lttit)）。
 
-### 跨太平洋实网对比实测（SSCP-PROB vs mKCP）
+## 评测与验证体系
 
-在真实跨太平洋家庭宽带至海外云主机的公网链路上（基础 RTT 约 `180 ms`），双方均采用日常默认认证/加密 UDP 配置进行满载传输对照，并通过内核级 UDP 字节统计（`iptables`）精确计量底层流量放大倍数：
+主页不再维护静态跑分数字；所有完整数据、原始曲线与回归对比均由 GitHub Actions（`.github/workflows/ci.yml`）随提交持续产出并归档，详见对应文档：
 
-![跨太平洋实网对比实测：SSCP-PROB vs mKCP](../benchmarks/wan-1gib-20270101/fig_wan_1gib_sscp_vs_mkcp.png)
-
-| 负载场景 | 协议 | 有效吞吐 (Mbps) | 耗时 (s) | Jain 公平 | 主方向 UDP 放大 | 双向底层流量 | 原始逐秒 CSV |
-|---|---|---:|---:|---:|---:|---:|---|
-| **单流上行 (100 MiB)** | **SSCP-PROB** | **36.28** | **23.1** | 1.000 | **1.14×** | **123.4 MB** (`1.18×`) | [`sscp_1f_ul_100mib.csv`](../benchmarks/wan-1gib-20270101/sscp_1f_ul_100mib.csv) |
-| **单流上行 (100 MiB)** | mKCP | 13.63 | 61.5 | 1.000 | 2.47× | 260.5 MB (`2.48×`) | [`mkcp_1f_ul_100mib.csv`](../benchmarks/wan-1gib-20270101/mkcp_1f_ul_100mib.csv) |
-| **单流下行 (100 MiB)** | **SSCP-PROB** | **42.41** | **19.8** | 1.000 | 1.49× | 168.0 MB (`1.60×`) | [`sscp_1f_dl_100mib.csv`](../benchmarks/wan-1gib-20270101/sscp_1f_dl_100mib.csv) |
-| **单流下行 (100 MiB)** | mKCP | 35.07 | 23.9 | 1.000 | **1.48×** | **157.0 MB** (`1.50×`) | [`mkcp_1f_dl_100mib.csv`](../benchmarks/wan-1gib-20270101/mkcp_1f_dl_100mib.csv) |
-| **4 流并发上行 (1 GiB)** | **SSCP-PROB** | **38.19** | **224.9** | **0.9985** | **1.13×** | **1.24 GB** (`1.16×`) | [`sscp_4f_ul_1gib.csv`](../benchmarks/wan-1gib-20270101/sscp_4f_ul_1gib.csv) |
-| **4 流并发上行 (1 GiB)** | mKCP | 17.84 | 481.4 | 0.9305 | 2.50× | 2.70 GB (`2.51×`) | [`mkcp_4f_ul_1gib.csv`](../benchmarks/wan-1gib-20270101/mkcp_4f_ul_1gib.csv) |
-| **4 流并发下行 (1 GiB)** | **SSCP-PROB** | **131.59** | **65.3** | **1.0000** | **1.52×** | **1.74 GB** (`1.62×`) | [`sscp_4f_dl_1gib.csv`](../benchmarks/wan-1gib-20270101/sscp_4f_dl_1gib.csv) |
-| **4 流并发下行 (1 GiB)** | mKCP | 101.01 | 85.0 | 0.9783 | 1.73× | 1.87 GB (`1.75×`) | [`mkcp_4f_dl_1gib.csv`](../benchmarks/wan-1gib-20270101/mkcp_4f_dl_1gib.csv) |
-
-在合计 **2 GiB**（1 GiB 上行 + 1 GiB 下行）的 4 流满载传输中，**SSCP-PROB** 完成速度快 **1.95×**（`290.2 s` vs `566.5 s`），同时节省 **34.7% 的双向底层流量**（`2.98 GB` / `1.39×` vs `4.57 GB` / `2.13×`）；4 条 256 MiB 下行流在 `0.75 s` 窗口内齐头并进完成（`64.5–65.3 s`，零卡顿，`Jain = 1.0000`）。完整汇总 CSV：[`docs/benchmarks/wan-1gib-20270101/summary.csv`](../benchmarks/wan-1gib-20270101/summary.csv)。
+- **跨协议 `ns-3.45` 与虚拟网络稳态扫参（`SSCP-SWEEP-v2`）**：覆盖全轴 `log₂` 稳态曲线、AQM/限速器、多流扩展、跨协议共存、M7 正弦 Bode 频响与 M8 阶跃响应，将 `SSCP-PROB/CUBIC/AIMD` 与 `TCP BBR/CUBIC/Reno` 等方案同台对比 — 见 [稳态评测规范](评测规范.md) 与 [测试与 CI/CD 说明](测试说明.md)。
+- **真实跨洋轨迹回放**：在实采跨太平洋家庭宽带与多接入无线轨迹库上做确定性回放，自动与历史版本做逐项对照 — 见 [`test/wan_baseline/`](../../test/wan_baseline/README.md) 与 [仿真网络模型](仿真网络模型.md)。
+- **真实系统与公网实测**：包含 Linux `netns`（`fq` / `tbf` / `netem`）与真实内核 TCP 的端到端共存验证、ASan/UBSan 与代码覆盖率检查，以及归档在 [`docs/benchmarks/`](../benchmarks/wan-1gib-20270101/summary.csv) 的公网实测记录。
 
 ## 核心特性
 

@@ -1,16 +1,7 @@
 {
   "spec_version": "SSCP-SWEEP-v2",
   "defaults": {
-    "mss_bytes": 1430,
     "queue_unit_bytes": 1500,
-    "window_cap_mib": 64,
-    "recv_limit_mib": 128,
-    "tcp_buf_mib": 64,
-    "kcp_wnd": 2048,
-    "payload_mib": 2048,
-    "tcp_min_rto_ms": 200,
-    "tcp_clock_granularity_ms": 200,
-    "tcp_data_retries": 15,
     "simulated_timeout_ms": 36000000,
     "wall_timeout_s": 1200,
     "ns3_wall_timeout_s": 7200,
@@ -18,7 +9,6 @@
   },
   "V": {
     "B_log": [10, 20, 40, 80, 160, 320],
-    "B_virt_log": [10, 20, 40, 80, 160, 320, 640, 1280],
     "d_log": [5, 7, 10, 14, 20, 28, 40, 57, 80, 113, 160],
     "d_oct": [5, 10, 20, 40, 80, 160],
     "Q_log": ["dt:0.125", "dt:0.25", "dt:0.5", "dt:1.0", "dt:2.0", "dt:4.0", "dt:8.0", "dt:16.0"],
@@ -27,7 +17,6 @@
     "L_oct": [0, 0.10, 0.20, 0.40, 0.80, 1.60, 3.20, 6.40, 12.80, 25.60],
     "L_oct_sub": [0, 0.20, 0.80, 3.20, 12.80, 25.60],
     "G_log": [0.80, 1.60, 3.20, 6.40, 12.80, 25.60],
-    "Policer": [16384, 32768, 65536, 131072],
     "F_sin": [2, 4, 8, 16, 32, 64]
   },
   "W": {
@@ -46,9 +35,7 @@
       ["sscp-prob", "tcp-bbr"],
       ["tcp-bbr", "tcp-cubic"]
     ],
-    "N_log": [1, 2, 4, 8, 16, 32, 64, 128, 256],
     "N_low": [1, 2, 4, 8, 16, 32],
-    "H": [[10, 30], [10, 80], [5, 100]],
     "S": [1, 7, 42]
   },
   "profiles": {

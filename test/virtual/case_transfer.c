@@ -332,10 +332,6 @@ int main(int argc, char **argv)
     uint32_t policer_burst = 0, blackout_start_ms = 0, blackout_ms = 0;
     const char *trace_dir = NULL;
     const char *series_csv_path = NULL;
-    const char *record_path = NULL;
-    const char *replay_path = NULL;
-    FILE *rec_fp = NULL;
-    FILE *rep_fp = NULL;
     FILE *series_fp = NULL;
     int cc = SSCP_CC_AIMD;
     int cc_list_len = 0;
@@ -363,14 +359,6 @@ int main(int argc, char **argv)
         }
         if (!strcmp(argv[i], "--series-csv")) {
             series_csv_path = argv[i + 1];
-            continue;
-        }
-        if (!strcmp(argv[i], "--record-events")) {
-            record_path = argv[i + 1];
-            continue;
-        }
-        if (!strcmp(argv[i], "--replay-events")) {
-            replay_path = argv[i + 1];
             continue;
         }
         if (!strcmp(argv[i], "--cc-list")) {
@@ -435,7 +423,7 @@ int main(int argc, char **argv)
         loss > 1000000 || rev_loss_ppm > 1000000 || ge_loss_ppm > 1000000 ||
         (steady_s && (!seconds || steady_s >= seconds)) ||
         (sine_period_ms && (policer_burst || bw_n > 0 || !rate || sine_alpha_pct >= 99)) ||
-        !timeout || (record_path && replay_path) ||
+        !timeout ||
         (bw_n > 0 && policer_burst) || (bw_period_ms && bw_n == 0))
         return 2;
     if (!rev_mbps_set) rev_mbps = rate;
@@ -529,15 +517,6 @@ int main(int argc, char **argv)
     }
     vnet_observe(observe);
     vnet_on_qdelay(on_qdelay);
-    if (record_path) {
-        rec_fp = fopen(record_path, "wb");
-        if (!rec_fp) return 2;
-        vnet_record(rec_fp);
-    }
-    if (replay_path) {
-        rep_fp = fopen(replay_path, "rb");
-        if (!rep_fp || vnet_replay_open(rep_fp)) return 2;
-    }
 
     if (sscp_init((size_t)flows * 4U + 16U)) return 2;
     for (f = 0; f < flows; ++f) {
@@ -867,8 +846,6 @@ int main(int argc, char **argv)
     }
     fclose(summary);
     if (series_fp) fclose(series_fp);
-    if (rec_fp) fclose(rec_fp);
-    if (rep_fp) fclose(rep_fp);
     if (g_pkt_csv) fclose(g_pkt_csv);
     if (g_state_csv) fclose(g_state_csv);
     if (g_deliv_csv) fclose(g_deliv_csv);

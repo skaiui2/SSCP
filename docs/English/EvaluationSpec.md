@@ -29,7 +29,7 @@ Congestion control is a closed-loop feedback control system. Primary benchmarks 
 |---|---|---|---|
 | **L1 Unit & Mechanism** | Data structures and protocol state-machine invariants (RTO, RACK, 16/RTT sampling, SACK, zero-window, wraparound, lifecycle; cf. `packetdrill`) | `test/lib.c`, `case_protocol.c`, `case_recovery.c`, `case_handshake.c`, `case_close.c` | Strict assertions + ASan/UBSan clean; no throughput ranking |
 | **L2 Steady-State Sweep** | Primary benchmark: 6 protocols across `(v_fwd, v_rev) × W` on a dumbbell bottleneck (RFC 5166 / 7928 / 9743) | CI: `sscp_virtual`; Cross-stack: `ns-3.45` + `sweep_spec.json` | Integrity/crash = `FAIL`; performance recorded objectively with paired regression |
-| **L3 Measured WAN Replay** | Real measured trans-Pacific WAN traces (cf. `Pantheon`) | `test/wan_baseline/` | Simulator invariants T1–T11 mandatory; side-by-side `baseline_ref` comparison |
+| **L3 Measured WAN Replay** | Real measured trans-Pacific WAN traces (cf. `Pantheon`) | `test/wan_baseline/` | Simulator invariants T1–T10 mandatory; side-by-side `baseline_ref` comparison |
 | **L4 Real OS & `netns`** | Live UDP sockets and 4-ns Linux `netns` leaf-qdisc coexistence against Linux kernel TCP (cf. `Flent` / `quic-interop-runner`) | `sscp_udp` + `test/netns/run_arena.py` | Data corruption/crash = `FAIL`; missing samples or premature peer exit = `INVALID` |
 
 ---
@@ -77,7 +77,7 @@ $$
 
 ## 3. Step-0 Physics Calibration Gate
 
-Before running `SSCP-SWEEP-v1`, the harness must pass all 5 physics checks (C1–C5):
+Before running `SSCP-SWEEP-v2`, the harness must pass all 5 physics checks (C1–C5):
 
 | Check | Fixed Link | Pass Criterion |
 |---|---|---|
@@ -207,7 +207,7 @@ $$
 
 ### 6.3 Raw-Data Curve Plots, Bode & Step Response Outputs
 
-Post-sweep analysis (`test/sweep/analyze_plot.py`) generates 7 raw-metric curve figures (PNG + SVG) and an Operating Limits table with zero composite scoring:
+Post-sweep analysis (`test/sweep/analyze_plot.py`) generates 7 raw-metric PNG curve figures and an Operating Limits table with zero composite scoring:
 
 1. **Loss Robustness (`curve_p2_loss`)**: `0%` anchor + `0.10%–25.6%` log₂ loss axis showing side-by-side raw `Util%` (`160 ms` solid + full-RTT band), `QDelay p95 (ms)`, and `OfferAmp (x)`.
 2. **Buffer Depth Sensitivity (`curve_p3_queue`)**: `0.125×–16×BDP` log₂ axis split by `0%` and `3.2%` loss for raw `Util%` and `QDelay p95 (ms)`.
@@ -229,34 +229,33 @@ CI/CD and `ns-3` share one declarative JSON schema separating `V` and `W` axes a
 {
   "spec_version": "SSCP-SWEEP-v2",
   "defaults": {
-    "mss_bytes": 1430,
-    "window_cap_mib": 64,
-    "recv_limit_mib": 128,
-    "tcp_min_rto_ms": 200,
-    "tcp_clock_granularity_ms": 200,
-    "tcp_data_retries": 15,
+    "queue_unit_bytes": 1500,
+    "simulated_timeout_ms": 36000000,
     "wall_timeout_s": 1200,
+    "ns3_wall_timeout_s": 7200,
     "dedup_zero_loss_seed": true
   },
   "V": {
-    "B": [10, 50, 100, 200],
-    "d": [5, 25, 50, 90, 150],
-    "Q": ["dt:0.1", "dt:0.2", "dt:0.5", "dt:1.0", "dt:2.0", "dt:4.0", "dt:8.0", "dt:16.0", "fqcodel:4.0", "pie:4.0"],
-    "L": [0, 0.1, 0.5, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 18, 20],
-    "Policer": [0, 16384, 32768, 65536, 131072],
-    "F_sin": [0, 2, 4, 8, 16, 32, 64]
+    "B_log": [10, 20, 40, 80, 160, 320],
+    "d_log": [5, 7, 10, 14, 20, 28, 40, 57, 80, 113, 160],
+    "Q_log": ["dt:0.125", "dt:0.25", "dt:0.5", "dt:1.0", "dt:2.0", "dt:4.0", "dt:8.0", "dt:16.0"],
+    "L_log": [0, 0.1, 0.14, 0.2, 0.28, 0.4, 0.57, 0.8, 1.13, 1.6, 2.26, 3.2, 4.53, 6.4, 9.05, 12.8, 18.1, 25.6],
+    "G_log": [0.8, 1.6, 3.2, 6.4, 12.8, 25.6],
+    "F_sin": [2, 4, 8, 16, 32, 64]
   },
   "W": {
     "P": ["sscp-prob", "sscp-cubic", "sscp-aimd", "tcp-bbr", "tcp-cubic", "tcp-reno"],
-    "N": [1, 2, 4, 8, 16, 32, 64, 128, 256],
+    "P_intercont": ["sscp-prob", "sscp-cubic", "sscp-aimd", "tcp-bbr", "tcp-cubic", "tcp-reno", "kcp-nocc"],
     "S": [1, 7, 42]
   },
   "profiles": {
     "calibration": [],
     "quick": [],
-    "full": [
-      { "matrix": "M1a", "product": ["W.P", "V.B", "V.d"], "L": [0, 2, 10] },
-      { "matrix": "M1b", "product": ["W.P", "V.L"], "d": [5, 25, 90] }
+    "scenarios": [],
+    "ns3_quick": [],
+    "ns3_full": [
+      { "matrix": "P1", "scenario": "p1-bw-rtt", "protocols": "@W.P", "mbps": "@V.B_log", "delay_ms": "@V.d_oct", "loss_pct": [0, 3.2] },
+      { "matrix": "P2", "scenario": "p2-loss-rtt", "protocols": "@W.P_intercont", "delay_ms": "@V.d_log", "loss_pct": "@V.L_log" }
     ]
   }
 }
@@ -274,8 +273,8 @@ CI/CD and `ns-3` share one declarative JSON schema separating `V` and `W` axes a
 
 - Performance changes are recorded objectively and never trigger correctness failures.
 - Version/protocol deltas pair strictly by `(matrix, v_fwd, v_rev, W, seed)`; missing or timed-out cases are listed separately rather than subtracting medians across mismatched subsets.
-- Every archive includes `manifest.json` (`spec_version`, `sscp_git_sha`, `parent_sha`, `binary_sha256`, toolchain versions), `results.jsonl` (resumable cache), `summary.csv`, `report.md` (M1–M7 tables + paired diffs + limit tables), radar & Bode plots, and `repro_command` + logs for any non-PASS case.
-- Any modification to `SSCP-SWEEP-v1` axes, windows, or metric formulas must bump `spec_version` (e.g., `SSCP-SWEEP-v2`).
+- Every archive includes `manifest.json` (`spec_version`, `commit`, `parent_sha`, baselines, job status), `results.jsonl`, `summary.csv` / `sweep.csv`, `report.md` (P1–P4 & M1b–M8 tables + paired diffs + raw operating-limit tables), raw-data PNG curve / Bode / Step plots, and `repro_command` + logs for any non-PASS case.
+- Any modification to `SSCP-SWEEP-v2` axes, windows, or metric formulas must bump `spec_version`.
 
 ---
 
@@ -283,12 +282,12 @@ CI/CD and `ns-3` share one declarative JSON schema separating `V` and `W` axes a
 
 | Part 1 Specification | CI Virtual (`sscp_virtual`) | `ns-3.45` Cross-Protocol Lab | WAN Replay (`wan_baseline`) | Linux `netns` (`run_arena.py`) |
 |---|---|---|---|---|
-| **Protocol Set `W.P`** | `sscp-prob/cubic/aimd` | All 6 protocols | `sscp-prob/cubic/aimd` | All 6 protocols |
-| **L1 / Calibration** | 52 CTests + T1–T11 probes | C1–C5 physics gate | T1–T11 probes | `preflight()` + ping/ARP |
-| **M1 Scale & Loss** | `W.P × V.d × V.L` virtual sweep | Full `M1a` + `M1b` (`0%–20%` i.i.d. & GE) | 33 real trans-Pacific traces (L3) | LAN / WAN / R01 / R14 / R08 / R44 / R40 |
-| **M2 Buffer & AQM × Loss** | DropTail (AQM not yet implemented) | `0.1×–16×BDP` DropTail + lossy FQ-CoDel / PIE | S1 shallow / R25 deep | S1 shallow / R25 deep |
-| **M3 Multi-Flow Jitter & Policer** | Multi-flow jitter/reorder + Policer | `1..64F` stationary jitter/reorder + Policer | Measured wireless jitter + P1 | R14 jitter + P1 Policer |
-| **M4 Concurrency Scaling** | `1..256` flows (FIFO / Policer) | `1..256` flows (`0%–20%`) + 4F/16F staggered | 16-flow benchmark | `1..8` live flows |
-| **M5 Coexistence** | Intra-SSCP mixed CC | All 5 50/50 cross-stack pairs (`0%–20%`) | Same-CC reference | Live `prob vs cubic/bbr`, `sscp-cubic vs tcp-cubic` |
-| **M6 Hetero-RTT × Loss & Reverse** | Independent `v_rev`; homo-RTT | `H × L(0–20%)` + independent `v_rev` | Independent measured traces | Bidirectional TBF/netem |
-| **M7 Bode Frequency Sweep** | Piecewise `--bw-schedule` / `sine_probe` | Continuous sinusoidal `B(t)` (6-protocol Bode) | — | — |
+| **Protocol Set `W.P`** | `sscp-prob/cubic/aimd` | All 6 core + `kcp-nocc` | `sscp-prob/cubic/aimd` | All 6 core protocols |
+| **L1 / Calibration** | 51 CTests + T1–T10 probes | C1–C5 physics gate | T1–T10 probes | `preflight()` + ping/ARP |
+| **P1–P2 / M1b Scale & Loss** | `P1` up to `1.28 Gbps`, `P2` + `M1b` (`0–25.6%`) | Full `P1`, `P2`, `M1b` (`0–25.6%` i.i.d. & GE) | 48 real trans-Pacific traces (28 normal + 20 extreme) | LAN / WAN / R01 / R14 / R08 / R44 / R40 |
+| **P3 / M2 Buffer & AQM** | `0.125×–16×BDP` DropTail | `0.125×–16×BDP` DropTail + lossy FQ-CoDel / PIE | S1 shallow / R25 deep | S1 shallow / R25 deep |
+| **M3 Jitter & Policer** | Multi-flow jitter/reorder + Policer | `1..16F` stationary jitter/reorder + Policer | Measured wireless jitter + P1/P2 | R14 jitter + P1/P2 Policer |
+| **P4 Concurrency Scaling** | `1..1024` flows (FIFO) | `1..256` flows (`0–12.8%`) | 16-flow benchmark (`M2_16f`) | `1..8` live flows |
+| **M5 Coexistence** | Intra-SSCP mixed CC (`ctest`) | All 50/50 cross-stack pairs (`0–12.8%`, incl. `kcp-nocc`) | Same-CC reference | Live `prob vs cubic/bbr`, `sscp-cubic vs tcp-cubic` |
+| **M6 Hetero-RTT & Reverse** | Independent `v_rev`; homo-RTT | `H × L(0–12.8%)` + independent `v_rev` | Independent measured traces | Bidirectional TBF/netem |
+| **M7 Bode & M8 Step** | Continuous sinusoidal `B(t)` + `--bw-schedule` | Continuous sinusoidal `B(t)` + step/stagger (6 protocols) | — | — |

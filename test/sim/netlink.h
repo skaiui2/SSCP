@@ -11,7 +11,6 @@ enum netlink_bn_mode {
     NETLINK_BN_NONE     = 0,
     NETLINK_BN_FIFO     = 1,
     NETLINK_BN_POLICER  = 2,
-    NETLINK_BN_MAHIMAHI = 3,
 };
 
 enum netlink_jitter_mode {
@@ -53,7 +52,6 @@ struct netlink_ch {
     struct netlink_ge ge;
 
     const struct sim_trace *trace;
-    int hard_slot_legacy;
     size_t trace_cursor;
 
     uint64_t base_prop_ns;
@@ -85,12 +83,6 @@ struct netlink_ch {
     double tb_tokens_bytes;
     uint64_t tb_last_ns;
 
-    uint64_t *mm_opps_ns;
-    size_t mm_n;
-    size_t mm_idx;
-    uint64_t mm_period_ns;
-    uint64_t mm_wraps;
-
     int enforce_flow_fifo;
     uint64_t *flow_last_deliv_ns;
     uint32_t flow_cap;
@@ -118,8 +110,6 @@ int netlink_ch_set_bw_schedule(struct netlink_ch *c, const struct netlink_bw_seg
                                size_t n, uint64_t period_ns);
 int netlink_ch_set_sine(struct netlink_ch *c, double base_mbps, double alpha,
                         uint64_t period_ns);
-int netlink_ch_set_mahimahi(struct netlink_ch *c, const uint64_t *opps_ns,
-                            size_t n, uint64_t period_ns, uint64_t max_q_ns);
 
 int netlink_step(struct netlink_ch *c, uint64_t now_ns, uint32_t fid,
                  size_t payload_len, uint64_t extra_ns,

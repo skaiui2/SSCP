@@ -116,6 +116,7 @@ def build_bench(out_dir: Path, tick_scale: int, sscp_dir: Path = REPO) -> Path:
     ext = '.exe' if platform.system() == 'Windows' else ''
     exe = out_dir / f'wan_bench{ext}'
     sim_dir = REPO / 'test' / 'sim'
+    sscp_hdr = (sscp_dir / 'sscp.h').read_text(encoding='utf-8', errors='ignore')
     cmd = [
         cc, '-std=gnu99', '-O3', '-DNDEBUG',
         f'-I{sscp_dir}', f'-I{sscp_dir / "lib" / "include"}', f'-I{sim_dir}',
@@ -123,6 +124,11 @@ def build_bench(out_dir: Path, tick_scale: int, sscp_dir: Path = REPO) -> Path:
         '-DSSCP_MTU=1280', '-DSSCP_CWND_WIN_MAX=67108864U', '-DSSCP_RECV_LIMIT=134217728U',
         '-DSSCP_SEND_WIN_INIT=SSCP_RECV_LIMIT', '-DSSCP_RECV_WIN_INIT=SSCP_RECV_LIMIT',
     ]
+    if 'SSCP_MTU' not in sscp_hdr:
+        cmd += [
+            '-DSSCP_LEGACY_CORE=1', '-DMTU=1280', '-DCWND_WIN_MAX=67108864U',
+            '-DSEND_WIN_INIT=134217728U', '-DRECV_WIN_INIT=134217728U',
+        ]
     if platform.system() == 'Windows':
         cmd.append(f'-I{REPO / "test" / "virtual" / "compat"}')
     cmd += [

@@ -1,6 +1,5 @@
 import argparse
 import hashlib
-import sys
 import json
 import re
 import subprocess
@@ -12,14 +11,13 @@ parser.add_argument("executable", type=Path)
 parser.add_argument("--bytes", type=int, default=1073741824)
 parser.add_argument("--out", type=Path, default=Path("udp-results"))
 parser.add_argument("--timeout", type=int, default=600)
-parser.add_argument("--mode", choices=["aimd", "prob", "cubic", "pacing", "prob-prob", "prob-aimd"], default="aimd")
+parser.add_argument("--mode", choices=["aimd", "prob", "cubic", "prob-prob", "prob-aimd"], default="aimd")
 parser.add_argument("--seconds", type=int, default=3)
 parser.add_argument("--backend", choices=["udp", "virtual"], default="udp")
 parser.add_argument("--file", type=Path)
 parser.add_argument("--file-test", action="store_true")
 parser.add_argument("--netns", action="store_true")
 parser.add_argument("--peer")
-parser.add_argument("--no-plot", action="store_true")
 parser.add_argument("--mbps", type=int, default=100)
 parser.add_argument("--send-backlog-bytes", type=int)
 parser.add_argument("--delay-ms", type=int, default=10)
@@ -27,7 +25,7 @@ parser.add_argument("--loss-ppm", type=int, default=0)
 parser.add_argument("--seed", type=int, default=1)
 args = parser.parse_args()
 if args.bytes < 1 or args.seconds < 1: parser.error("Bytes and seconds must be positive")
-if args.backend == "virtual" and args.mode not in ("aimd", "prob", "cubic", "pacing"): parser.error("Virtual transfer requires a single flow")
+if args.backend == "virtual" and args.mode not in ("aimd", "prob", "cubic"): parser.error("Virtual transfer requires a single flow")
 if args.send_backlog_bytes is not None and args.backend != "virtual": parser.error("Backlog option requires virtual transfer")
 args.out = args.out.resolve()
 if args.file: args.file = args.file.resolve()

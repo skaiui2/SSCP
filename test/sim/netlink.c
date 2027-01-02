@@ -358,41 +358,6 @@ static int apply_policer(struct netlink_ch *c, uint64_t now_ns, uint64_t wire_by
     return NETLINK_PASS;
 }
 
-static int apply_mahimahi(struct netlink_ch *c, uint64_t now_ns,
-                          uint64_t *out_fin_ns, uint64_t *out_q_ns)
-{
-    uint64_t opp_ns;
-
-    if (c->mm_n == 0U || c->mm_period_ns == 0ULL) {
-        *out_fin_ns = now_ns;
-        *out_q_ns = 0ULL;
-        return NETLINK_PASS;
-    }
-
-    opp_ns = c->mm_opps_ns[c->mm_idx] + c->mm_wraps * c->mm_period_ns;
-    while (opp_ns < now_ns) {
-        c->mm_idx++;
-        if (c->mm_idx >= c->mm_n) {
-            c->mm_idx = 0U;
-            c->mm_wraps++;
-        }
-        opp_ns = c->mm_opps_ns[c->mm_idx] + c->mm_wraps * c->mm_period_ns;
-    }
-    if (c->max_q_ns > 0ULL && (opp_ns - now_ns) > c->max_q_ns) {
-        c->q_drops++;
-        return NETLINK_DROP_QUEUE;
-    }
-
-    c->mm_idx++;
-    if (c->mm_idx >= c->mm_n) {
-        c->mm_idx = 0U;
-        c->mm_wraps++;
-    }
-    *out_fin_ns = opp_ns;
-    *out_q_ns = opp_ns - now_ns;
-    return NETLINK_PASS;
-}
-
 static int clamp_flow_fifo(struct netlink_ch *c, uint32_t fid, uint64_t *deliv_ns)
 {
     uint32_t new_cap;
@@ -448,7 +413,6 @@ void netlink_ch_free(struct netlink_ch *c)
 {
     free(c->pkt_fin_ring);
     free(c->bw_segs);
-    free(c->mm_opps_ns);
     free(c->flow_last_deliv_ns);
     memset(c, 0, sizeof(*c));
 }
@@ -457,7 +421,7 @@ void netlink_ch_set_trace(struct netlink_ch *c, const struct sim_trace *tr)
 {
     c->trace = tr;
     c->trace_cursor = 0U;
-    if (!tr || !tr->is_v2)
+    if (!tr)
         return;
     netlink_ch_reseed(c, tr->seed);
     if (c->dir == 0 && tr->tau_b_ms > 0.0)
@@ -589,26 +553,6 @@ int netlink_ch_set_sine(struct netlink_ch *c, double base_mbps, double alpha,
     return netlink_ch_set_bw_schedule(c, segs, 64U, period_ns);
 }
 
-int netlink_ch_set_mahimahi(struct netlink_ch *c, const uint64_t *opps_ns,
-                            size_t n, uint64_t period_ns, uint64_t max_q_ns)
-{
-    if (n == 0U || period_ns == 0ULL)
-        return -1;
-
-    free(c->mm_opps_ns);
-    c->mm_opps_ns = (uint64_t *)malloc(n * sizeof(*c->mm_opps_ns));
-    if (!c->mm_opps_ns)
-        return -1;
-    memcpy(c->mm_opps_ns, opps_ns, n * sizeof(*c->mm_opps_ns));
-    c->mm_n = n;
-    c->mm_idx = 0U;
-    c->mm_period_ns = period_ns;
-    c->mm_wraps = 0ULL;
-    c->bn_mode = NETLINK_BN_MAHIMAHI;
-    c->max_q_ns = max_q_ns;
-    return 0;
-}
-
 static int eval_pre_stage(struct netlink_ch *c, uint64_t now_ns, uint64_t *out_add_ns)
 {
     const struct sim_trace_slot *s;
@@ -626,18 +570,6 @@ static int eval_pre_stage(struct netlink_ch *c, uint64_t now_ns, uint64_t *out_a
     p_bar = c->pre_loss_p;
     if (c->trace && c->trace->n_slots > 0U) {
         s = sim_trace_lookup(c->trace, &c->trace_cursor, now_ns);
-        if (c->hard_slot_legacy) {
-            if (c->dir == 0) {
-                if (s->legacy_lost) {
-                    c->blk_drops++;
-                    return NETLINK_DROP_BLK;
-                }
-                *out_add_ns = s->dn_ns;
-            } else {
-                *out_add_ns = s->up_ns;
-            }
-            return NETLINK_PASS;
-        }
         blk = (c->dir == 0) ? s->blk_dn : s->blk_up;
         p_bar = (c->dir == 0) ? s->p_dn : s->p_up;
         *out_add_ns = (c->dir == 0) ? s->dn_ns : s->up_ns;
@@ -684,9 +616,6 @@ int netlink_step(struct netlink_ch *c, uint64_t now_ns, uint32_t fid,
         break;
     case NETLINK_BN_POLICER:
         rc = apply_policer(c, now_ns, wire_bytes, &fin_ns, &q_ns);
-        break;
-    case NETLINK_BN_MAHIMAHI:
-        rc = apply_mahimahi(c, now_ns, &fin_ns, &q_ns);
         break;
     case NETLINK_BN_NONE:
     default:

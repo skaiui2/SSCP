@@ -341,7 +341,7 @@ SSCP unifies both synthetic virtual-network testing and WAN trace replay on a **
 | 2. Queueing-theoretic models | Driven by live protocol callbacks (Section 2 serves as analytical reference and probe oracle) | Same |
 | 3. Delay jitter & ordering | **Implemented (all modes)**: zero-order hold trace lookup, per-packet independent non-negative random jitter (uniform `U[0, J]` / exponential `Exp(μ)`), explicit extra-delay injection, and per-direction per-flow FIFO toggle `enforce_flow_fifo` | WAN traces model time-correlated in-order wireless jitter (per-flow FIFO enabled); synthetic independent jitter defaults to `preserve_order = 0` (reordering allowed) |
 | 4. Exogenous loss & blackout | **Implemented (pre- and post-bottleneck)**: per-direction, per-mechanism SplitMix64 RNGs; blackout, pre-bottleneck Bernoulli / CTMC-GE, and post-bottleneck random loss | WAN applies exogenous loss pre-bottleneck; synthetic applies random loss post-bottleneck by default |
-| 5. Time-varying bandwidth | **Implemented**: piecewise-constant bandwidth schedules `B(t)` (exact cross-segment integration for serialization and byte backlog) plus Mahimahi discrete delivery opportunities | Synthetic runs support `--bw-schedule` step changes and periodic schedules; standard suites use fixed rate per run |
+| 5. Time-varying bandwidth | **Implemented**: piecewise-constant bandwidth schedules `B(t)` (exact cross-segment integration for serialization and byte backlog) and continuous sinusoidal capacity (`netlink_ch_set_sine`) | Synthetic runs support `--bw-schedule` step/periodic changes and `--sine-period-ms`; standard suites use fixed rate per run |
 | 6. Token bucket | **Policer implemented** (independent per-direction zero-buffer); **Shaper not yet implemented** | Enabled per scenario in WAN or synthetic runs |
 | 7. AQM & scheduling | Shared FIFO DropTail per direction; **RED / CoDel / PIE / SP / WFQ / DRR / FQ-CoDel not yet implemented** | Same |
 
@@ -350,15 +350,15 @@ SSCP unifies both synthetic virtual-network testing and WAN trace replay on a **
 ### 9.1 Two-Layer Split
 
 1. **Pure link physics ([`trace.c`](../../test/sim/trace.c) + [`netlink.c`](../../test/sim/netlink.c), zero SSCP dependency)**:
-   - `trace` loads v2/v1 CSV traces and performs `O(1)` monotone zero-order hold lookup;
-   - `netlink_step()` executes the Part 1 pipeline directly per packet: trace/static lookup → pre-bottleneck loss → egress service (FIFO / Policer / Mahimahi) → post-bottleneck loss → propagation and optional per-flow ordering, returning exact `deliver_ns` or drop reason. The standalone physics verifier [netsim_probe.c](../../test/wan_baseline/netsim_probe.c) tests this layer directly.
+   - `trace` loads v2 CSV traces and performs `O(1)` monotone zero-order hold lookup;
+   - `netlink_step()` executes the Part 1 pipeline directly per packet: trace/static lookup → pre-bottleneck loss → egress service (FIFO / Policer) → post-bottleneck loss → propagation and optional per-flow ordering, returning exact `deliver_ns` or drop reason. The standalone physics verifier [netsim_probe.c](../../test/wan_baseline/netsim_probe.c) tests this layer directly.
 2. **Event-driven shell ([`vnet.c`](../../test/sim/vnet.c), SSCP harness)**:
    - Reuses `lib/rbtree` as the propagation queue keyed by `deliver_ns` (FIFO-stable for equal keys, `O(1)` earliest-event lookup via `first_node`);
-   - [`vnet_step_to()`](../../test/sim/vnet.c#L338) jumps directly to the earliest packet arrival or target tick at a default `1 µs` clock, draining forward arrivals, then reverse arrivals, then running protocol timers;
-   - Supports deterministic event recording (`vnet_record`) and unified-loop replay (`vnet_replay_open` reusing `vnet_step_to` for bit-for-bit packet/timer equivalence); [case_transfer.c](../../test/virtual/case_transfer.c) automatically writes `fail.repro` on test failure.
+   - `vnet_step_to()` in [`vnet.c`](../../test/sim/vnet.c) jumps directly to the earliest packet arrival or target tick at a default `1 µs` clock, draining forward arrivals, then reverse arrivals, then running protocol timers;
+   - [case_transfer.c](../../test/virtual/case_transfer.c) automatically writes `fail.repro` with the exact reproduction command on test failure.
 
 ### 9.2 Drivers & Accounting Conventions
 
 - **Synthetic virtual suite** ([case_transfer.c](../../test/virtual/case_transfer.c) and `test/virtual/` cases): default `1 µs` clock, `wire_overhead = 0`, used for protocol correctness and single-factor experiments.
-- **WAN trace baseline** ([wan_bench.c](../../test/wan_baseline/wan_bench.c) + [run_wan_baseline.py](../../test/wan_baseline/run_wan_baseline.py)): loads measured traces on the same `vnet` engine with `wire_overhead = 42` and per-flow FIFO enabled across 38 benchmark scenarios.
+- **WAN trace baseline** ([wan_bench.c](../../test/wan_baseline/wan_bench.c) + [run_wan_baseline.py](../../test/wan_baseline/run_wan_baseline.py)): loads measured traces on the same `vnet` engine with `wire_overhead = 42` and per-flow FIFO enabled across 53 benchmark scenarios.
 - **Comparing across suites**: wire overhead (`+42` vs `+0`), loss placement (pre- vs post-bottleneck), and ordering mode are explicit per-channel fields; check these settings when comparing metrics across experiments.
