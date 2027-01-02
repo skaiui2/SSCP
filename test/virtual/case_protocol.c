@@ -833,11 +833,16 @@ static void test_pacing_debt(void)
     assert((uint32_t)next_q32 > (uint32_t)(0.54 * 4294967296.0));
     assert((uint32_t)next_q32 < (uint32_t)(0.56 * 4294967296.0));
 
-    /* Fast recovery must clear debt and leave interval untouched. */
+    /* Fast recovery preserves debt (random loss), while timeout clears debt. */
     s->fr_active = 1;
+    assert(sscp_pacing_apply_debt(s, h_q32) < h_q32);
+    assert(s->pacing_debt_q32 > 0ULL);
+    s->fr_active = 0;
+
+    s->timeout_count = 1;
     assert(sscp_pacing_apply_debt(s, h_q32) == h_q32);
     assert(s->pacing_debt_q32 == 0ULL);
-    s->fr_active = 0;
+    s->timeout_count = 0;
 
     /* 2*R debt cap on extreme OS stall (10*R overdue). */
     s->srtt = 10U * SSCP_TICK_SCALE;

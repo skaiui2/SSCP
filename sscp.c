@@ -1865,7 +1865,7 @@ static void sscp_pacing_catchup(struct sscp_stream *ss, uint64_t now)
     if (!SSCP_SEQ_LT_64(ss->pacing_next_time, now))
         return;
 
-    if (ss->fr_active || ss->timeout_count || !ss->srtt || !sscp_can_send_next(ss)) {
+    if (ss->timeout_count || !ss->srtt || !sscp_can_send_next(ss)) {
         ss->pacing_debt_q32 = 0;
         ss->pacing_next_time = now;
         ss->pacing_frac_q32 = 0;
@@ -1902,7 +1902,7 @@ static uint64_t sscp_pacing_apply_debt(struct sscp_stream *ss,
     if (!ss->pacing_debt_q32)
         return interval_q32;
 
-    if (ss->fr_active || ss->timeout_count || !ss->srtt) {
+    if (ss->timeout_count || !ss->srtt) {
         ss->pacing_debt_q32 = 0;
         return interval_q32;
     }
