@@ -1,4 +1,4 @@
-"""SSCP-SWEEP-v1 ns-3 cross-protocol runner with C1-C5 gate, sharding, and OOM guard."""
+"""SSCP-SWEEP-v2 ns-3 cross-protocol runner with C1-C5 gate, sharding, and OOM guard."""
 from __future__ import annotations
 
 import argparse
@@ -17,7 +17,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from analyze_plot import compute_bode_from_series, fnum, inum, write_summary_report
+from analyze_plot import (
+    compute_bode_from_series,
+    compute_step_from_series,
+    effective_bw_mbps,
+    fnum,
+    inum,
+    write_summary_report,
+)
 from spec_loader import SPEC_PATH, expand_profile, load_spec, shard_cases
 
 
@@ -65,6 +72,8 @@ def build_command(exe: Path, c: dict[str, Any], series_csv: Path) -> list[str]:
     if c["sine_period_s"] > 0:
         cmd.append(f"--sine-period-s={c['sine_period_s']:g}")
         cmd.append(f"--sine-alpha={c['sine_alpha']:g}")
+    if c.get("bw_schedule"):
+        cmd.append(f"--bw-schedule={c['bw_schedule']}")
     if c["stagger_ms"] > 0:
         cmd.append(f"--stagger-ms={c['stagger_ms']}")
     return cmd
@@ -111,7 +120,7 @@ def parse_bench_output(
         rates.append(rate)
         mode_rates[p[2]] += rate
         rtt_rates[p[3]] += rate
-        rx += end
+        rx += (end - base)
         tx_pkts += pkts
         tx_bytes += wbytes
         qdrops += qd
@@ -119,9 +128,13 @@ def parse_bench_output(
         rdrops += rd
 
     total = sum(rates)
+    eff_cap = effective_bw_mbps(
+        float(c["mbps"]), str(c.get("bw_schedule", "")),
+        float(c["steady_s"]), float(c["duration_s"]),
+    )
     metrics: dict[str, Any] = {
         "steady_mbps": round(total, 4),
-        "util_pct": round(total * 100.0 / float(c["mbps"]), 3),
+        "util_pct": round(total * 100.0 / eff_cap, 3) if eff_cap > 0.0 else 0.0,
         "jain": round((total * total) / (n * sum(v * v for v in rates)), 5) if total > 0.0 else None,
         "min_max_ratio": round(min(rates) / max(rates), 5) if (total > 0.0 and max(rates) > 0.0) else None,
         "zero_flows": sum(1 for v in rates if v <= 1e-6),
@@ -158,6 +171,13 @@ def parse_bench_output(
         metrics.update(bode)
         if bode["bode_gain_lin"] is None:
             return ("INVALID", "bode_demod_failed", metrics)
+
+    if c.get("bw_schedule") or c.get("matrix") == "M8":
+        step = compute_step_from_series(
+            series_csv, float(c["mbps"]), str(c.get("bw_schedule", "")),
+            int(c.get("stagger_ms", 0)), float(c["duration_s"]),
+        )
+        metrics.update(step)
 
     return ("PASS", "", metrics)
 
@@ -251,7 +271,7 @@ def write_outputs(out_dir: Path, rows: list[dict[str, Any]], *, title: str,
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run SSCP-SWEEP-v1 ns-3 benchmark suite.")
+    ap = argparse.ArgumentParser(description="Run SSCP-SWEEP-v2 ns-3 benchmark suite.")
     ap.add_argument("executable", nargs="?", type=Path, help="Path to sscp_ns3_bench binary")
     ap.add_argument("--merge", type=Path, help="Merge shard-* directories under this path")
     ap.add_argument("--spec", type=Path, default=SPEC_PATH)

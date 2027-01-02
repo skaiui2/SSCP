@@ -82,6 +82,9 @@ struct Wire {
     uint64_t tx_pkts = 0, tx_bytes = 0;
     uint64_t qdrops = 0, qdrop_bytes = 0;
     uint64_t rdrops = 0;
+    uint64_t steady_tx_pkts = 0, steady_tx_bytes = 0;
+    uint64_t steady_qdrops = 0, steady_qdrop_bytes = 0;
+    uint64_t steady_rdrops = 0;
 };
 
 extern "C" uint64_t lab_now_us()
@@ -716,7 +719,7 @@ static double ComputeCoV(const std::vector<double> &v)
 int main(int argc, char **argv)
 {
     std::string mode = "sscp-prob", mode2, qmode = "droptail", csv_path, pcap_prefix;
-    std::string jitter_mode = "none", rev_jitter_mode = "none";
+    std::string jitter_mode = "none", rev_jitter_mode = "none", bw_schedule;
     uint32_t flows_n = 1, mbps = 50, rev_mbps = 0, rtt_ms = 180, rtt2_ms = 0;
     uint32_t queue_pkts = 0, policer_burst = 0, run = 1, duration_s = 0, steady_s = 0, stagger_ms = 0;
     uint32_t tcp_buf_mib = 64, tcp_mss = 0, kcp_wnd = 2048;
@@ -753,6 +756,7 @@ int main(int argc, char **argv)
     cli.AddValue("rev-preserve-order", "Reverse per-flow FIFO clamping under jitter (0|1)", rev_preserve_order);
     cli.AddValue("sine-period-s", "M7 periodic sinusoidal capacity period in seconds (0=off)", sine_period_s);
     cli.AddValue("sine-alpha", "M7 sinusoidal capacity modulation depth (default 0.5)", sine_alpha);
+    cli.AddValue("bw-schedule", "M8 step capacity schedule: comma-separated t_ms:mbps pairs", bw_schedule);
     cli.AddValue("duration", "Total simulation duration in seconds (0=auto)", duration_s);
     cli.AddValue("steady", "Steady-state measurement start in seconds (0=auto)", steady_s);
     cli.AddValue("stagger-ms", "Launch interval between consecutive long flows (ms)", stagger_ms);
@@ -951,6 +955,8 @@ int main(int argc, char **argv)
         lab.sine_period_s = sine_period_s;
         lab.sine_step_ms = std::max<uint32_t>(10U, std::min<uint32_t>(50U,
             static_cast<uint32_t>(std::floor(sine_period_s * 1000.0 / 64.0))));
+    } else if (!bw_schedule.empty() || stagger_ms > 0) {
+        lab.sample_ms = 100U;
     } else {
         lab.sample_ms = std::max<uint32_t>(100U, std::min<uint32_t>(1000U, 10U * base_bn_rtt));
     }
@@ -1040,7 +1046,31 @@ int main(int argc, char **argv)
             f.steady_base = f.received;
             f.prev_sample_rx = f.received;
         }
+        for (auto &kv : g_wire) {
+            kv.second.steady_tx_pkts = kv.second.tx_pkts;
+            kv.second.steady_tx_bytes = kv.second.tx_bytes;
+            kv.second.steady_qdrops = kv.second.qdrops;
+            kv.second.steady_qdrop_bytes = kv.second.qdrop_bytes;
+            kv.second.steady_rdrops = kv.second.rdrops;
+        }
     });
+    if (!bw_schedule.empty()) {
+        size_t pos = 0;
+        while (pos < bw_schedule.size()) {
+            size_t comma = bw_schedule.find(',', pos);
+            std::string part = bw_schedule.substr(pos, comma == std::string::npos ? comma : comma - pos);
+            size_t colon = part.find(':');
+            if (colon != std::string::npos) {
+                uint64_t t_ms = std::stoull(part.substr(0, colon));
+                double r_mbps = std::max(0.1, std::stod(part.substr(colon + 1)));
+                Simulator::Schedule(MilliSeconds(t_ms), [tx_dev, r_mbps] {
+                    tx_dev->SetDataRate(DataRate(static_cast<uint64_t>(r_mbps * 1e6)));
+                });
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
     if (lab.any_kcp) {
         lab.kcp_ev = Simulator::Schedule(MilliSeconds(10), &Lab::KcpTick, &lab);
     }
@@ -1058,10 +1088,15 @@ int main(int argc, char **argv)
         if (!f.started || f.done || f.received >= f.target_bytes)
             throw std::runtime_error("long flow did not cover measurement interval");
         const auto &w = g_wire.at(f.tx.ip);
+        uint64_t st_tx_pkts = (w.tx_pkts >= w.steady_tx_pkts) ? (w.tx_pkts - w.steady_tx_pkts) : w.tx_pkts;
+        uint64_t st_tx_bytes = (w.tx_bytes >= w.steady_tx_bytes) ? (w.tx_bytes - w.steady_tx_bytes) : w.tx_bytes;
+        uint64_t st_qdrops = (w.qdrops >= w.steady_qdrops) ? (w.qdrops - w.steady_qdrops) : w.qdrops;
+        uint64_t st_qdrop_bytes = (w.qdrop_bytes >= w.steady_qdrop_bytes) ? (w.qdrop_bytes - w.steady_qdrop_bytes) : w.qdrop_bytes;
+        uint64_t st_rdrops = (w.rdrops >= w.steady_rdrops) ? (w.rdrops - w.steady_rdrops) : w.rdrops;
         std::cout << "flow," << f.id << ',' << f.mode << ',' << f.rtt_ms << ','
                   << f.start_ms << ',' << f.steady_base << ',' << f.received << ','
-                  << w.tx_pkts << ',' << w.tx_bytes << ',' << w.qdrops << ','
-                  << w.qdrop_bytes << ',' << w.rdrops << ',' << std::setprecision(10)
+                  << st_tx_pkts << ',' << st_tx_bytes << ',' << st_qdrops << ','
+                  << st_qdrop_bytes << ',' << st_rdrops << ',' << std::setprecision(10)
                   << ComputeCoV(f.rate_samples_mbps) << ',' << f.max_stall_us / 1000.0 << '\n';
     }
     auto &qv = g_qdelays_steady_us;

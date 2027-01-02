@@ -343,6 +343,7 @@ int main(int argc, char **argv)
     struct transfer *a, *b;
     int steady_captured = 0;
     uint64_t steady_tick = 0, sample_ticks = 0, next_sample_tick = 0;
+    uint64_t steady_wire_tx_bytes = 0, steady_qdrop_bytes = 0;
     FILE *summary;
     double srtt_avg, jain = 1.0, steady_jain = 1.0, wire_amp = 1.0, offer_amp = 1.0, steady_mbps = 0.0;
     double qdelay_p50_ms = 0.0, qdelay_p95_ms = 0.0, qdelay_p99_ms = 0.0;
@@ -575,7 +576,13 @@ int main(int argc, char **argv)
     steady_tick = (uint64_t)steady_s * 1000ULL * SSCP_TICK_SCALE;
     g_steady_tick_qd = steady_tick;
     if (series_fp) {
-        uint32_t samp_ms = sine_period_ms ? (sine_period_ms / 32U) : (delay * 20U);
+        uint32_t samp_ms;
+        if (sine_period_ms)
+            samp_ms = sine_period_ms / 32U;
+        else if (bw_n > 0)
+            samp_ms = 100U;
+        else
+            samp_ms = delay * 20U;
         if (samp_ms < 50U) samp_ms = 50U;
         if (samp_ms > 500U) samp_ms = 500U;
         sample_ticks = (uint64_t)samp_ms * SSCP_TICK_SCALE;
@@ -654,6 +661,8 @@ int main(int argc, char **argv)
             if (!steady_captured && steady_tick > 0ULL && steps >= steady_tick) {
                 for (f = 0; f < flows; ++f)
                     g_steady_base[f] = b[f].received;
+                steady_wire_tx_bytes = wire_total_tx_bytes;
+                steady_qdrop_bytes = vnet_fwd_queue_dropped_bytes;
                 steady_captured = 1;
             }
             if (series_fp && next_sample_tick > 0ULL && steps >= next_sample_tick) {
@@ -733,16 +742,27 @@ int main(int argc, char **argv)
         if (win_s > 0.0)
             steady_mbps = (double)sum_steady * 8.0 / (win_s * 1e6);
         if (sum_recv > 0U) {
-            uint64_t link_tx = (wire_total_tx_bytes >= vnet_fwd_queue_dropped_bytes)
-                ? (wire_total_tx_bytes - vnet_fwd_queue_dropped_bytes)
-                : wire_total_tx_bytes;
+            uint64_t amp_tx;
+            uint64_t amp_qd;
+            uint64_t amp_rx;
+            uint64_t link_tx;
+            if (steady_s && steady_captured && sum_steady > 0U) {
+                amp_tx = wire_total_tx_bytes - steady_wire_tx_bytes;
+                amp_qd = vnet_fwd_queue_dropped_bytes - steady_qdrop_bytes;
+                amp_rx = sum_steady;
+            } else {
+                amp_tx = wire_total_tx_bytes;
+                amp_qd = vnet_fwd_queue_dropped_bytes;
+                amp_rx = sum_recv;
+            }
+            link_tx = (amp_tx >= amp_qd) ? (amp_tx - amp_qd) : amp_tx;
             jain_valid = 1;
             if (flows > 1 && sum_g2 > 0.0)
                 jain = (sum_g * sum_g) / ((double)flows * sum_g2);
             else
                 jain = 1.0;
-            offer_amp = (double)wire_total_tx_bytes / (double)sum_recv;
-            wire_amp = (double)link_tx / (double)sum_recv;
+            offer_amp = (double)amp_tx / (double)amp_rx;
+            wire_amp = (double)link_tx / (double)amp_rx;
         } else {
             jain_valid = 0;
             offer_amp = 0.0;

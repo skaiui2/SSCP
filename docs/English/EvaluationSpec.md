@@ -4,7 +4,7 @@
 
 This document defines the unified evaluation specification for SSCP (version `SSCP-SWEEP-v2`), shared across GitHub CI/CD (`sscp_virtual`, `wan_baseline`, `netns-arena`) and `ns-3.45` cross-protocol baseline evaluations (including intercontinental `kcp-nocc`).
 
-It is organized in two parts: **Part 1** defines the evaluation principles, anti-distortion prerequisites, Step-0 calibration gate, two-layer orthogonal vectors on **unified `log₂` uniform grids**, `P1–P4` 2D phase diagrams + `M1b–M7` matrices, unified metrics, and **Phase Heatmaps + Winner Territory Maps + 2D DCT-II Spectral Decomposition + Bode Plots**; **Part 2** maps each execution platform to Part 1.
+It is organized in two parts: **Part 1** defines the evaluation principles, anti-distortion prerequisites, Step-0 calibration gate, two-layer orthogonal vectors on **unified `log₂` uniform grids**, `P1–P4` steady-state sweeps + `M1b–M8` matrices (including M7 sinusoidal Bode and M8 step response), unified steady-state metrics, and **pure raw-data curve plots (no composite scoring) + Bode + Step curves**; **Part 2** maps each execution platform to Part 1.
 
 **Normative & Informative References**: RFC 2914, RFC 5166, RFC 7928, RFC 8985, RFC 9002, RFC 9438, RFC 9743; plus `packetdrill`, `quic-interop-runner`, `Flent`, `Pantheon`, Ware et al. (IMC 2019), and Zeynali et al. (PAM 2024).
 
@@ -18,8 +18,8 @@ It is organized in two parts: **Part 1** defines the evaluation principles, anti
 
 Congestion control is a closed-loop feedback control system. Primary benchmarks evaluate steady-state operating points, stability boundaries, convergence equilibria, and concurrency scaling (`1..256` flows) over fixed-link parameter sweeps.
 
-1. **Steady-State Only (Time-Domain + Frequency-Domain Sinusoidal Steady State)**: Time-domain sweeps must include sufficient warmup and steady-state measurement windows to eliminate slow-start and initial-phase noise. Dynamic tracking is evaluated strictly via control-theoretic **periodic sinusoidal frequency sweeps (Bode plots)** in multi-cycle steady state rather than phase-sensitive one-shot transients.
-2. **No Transient Scoring**: `SSCP-SWEEP-v1` excludes short-flow FCT toys, one-shot synthetic bandwidth steps, one-shot synthetic RTT steps, and synthetic blackouts.
+1. **Steady-State Sweeps + Dual Dynamic Evaluation (Frequency & Step)**: Primary grids are measured strictly inside the post-warmup steady window `[T_steady, T_total]` (including steady-state `WireAmp / OfferAmp`). Dynamic tracking combines **periodic sinusoidal Bode sweeps (`M7`)** with **RFC 9743 §7.8–7.9 step/transient responses (`M8`: bandwidth step-down/step-up and staggered flow join)**.
+2. **Raw Metrics Only (No Ad-Hoc Composite Scores)**: Every figure and table reports raw physical metrics directly—utilization, `QDelay p95`, `OfferAmp`, `Jain` fairness, Bode magnitude/phase, and step recovery time `T80`—without arbitrary weighted scoring formulas.
 3. **Orthogonal Environment vs. Workload Decomposition**: Link physics is represented by two independent directional vectors `(v_fwd, v_rev)` with no symmetry assumption. Protocols, concurrency, coexistence ratios, and heterogeneous access RTTs belong exclusively to the workload space `W`.
 4. **Tuning-Free Discipline**: Each protocol under test must use one identical set of compile-time macros and algorithm constants across the entire sweep matrix; per-link hand-tuning is prohibited.
 
@@ -95,7 +95,7 @@ The experiment space is the Cartesian product `E × W` of the **link environment
 
 ### 4.1 Single-Direction Link Vector `v` (Unified `log₂` Uniform Grids, `(v_fwd, v_rev) ∈ V × V`)
 
-Forward (`A → B`) and reverse (`B → A`) channels share one identical physical vector `v = (B, d, Q, J, L/G, Policer, F_sin)`. All continuous sweep axes (`B`, `d`, `Q/BDP`, `L`, `F_sin`, and concurrency `N`) use **strictly uniform `log₂` spacing** (`Δlog₂ = 1.0` octave or `Δlog₂ = 0.5` half-octave): this simultaneously captures both the `0.1%–0.8%` loss-based collapse regime and the `10%–25.6%` high-loss frontier in minimal runs, satisfies exact uniform-sampling requirements for 2D DCT-II spectral decomposition, and turns constant-BDP contours on `(log₂ B, log₂ RTT)` into exact 45° diagonal lines.
+Forward (`A → B`) and reverse (`B → A`) channels share one identical physical vector `v = (B, d, Q, J, L/G, Policer, F_sin)`. All continuous sweep axes (`B`, `d`, `Q/BDP`, `L`, `F_sin`, and concurrency `N`) use **strictly uniform `log₂` spacing** (`Δlog₂ = 1.0` octave or `Δlog₂ = 0.5` half-octave), simultaneously capturing both the `0.1%–0.8%` loss-based collapse regime and the `10%–25.6%` high-loss frontier on clean log-scale curves.
 
 | Component | Single-Direction Meaning | `full` `log₂` Grid | `quick` Octave Subset | Anchor `v₀` |
 |---|---|---|---|---|
@@ -128,20 +128,21 @@ Forward (`A → B`) and reverse (`B → A`) channels share one identical physica
 
 ## 5. Standard `log₂` Phase Diagrams & Targeted Matrices (`SSCP-SWEEP-v2`)
 
-The benchmark consists of **4 strictly uniform `log₂` 2D phase diagrams (`P1–P4`)** plus **6 targeted physics matrices (`M1b, M2, M3, M5, M6, M7`)**, declared once in [`test/sweep/sweep_spec.json`](../../test/sweep/sweep_spec.json):
+The benchmark consists of **4 primary `log₂` sweep grids (`P1–P4`)** plus **7 targeted physics matrices (`M1b, M2, M3, M5, M6, M7, M8`)**, declared once in [`test/sweep/sweep_spec.json`](../../test/sweep/sweep_spec.json):
 
 | Matrix | Cartesian Product (`v_fwd × v_rev × W`) | Fixed / Notes | Objective |
 |---|---|---|---|
-| **P1 Scale Phase Diagram** | `P × B_log × d_log × L{0, 3.2%}` | `Q₀, rev_clean, N₀` (45° constant-BDP diagonals) | Scale invariance / tuning-free check (RFC 9743 §7.5) |
-| **P2 Loss × Delay Phase Diagram** | `P_intercont × d_log × L_log` | `B = 50M, Q₀` (incl. `kcp-nocc`, `0%` anchor + `0.10%–25.6%`) | Full-plane heatmap, Winner territory map & 2D DCT-II spectrum |
-| **P3 Buffer × Loss Phase Diagram** | `P × Q_log × L_log` | `B = 50M, d = 40 ms` (`0.125×–16×BDP` × `0%–25.6%`) | Buffer depth vs. loss interaction diagram (RFC 7928 §3.1/§3.2) |
-| **P4 Flows × Loss Phase Diagram** | `P × N_log × L_oct` | `1..32F @ 80M/q256`, `64..256F @ 160M(virt 320M)/q1024` | `1..256` flow high-loss scaling & fairness (RFC 2914) |
-| **M1b Burst Loss** | `P_intercont × d{80} × G_log` | `B = 50M, τ_b = 20 ms` (GE burst `0.80%–25.6%`) | Wireless / intercontinental burst loss limit |
+| **P1 Bandwidth / BDP Scaling** | `P × B_log × d_log × L{0, 3.2%}` | `Q₀, rev_clean, N₀` (virtual scales to `1.28 Gbps`, `24s/10s` window) | Scale invariance & high-BDP check (RFC 9743 §7.5) |
+| **P2 Loss × Delay** | `P_intercont × d_log × L_log` | `B = 50M, Q₀` (incl. `kcp-nocc`, `0%` anchor + `0.10%–25.6%`) | Loss robustness curves (Util% / `QDelay p95` / `OfferAmp`) |
+| **P3 Buffer × Loss** | `P × Q_log × L_log` | `B = 50M, d = 40 ms` (`0.125×–16×BDP` × `0%–25.6%`) | Buffer-depth sensitivity & anti-bufferbloat (RFC 7928 §3.1/§3.2) |
+| **P4 Flows × Loss** | `P × N_log × L_oct` | `1..32F @ 80M/q256`, `64..256F @ 160M/q1024` (virtual to `1024F @ 640M/q2048`) | Multi-flow utilization & `Jain` fairness curves (RFC 2914) |
+| **M1b Burst Loss** | `P_intercont × d{80} × G_log × S(3)` | `B = 50M, τ_b = 20 ms` (GE burst `0.80%–25.6%`, 3 seeds) | Wireless / intercontinental burst loss limit |
 | **M2 AQM × High Loss** | `P × {FQ-CoDel, PIE}(4×BDP) × L_oct` | `B = 50M, d = 40 ms` | High-loss AQM interaction |
-| **M3 Jitter/Reorder & Policer** | `P × Exp(15ms)×{0,1} × N{1,4,16}`<br>`P × Policer{16..128kB} × N{1,4}` | `B = 80M` (`Q = 0` for Policer) | Multi-flow reordering coupling & zero-buffer Policer (RFC 8985) |
+| **M3 Jitter/Reorder & Policer** | `P × Exp(15ms)×{0,1} × N{1,4,16} × S(3)`<br>`P × Policer{16..128kB} × N{1,4}` | `B = 80M` (`Q = 0` for Policer; 3 seeds on jitter) | Multi-flow reordering coupling & zero-buffer Policer (RFC 8985) |
 | **M5 Coexistence** | `M × Q{0.25×, 1×, 4×, FQ-CoDel} × N{2, 8} × L{0..12.8%}` | 50/50 mix (plus intercontinental `prob + kcp-nocc`) | Cross-stack share crossover curves (RFC 9743 §5.2.1) |
 | **M6 Hetero-RTT & Reverse Stress** | `P × H × Q{1×, 4×, FQ-CoDel} × N{2, 8} × L{0..12.8%}`<br>`P × d{20, 80} × rev_narrow × N{1, 8}` | Reverse bottleneck `B_fwd = 80M, B_rev = 5M` | RTT bias & ACK-path bottleneck (RFC 5166 §2.3.3) |
-| **M7 Bode Frequency Sweep** | `P × F_sin × d{40, 80} × Q{1×, 4×} × L{0, 3.2%}` | `B₀ = 50M, α = 0.5`; `8` cycles (2 warmup + 6 lock-in) | Magnitude `\|H(jω)\|`, phase lag `∠H(jω)`, `-3 dB` bandwidth |
+| **M7 Bode Frequency Sweep** | `P × F_sin × d{40, 80} × Q{1×, 4×} × L{0, 3.2%}` | `B₀ = 50M, α = 0.5`; `8` cycles (2 warmup + 6 lock-in) | Loss-split magnitude `\|H(jω)\|`, complex-mean phase lag & `QDelay p95` |
+| **M8 Step Transient Response** | `P × bw_schedule(100→20→100M) × L{0, 3.2%} × S(3)`<br>`P × 2F(stagger=10s) × L{0, 3.2%} × S(3)` | `RTT = 80 ms, Q = 1×BDP` (3 seeds, 0.5s trace bins) | Step-down drain, step-up `T80` recovery & newcomer convergence (RFC 9743 §7.8–7.9) |
 
 ---
 
@@ -204,25 +205,17 @@ $$
 
    - Report magnitude `|H(jω)|` (dB), phase lag `∠H(jω)` (deg), resonant peak `M_r = max |H(jω)|`, `-3 dB` tracking bandwidth `f_bw`, and steady-cycle `QDelay p95`.
 
-### 6.3 Phase Heatmaps, Winner Territory Maps, 2D DCT-II Decomposition & Bode Plots
+### 6.3 Raw-Data Curve Plots, Bode & Step Response Outputs
 
-Post-sweep analysis (`test/sweep/analyze_plot.py`) generates four complementary spatial + spectral views:
+Post-sweep analysis (`test/sweep/analyze_plot.py`) generates 7 raw-metric curve figures (PNG + SVG) and an Operating Limits table with zero composite scoring:
 
-1. **Faceted 2D Phase Heatmaps (`heatmap_P1..P4.png/.svg`)**:
-   - Side-by-side `Util% ∈ [0, 100]` color matrices per protocol across `P1` (`log₂ B × log₂ RTT` with 45° constant-BDP guide lines), `P2` (`log₂ RTT × log₂ L`), `P3` (`log₂(Q/BDP) × log₂ L`), and `P4` (`log₂ N × log₂ L`), with a dashed separator isolating the `0%` lossless anchor column.
-2. **Winner-Take-All Territory Maps (`winner_P1..P4.png/.svg`)**:
-   - Left panel colors each cell by the highest-`Util%` protocol (opacity scaled by utilization);
-   - Right panel colors each cell by the quality-adjusted physical score `QScore = Util% / OfferAmp / (1 + QDelay_p95 / RTT)`, separating clean low-queue controllers from queue-blasting protocols such as `kcp-nocc`.
-3. **2D DCT-II Parameter-Space Spectral Decomposition (`dct_P1..P4.png/.svg` + energy table)**:
-   - Evaluated strictly on the uniform `log₂` subgrid (excluding the `0%` anchor) via orthonormal 2D DCT-II (even-symmetric Fourier transform with zero boundary Gibbs leakage and exact Parseval energy conservation):
-
-$$
-C(u, v) = \alpha_M(u)\alpha_N(v)\sum_{i=0}^{M-1}\sum_{j=0}^{N-1} A(i, j)\cos\!\left(\frac{\pi(2i+1)u}{2M}\right)\cos\!\left(\frac{\pi(2j+1)v}{2N}\right)
-$$
-
-   - Decomposes total energy `E_tot = ∑ C(u,v)²` into **overall mean `DC = C(0,0)/√(MN)`**, **pure X-axis sensitivity `E_x%`**, **pure Y-axis sensitivity `E_y%`**, **X×Y nonlinear coupling `E_couple%` (`u ≥ 1, v ≥ 1`)**, and **high-frequency cliff energy `E_high%`**.
-4. **Bode Plots (`bode_m7.png/.svg`) & Operating-Limit Tables**:
-   - Magnitude `20 log₁₀ |H(jω)|` and phase `∠H(jω)` vs. `f · R₀` across all 6 protocols, plus automatic breakdown-threshold tables (`Util < 50%`, peak `OfferAmp`, min `Jain`, max `zero_flows`).
+1. **Loss Robustness (`curve_p2_loss`)**: `0%` anchor + `0.10%–25.6%` log₂ loss axis showing side-by-side raw `Util%` (`160 ms` solid + full-RTT band), `QDelay p95 (ms)`, and `OfferAmp (x)`.
+2. **Buffer Depth Sensitivity (`curve_p3_queue`)**: `0.125×–16×BDP` log₂ axis split by `0%` and `3.2%` loss for raw `Util%` and `QDelay p95 (ms)`.
+3. **Bandwidth / BDP Scaling (`curve_p1_bw`)**: `10M–320M` (virtual up to `1.28 Gbps`), split by `0%` and `3.2%` loss.
+4. **Multi-Flow Scaling & Fairness (`curve_p4_multiflow`)**: `1..256` flows (virtual up to `1024`), plotting aggregate `Util%` and `Jain` fairness index.
+5. **Cross-Protocol Coexistence (`curve_m5_coex`)**: protocol share (%) vs. loss across `0.25× / 1× / 4× DropTail` and `FQ-CoDel`.
+6. **Fourier Lock-In Bode Response (`curve_m7_bode`)**: split cleanly by `0%` vs. `3.2%` loss on a single `(RTT=80 ms, Q=1×BDP)` slice, reporting `|H(jω)| (dB)`, complex-mean phase lag (masked below `-20 dB`), and `QDelay p95 (ms)`.
+7. **Step Transient Response (`curve_m8_step`) & Operating Limits**: `100M → 20M → 100M` delivery-rate traces vs. capacity, plus raw Operating Limits (`160 ms` loss where `Util < 50%`, peak `OfferAmp`, min `Jain`, split `M7 Bode`, and split `M8 Step-Up T80`).
 
 ---
 

@@ -1,44 +1,34 @@
-"""Unified SSCP-SWEEP-v2 analyzer: 2D log2 Phase Heatmaps, Winner Territory Maps, 2D DCT-II, and Bode."""
+"""Unified SSCP-SWEEP-v2 analyzer: pure raw-data curves, M7 Fourier Bode, and M8 Step Response."""
 from __future__ import annotations
 
 import csv
-import json
 import math
 from collections import defaultdict
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 from typing import Any
 
 PAIR_KEY_FIELDS = (
     "matrix", "scenario", "mode", "mode2", "flows", "mbps", "rev_mbps",
     "rtt", "rtt2", "qmode", "queue_pkts", "policer_burst", "loss_ppm",
     "ge_loss_ppm", "ge_burst_ms", "rev_loss_ppm", "jitter_mode", "jitter_ms",
-    "preserve_order", "sine_period_s", "stagger_ms", "duration_s", "steady_s", "seed",
+    "preserve_order", "bw_schedule", "sine_period_s", "stagger_ms",
+    "duration_s", "steady_s", "seed",
 )
 
 PROTO_ORDER = [
-    "sscp-prob", "sscp-cubic", "sscp-aimd",
-    "tcp-bbr", "tcp-cubic", "tcp-reno", "kcp-nocc",
+    "sscp-prob", "tcp-bbr", "tcp-cubic", "tcp-reno",
+    "sscp-cubic", "sscp-aimd", "kcp-nocc",
 ]
 
-PROTO_SHORT = {
-    "sscp-prob": "PROB",
-    "sscp-cubic": "sCUB",
-    "sscp-aimd": "AIMD",
-    "tcp-bbr": "BBR",
-    "tcp-cubic": "tCUB",
-    "tcp-reno": "RENO",
-    "kcp-nocc": "KCP",
-}
-
-PROTO_COLORS = {
-    "sscp-prob": "#1f77b4",
-    "sscp-cubic": "#2ca02c",
-    "sscp-aimd": "#17becf",
-    "tcp-bbr": "#ff7f0e",
-    "tcp-cubic": "#d62728",
-    "tcp-reno": "#9467bd",
-    "kcp-nocc": "#8c564b",
+PROTO_STYLE: dict[str, dict[str, Any]] = {
+    "sscp-prob":  {"label": "SSCP-PROB",  "color": "#0052CC", "ls": "-",  "lw": 2.4, "marker": "o", "ms": 4.8, "zorder": 6},
+    "tcp-bbr":    {"label": "TCP BBR",    "color": "#E67E22", "ls": "-",  "lw": 2.0, "marker": "s", "ms": 4.4, "zorder": 5},
+    "tcp-cubic":  {"label": "TCP CUBIC",  "color": "#C0392B", "ls": "-",  "lw": 1.7, "marker": "^", "ms": 4.4, "zorder": 4},
+    "tcp-reno":   {"label": "TCP Reno",   "color": "#8E44AD", "ls": "--", "lw": 1.4, "marker": "v", "ms": 3.9, "zorder": 3},
+    "sscp-cubic": {"label": "SSCP-CUBIC", "color": "#27AE60", "ls": "--", "lw": 1.5, "marker": "D", "ms": 3.8, "zorder": 3},
+    "sscp-aimd":  {"label": "SSCP-AIMD",  "color": "#16A085", "ls": ":",  "lw": 1.5, "marker": "x", "ms": 4.2, "zorder": 2},
+    "kcp-nocc":   {"label": "KCP (noCC)", "color": "#795548", "ls": "-.", "lw": 1.9, "marker": "P", "ms": 4.8, "zorder": 4},
 }
 
 
@@ -64,6 +54,12 @@ def ordered_protos(protos: set[str]) -> list[str]:
     return known + extra
 
 
+def proto_style(proto: str) -> dict[str, Any]:
+    return dict(PROTO_STYLE.get(proto, {
+        "label": proto, "color": "#555555", "ls": "-", "lw": 1.5, "marker": "o", "ms": 4.0, "zorder": 2,
+    }))
+
+
 def pair_key(row: dict[str, Any]) -> tuple[Any, ...]:
     out = []
     for k in PAIR_KEY_FIELDS:
@@ -80,6 +76,42 @@ def pair_key(row: dict[str, Any]) -> tuple[Any, ...]:
     return tuple(out)
 
 
+def parse_bw_schedule_str(bw_schedule: str) -> list[tuple[float, float]]:
+    """Parse 't_ms:mbps,t_ms:mbps' into sorted list of (t_s, mbps)."""
+    segs: list[tuple[float, float]] = []
+    if not bw_schedule:
+        return segs
+    for part in str(bw_schedule).split(","):
+        part = part.strip()
+        if not part or ":" not in part:
+            continue
+        t_str, r_str = part.split(":", 1)
+        segs.append((float(t_str) / 1000.0, float(r_str)))
+    segs.sort(key=lambda x: x[0])
+    return segs
+
+
+def effective_bw_mbps(base_mbps: float, bw_schedule: str, start_s: float, end_s: float) -> float:
+    """Exact time-averaged capacity over [start_s, end_s] for step schedules."""
+    segs = parse_bw_schedule_str(bw_schedule)
+    if not segs or end_s <= start_s:
+        return float(base_mbps)
+    cur_r = float(base_mbps)
+    area = 0.0
+    t_prev = start_s
+    for t_ev, new_r in segs:
+        if t_ev <= start_s:
+            cur_r = new_r
+            continue
+        if t_ev >= end_s:
+            break
+        area += cur_r * (t_ev - t_prev)
+        t_prev = t_ev
+        cur_r = new_r
+    area += cur_r * (end_s - t_prev)
+    return area / (end_s - start_s)
+
+
 def compute_bode_from_series(
     series_path: Path,
     base_mbps: float,
@@ -89,8 +121,9 @@ def compute_bode_from_series(
     duration_s: float,
 ) -> dict[str, float | None]:
     """Quadrature lock-in demodulation per SSCP-SWEEP-v2 M7 specification."""
+    empty = {"bode_gain_lin": None, "bode_gain_db": None, "bode_phase_deg": None}
     if not series_path.exists() or period_s <= 0.0 or alpha <= 0.0 or base_mbps <= 0.0:
-        return {"bode_gain_lin": None, "bode_gain_db": None, "bode_phase_deg": None}
+        return empty
 
     by_t: dict[int, int] = defaultdict(int)
     with series_path.open(encoding="utf-8", newline="") as fp:
@@ -99,7 +132,7 @@ def compute_bode_from_series(
 
     times = sorted(by_t)
     if len(times) < 4:
-        return {"bode_gain_lin": None, "bode_gain_db": None, "bode_phase_deg": None}
+        return empty
 
     t_steady_us = int(round(steady_s * 1e6))
     t_end_us = int(round(duration_s * 1e6))
@@ -116,7 +149,7 @@ def compute_bode_from_series(
         samples.append((t_mid, y_mbps, dt_s))
 
     if len(samples) < 4:
-        return {"bode_gain_lin": None, "bode_gain_db": None, "bode_phase_deg": None}
+        return empty
 
     total_dt = sum(dt for _, _, dt in samples)
     y_mean = sum(y * dt for _, y, dt in samples) / total_dt
@@ -135,7 +168,7 @@ def compute_bode_from_series(
 
     u_mag2 = u_re * u_re + u_im * u_im
     if u_mag2 <= 1e-12:
-        return {"bode_gain_lin": None, "bode_gain_db": None, "bode_phase_deg": None}
+        return empty
 
     h_re = (y_re * u_re + y_im * u_im) / u_mag2
     h_im = (y_im * u_re - y_re * u_im) / u_mag2
@@ -149,432 +182,584 @@ def compute_bode_from_series(
     }
 
 
-def _dct_matrix(n: int) -> list[list[float]]:
-    """Orthonormal 1D DCT-II matrix of size n x n (pure stdlib math, zero scipy dep)."""
-    mat = []
-    for u in range(n):
-        alpha = math.sqrt(1.0 / n) if u == 0 else math.sqrt(2.0 / n)
-        row = [alpha * math.cos(math.pi * (2 * i + 1) * u / (2.0 * n)) for i in range(n)]
-        mat.append(row)
-    return mat
-
-
-def dct2_orthonormal(grid: list[list[float]]) -> list[list[float]]:
-    """Exact orthonormal 2D DCT-II: C = D_M @ A @ D_N^T (satisfies Parseval energy)."""
-    m = len(grid)
-    n = len(grid[0]) if m else 0
-    if m == 0 or n == 0:
-        return []
-    dm = _dct_matrix(m)
-    dn = _dct_matrix(n)
-    # T = D_M @ grid (m x n)
-    tmp = [[sum(dm[u][i] * grid[i][j] for i in range(m)) for j in range(n)] for u in range(m)]
-    # C = T @ D_N^T (m x n)
-    return [[sum(tmp[u][j] * dn[v][j] for j in range(n)) for v in range(n)] for u in range(m)]
-
-
-def dct2_energy_metrics(grid: list[list[float]]) -> dict[str, float]:
-    """Decompose 2D DCT-II energy into DC, pure-X, pure-Y, X*Y coupling, and high-freq cliff."""
-    m = len(grid)
-    n = len(grid[0]) if m else 0
-    if m < 2 or n < 2:
-        return {"dc_mean": 0.0, "e_dc_pct": 0.0, "e_x_pct": 0.0, "e_y_pct": 0.0, "e_couple_pct": 0.0, "e_high_pct": 0.0}
-    c = dct2_orthonormal(grid)
-    e = [[val * val for val in row] for row in c]
-    e_tot = sum(sum(row) for row in e)
-    dc_mean = c[0][0] / math.sqrt(m * n)
-    if e_tot <= 1e-12:
-        return {"dc_mean": round(dc_mean, 2), "e_dc_pct": 0.0, "e_x_pct": 0.0, "e_y_pct": 0.0, "e_couple_pct": 0.0, "e_high_pct": 0.0}
-    e_dc = e[0][0]
-    e_x = sum(e[0][v] for v in range(1, n))
-    e_y = sum(e[u][0] for u in range(1, m))
-    e_couple = sum(e[u][v] for u in range(1, m) for v in range(1, n))
-    cutoff = max(2, (m + n) // 4)
-    e_high = sum(e[u][v] for u in range(m) for v in range(n) if (u + v) >= cutoff)
-    return {
-        "dc_mean": round(dc_mean, 2),
-        "e_dc_pct": round(100.0 * e_dc / e_tot, 1),
-        "e_x_pct": round(100.0 * e_x / e_tot, 1),
-        "e_y_pct": round(100.0 * e_y / e_tot, 1),
-        "e_couple_pct": round(100.0 * e_couple / e_tot, 1),
-        "e_high_pct": round(100.0 * e_high / e_tot, 1),
+def compute_step_from_series(
+    series_path: Path,
+    base_mbps: float,
+    bw_schedule: str,
+    stagger_ms: int = 0,
+    duration_s: float = 0.0,
+) -> dict[str, Any]:
+    """Extract RFC 9743 Section 7.8-7.9 step-response metrics and compact trace from series.csv."""
+    out: dict[str, Any] = {
+        "step_up_t80_s": None,
+        "step_down_t_s": None,
+        "step_trace": "",
     }
+    if not series_path.exists():
+        return out
+
+    by_flow: dict[int, list[tuple[float, int]]] = defaultdict(list)
+    by_t_total: dict[int, int] = defaultdict(int)
+    with series_path.open(encoding="utf-8", newline="") as fp:
+        for r in csv.DictReader(fp):
+            us = int(r["us"])
+            fid = int(r["flow_id"])
+            rx = int(r["received"])
+            by_flow[fid].append((us * 1e-6, rx))
+            by_t_total[us] += rx
+
+    times = sorted(by_t_total)
+    if len(times) < 4:
+        return out
+
+    # Aggregate 0.5s binned throughput series for clean step analysis and compact storage
+    bin_s = 0.5
+    max_t = duration_s if duration_s > 0.0 else (times[-1] * 1e-6)
+    bins: list[tuple[float, float]] = []
+    idx = 0
+    prev_rx = 0
+    prev_t = 0.0
+    n_bins = max(1, int(round(max_t / bin_s)))
+    for b in range(1, n_bins + 1):
+        t_hi = b * bin_s
+        while idx < len(times) and times[idx] * 1e-6 <= t_hi + 1e-6:
+            idx += 1
+        if idx == 0:
+            continue
+        cur_t = times[idx - 1] * 1e-6
+        cur_rx = by_t_total[times[idx - 1]]
+        dt = cur_t - prev_t
+        if dt > 1e-3:
+            mbps = max(0.0, (cur_rx - prev_rx) * 8e-6 / dt)
+            bins.append((round(0.5 * (prev_t + cur_t), 2), round(mbps, 2)))
+            prev_t, prev_rx = cur_t, cur_rx
+
+    if bins:
+        out["step_trace"] = ";".join(f"{t:g}:{r:g}" for t, r in bins)
+
+    segs = parse_bw_schedule_str(bw_schedule)
+    if segs and bins:
+        # Find first downward step and first subsequent upward step
+        cur_cap = base_mbps
+        t_down = cap_down = t_up = cap_up = None
+        for t_ev, new_cap in segs:
+            if t_down is None and new_cap < cur_cap:
+                t_down, cap_down = t_ev, new_cap
+            elif t_down is not None and t_up is None and new_cap > cur_cap:
+                t_up, cap_up = t_ev, new_cap
+            cur_cap = new_cap
+
+        if t_down is not None and cap_down is not None:
+            # Time after step-down until throughput settles within 1.15x of new lower cap
+            for t_b, r_b in bins:
+                if t_b >= t_down and r_b <= cap_down * 1.15:
+                    out["step_down_t_s"] = round(t_b - t_down, 2)
+                    break
+        if t_up is not None and cap_up is not None:
+            # Time after step-up until throughput reaches 80% of restored capacity (sustained 2 bins)
+            target = 0.80 * cap_up
+            for i, (t_b, r_b) in enumerate(bins):
+                if t_b >= t_up and r_b >= target:
+                    nxt_ok = (i + 1 >= len(bins)) or (bins[i + 1][1] >= target * 0.92)
+                    if nxt_ok:
+                        out["step_up_t80_s"] = round(t_b - t_up, 2)
+                        break
+    elif stagger_ms > 0 and len(by_flow) == 2:
+        # 2-flow staggered arrival: store per-flow compact traces separated by '|'
+        t_join = stagger_ms / 1000.0
+        flow_traces: list[str] = []
+        f_bins: dict[int, list[tuple[float, float]]] = {}
+        for fid in sorted(by_flow):
+            pts = sorted(by_flow[fid])
+            fb: list[tuple[float, float]] = []
+            j = 0
+            pt0, prx0 = 0.0, 0
+            for b in range(1, n_bins + 1):
+                t_hi = b * bin_s
+                while j < len(pts) and pts[j][0] <= t_hi + 1e-6:
+                    j += 1
+                if j == 0:
+                    continue
+                ct, crx = pts[j - 1]
+                dt = ct - pt0
+                if dt > 1e-3:
+                    fb.append((round(0.5 * (pt0 + ct), 2), round(max(0.0, (crx - prx0) * 8e-6 / dt), 2)))
+                    pt0, prx0 = ct, crx
+            f_bins[fid] = fb
+            flow_traces.append(";".join(f"{t:g}:{r:g}" for t, r in fb))
+        out["step_trace"] = "|".join(flow_traces)
+        # Convergence time: first bin after t_join where newcomer reaches >= 75% of fair half-share
+        f0 = {t: r for t, r in f_bins.get(0, [])}
+        for t_b, r1 in f_bins.get(1, []):
+            r0 = f0.get(t_b, 0.0)
+            tot = r0 + r1
+            if t_b >= t_join and tot > 1.0 and r1 >= 0.375 * tot:
+                out["step_up_t80_s"] = round(t_b - t_join, 2)
+                break
+
+    return out
 
 
-def _quality_score(row: dict[str, Any]) -> float:
-    util = max(0.0, fnum(row, "util_pct") or 0.0)
-    amp = max(1.0, fnum(row, "offer_amp") or fnum(row, "wire_amp") or 1.0)
-    qd = fnum(row, "qdelay_p95_ms")
-    rtt = max(1.0, float(inum(row, "rtt", 100)))
-    q_factor = 1.0 / (1.0 + max(0.0, qd) / rtt) if qd is not None else 1.0
-    return (util / amp) * q_factor
-
-
-def extract_phase_diagrams(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Extract all complete 2D log2 phase diagrams (P1..P4) present in rows."""
-    passing = [
-        r for r in rows
-        if r.get("status") == "PASS" and str(r.get("mode2", "none")) in ("", "none")
-    ]
-    diagrams: list[dict[str, Any]] = []
-
-    def build_diagram(
-        slug: str,
-        title: str,
-        subset: list[dict[str, Any]],
-        x_fn,
-        y_fn,
-        x_label: str,
-        y_label: str,
-        x_fmt,
-        y_fmt,
-        x_exclude_zero_for_dct: bool = False,
-        draw_bdp_diagonals: bool = False,
-    ) -> None:
-        if not subset:
-            return
-        xs = sorted({x_fn(r) for r in subset})
-        ys = sorted({y_fn(r) for r in subset})
-        protos = ordered_protos({str(r["mode"]) for r in subset})
-        if len(xs) < 2 or len(ys) < 2 or not protos:
-            return
-        util_cells: dict[str, dict[tuple[Any, Any], list[float]]] = defaultdict(lambda: defaultdict(list))
-        qual_cells: dict[str, dict[tuple[Any, Any], list[float]]] = defaultdict(lambda: defaultdict(list))
-        for r in subset:
-            p = str(r["mode"])
-            key = (y_fn(r), x_fn(r))
-            u = fnum(r, "util_pct")
-            if u is not None:
-                util_cells[p][key].append(u)
-                qual_cells[p][key].append(_quality_score(r))
-
-        util_grids: dict[str, list[list[float]]] = {}
-        qual_grids: dict[str, list[list[float]]] = {}
-        dct_stats: dict[str, dict[str, float]] = {}
-        dct_coeffs: dict[str, list[list[float]]] = {}
-        dct_x_idx = [i for i, xv in enumerate(xs) if not (x_exclude_zero_for_dct and xv == 0)]
-
-        for p in protos:
-            ug = [[mean(util_cells[p][(yv, xv)]) if util_cells[p][(yv, xv)] else float("nan") for xv in xs] for yv in ys]
-            qg = [[mean(qual_cells[p][(yv, xv)]) if qual_cells[p][(yv, xv)] else float("nan") for xv in xs] for yv in ys]
-            util_grids[p] = ug
-            qual_grids[p] = qg
-            if len(dct_x_idx) >= 2 and len(ys) >= 2:
-                sub_g = [[ug[r][c] for c in dct_x_idx] for r in range(len(ys))]
-                if all(math.isfinite(v) for row in sub_g for v in row):
-                    dct_stats[p] = dct2_energy_metrics(sub_g)
-                    dct_coeffs[p] = dct2_orthonormal(sub_g)
-
-        diagrams.append({
-            "slug": slug,
-            "title": title,
-            "x_label": x_label,
-            "y_label": y_label,
-            "xs": xs,
-            "ys": ys,
-            "x_ticks": [x_fmt(v) for v in xs],
-            "y_ticks": [y_fmt(v) for v in ys],
-            "protos": protos,
-            "util_grids": util_grids,
-            "qual_grids": qual_grids,
-            "dct_stats": dct_stats,
-            "dct_coeffs": dct_coeffs,
-            "x_has_zero_anchor": (x_exclude_zero_for_dct and 0 in xs),
-            "draw_bdp_diagonals": draw_bdp_diagonals,
-        })
-
-    # P1: log2(B) x log2(RTT), split per loss slice
-    p1_rows = [r for r in passing if r.get("matrix") == "P1"]
-    for lppm in sorted({inum(r, "loss_ppm") for r in p1_rows}):
-        sub = [r for r in p1_rows if inum(r, "loss_ppm") == lppm]
-        l_tag = f"{lppm / 10000:g}pct"
-        build_diagram(
-            f"p1_bw_rtt_{l_tag}",
-            f"P1 Scale Phase Diagram: log2(B) x log2(RTT) @ Loss={lppm / 10000:g}%",
-            sub,
-            x_fn=lambda r: inum(r, "mbps"),
-            y_fn=lambda r: inum(r, "rtt"),
-            x_label="Bandwidth B (Mbps, log2)",
-            y_label="Base RTT (ms, log2)",
-            x_fmt=lambda v: f"{v}M",
-            y_fmt=lambda v: f"{v}ms",
-            x_exclude_zero_for_dct=False,
-            draw_bdp_diagonals=True,
-        )
-
-    # P2: log2(RTT) x log2(Loss)
-    p2_rows = [r for r in passing if r.get("matrix") == "P2" and inum(r, "ge_loss_ppm") == 0]
-    build_diagram(
-        "p2_rtt_loss",
-        "P2 Loss x Delay Phase Diagram: log2(RTT) x log2(Loss)",
-        p2_rows,
-        x_fn=lambda r: inum(r, "loss_ppm"),
-        y_fn=lambda r: inum(r, "rtt"),
-        x_label="Random Loss L (%, 0% anchor | log2 grid)",
-        y_label="Base RTT (ms, log2)",
-        x_fmt=lambda v: f"{v / 10000:g}%",
-        y_fmt=lambda v: f"{v}ms",
-        x_exclude_zero_for_dct=True,
-    )
-
-    # P3: log2(Q/BDP) x log2(Loss)
-    p3_rows = [r for r in passing if r.get("matrix") == "P3" and r.get("qmode") == "droptail"]
-    build_diagram(
-        "p3_queue_loss",
-        "P3 Buffer x Loss Phase Diagram: log2(Q/BDP) x log2(Loss)",
-        p3_rows,
-        x_fn=lambda r: inum(r, "loss_ppm"),
-        y_fn=lambda r: round(fnum(r, "qbdp") or 1.0, 4),
-        x_label="Random Loss L (%, 0% anchor | log2 grid)",
-        y_label="Buffer Depth (x BDP, log2)",
-        x_fmt=lambda v: f"{v / 10000:g}%",
-        y_fmt=lambda v: f"{v:g}x",
-        x_exclude_zero_for_dct=True,
-    )
-
-    # P4: log2(Flows) x log2(Loss)
-    p4_rows = [r for r in passing if r.get("matrix") == "P4" and r.get("scenario") == "p4-flows-loss"]
-    build_diagram(
-        "p4_flows_loss",
-        "P4 Scale x Loss Phase Diagram: log2(Flows) x log2(Loss)",
-        p4_rows,
-        x_fn=lambda r: inum(r, "loss_ppm"),
-        y_fn=lambda r: inum(r, "flows", 1),
-        x_label="Random Loss L (%, 0% anchor | log2 grid)",
-        y_label="Concurrent Flows N (log2)",
-        x_fmt=lambda v: f"{v / 10000:g}%",
-        y_fmt=lambda v: f"{v}F",
-        x_exclude_zero_for_dct=True,
-    )
-
-    return diagrams
+def _med(vals: list[float | None]) -> float | None:
+    clean = [v for v in vals if v is not None]
+    return median(clean) if clean else None
 
 
 def compute_operating_limits(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Find first critical threshold crossing per protocol across key vectors."""
+    """Find clear, single-regime operating thresholds per protocol (no ad-hoc composite scores)."""
     passing = [r for r in rows if r.get("status") == "PASS" and str(r.get("mode2", "none")) in ("", "none")]
     protos = ordered_protos({str(r["mode"]) for r in passing})
     limits = []
     for p in protos:
         sp = [r for r in passing if r.get("mode") == p]
-        iid = sorted(
-            [r for r in sp if r.get("matrix") in ("P2", "M1b", "C3") and inum(r, "rtt") >= 160 and inum(r, "ge_loss_ppm") == 0],
-            key=lambda r: inum(r, "loss_ppm"),
-        )
-        loss_50 = "none"
-        for r in iid:
+
+        # Intercontinental (RTT = 160 ms exact slice in P2; fallback to max RTT >= 160 if 160 absent)
+        p2_160 = [r for r in sp if r.get("matrix") == "P2" and inum(r, "rtt") == 160 and inum(r, "ge_loss_ppm") == 0]
+        if not p2_160:
+            p2_160 = [r for r in sp if r.get("matrix") in ("P2", "C3") and inum(r, "rtt") >= 160 and inum(r, "ge_loss_ppm") == 0]
+        by_loss: dict[int, list[float]] = defaultdict(list)
+        for r in p2_160:
             u = fnum(r, "util_pct")
-            if u is not None and u < 50.0:
-                loss_50 = f"{inum(r, 'loss_ppm') / 10000:g}% ({u:.1f}%)"
+            if u is not None:
+                by_loss[inum(r, "loss_ppm")].append(u)
+        loss_50 = "none"
+        for lp in sorted(by_loss):
+            u_med = median(by_loss[lp])
+            if u_med < 50.0:
+                loss_50 = f"{lp / 10000:g}% ({u_med:.1f}%)"
                 break
+
         amps = [(fnum(r, "offer_amp") or fnum(r, "wire_amp") or 0.0, r.get("scenario", "")) for r in sp]
         max_amp, max_amp_scen = max(amps, default=(0.0, "-"))
-        mf = [r for r in sp if inum(r, "flows", 1) > 1]
+        mf = [r for r in sp if inum(r, "flows", 1) > 1 and r.get("matrix") != "M8"]
         min_jain = min((fnum(r, "jain") for r in mf if fnum(r, "jain") is not None), default=None)
         max_zero = max((inum(r, "zero_flows") for r in mf), default=0)
-        bode_g = [fnum(r, "bode_gain_db") for r in sp if r.get("matrix") == "M7" and fnum(r, "bode_gain_db") is not None]
+
+        # M7 Bode split cleanly by 0% vs 3.2% loss (RTT=80ms, Q=1BDP if present)
+        m7_0 = [fnum(r, "bode_gain_db") for r in sp if r.get("matrix") == "M7" and inum(r, "loss_ppm") == 0 and fnum(r, "bode_gain_db") is not None]
+        m7_3 = [fnum(r, "bode_gain_db") for r in sp if r.get("matrix") == "M7" and inum(r, "loss_ppm") == 32000 and fnum(r, "bode_gain_db") is not None]
+        if m7_0 or m7_3:
+            b0 = f"{median(m7_0):+.1f}dB" if m7_0 else "-"
+            b3 = f"{median(m7_3):+.1f}dB" if m7_3 else "-"
+            bode_str = f"0%: {b0} / 3.2%: {b3}"
+        else:
+            bode_str = "-"
+
+        # M8 Step-Up recovery T80 split by 0% vs 3.2% loss (avoid hiding 3.2% collapse)
+        m8_rows_0 = [r for r in sp if r.get("matrix") == "M8" and r.get("scenario") == "m8-bw-step" and inum(r, "loss_ppm") == 0]
+        m8_rows_3 = [r for r in sp if r.get("matrix") == "M8" and r.get("scenario") == "m8-bw-step" and inum(r, "loss_ppm") == 32000]
+        if m8_rows_0 or m8_rows_3:
+            u0 = [fnum(r, "step_up_t80_s") for r in m8_rows_0 if fnum(r, "step_up_t80_s") is not None]
+            u3 = [fnum(r, "step_up_t80_s") for r in m8_rows_3 if fnum(r, "step_up_t80_s") is not None]
+            s0 = f"{median(u0):.1f}s" if u0 else ("n/a" if m8_rows_0 else "-")
+            s3 = f"{median(u3):.1f}s" if u3 else ("n/a" if m8_rows_3 else "-")
+            step_str = f"0%: {s0} / 3.2%: {s3}"
+        else:
+            step_str = "-"
+
         limits.append({
             "mode": p,
             "loss_util_lt_50": loss_50,
             "max_offer_amp": f"{max_amp:.2f}x ({max_amp_scen})" if max_amp > 0 else "-",
             "min_mf_jain": f"{min_jain:.3f}" if min_jain is not None else "-",
             "max_zero_flows": max_zero,
-            "bode_avg_db": f"{mean(bode_g):+.1f} dB" if bode_g else "-",
+            "bode_med_db": bode_str,
+            "step_up_t80": step_str,
         })
     return limits
 
 
+def _save_fig(fig, out_dir: Path, stem: str, written: list[Path]) -> None:
+    for ext in ("png", "svg"):
+        dest = out_dir / f"{stem}.{ext}"
+        fig.savefig(dest, bbox_inches="tight")
+        written.append(dest)
+
+
+def _complex_mean_bode(rows_slice: list[dict[str, Any]]) -> tuple[float | None, float | None]:
+    """Average complex H(jw) across seeds in Cartesian coordinates to avoid phase-wrap bugs."""
+    pts = []
+    for r in rows_slice:
+        glin = fnum(r, "bode_gain_lin")
+        ph = fnum(r, "bode_phase_deg")
+        if glin is not None and ph is not None:
+            rad = math.radians(ph)
+            pts.append((glin * math.cos(rad), glin * math.sin(rad)))
+    if not pts:
+        return (None, None)
+    re = mean(x for x, _ in pts)
+    im = mean(y for _, y in pts)
+    g = math.hypot(re, im)
+    return (20.0 * math.log10(max(g, 1e-6)), math.degrees(math.atan2(im, re)))
+
+
 def render_plots(rows: list[dict[str, Any]], out_dir: Path) -> list[Path]:
-    """Generate 2D Phase Heatmaps, Winner Territory Maps, 2D DCT Spectra, and M7 Bode Plot."""
+    """Generate clean raw-data curve plots (P1, P2, P3, P4, M5, M7 Bode, M8 Step)."""
     try:
         import matplotlib
         matplotlib.use("Agg")
-        import matplotlib.colors as mcolors
-        import matplotlib.patches as mpatches
         import matplotlib.pyplot as plt
+        import matplotlib.ticker as mticker
         import numpy as np
     except Exception:
         return []
 
+    plt.rcParams.update({
+        "font.size": 9.5,
+        "axes.titlesize": 10.2,
+        "axes.titleweight": "bold",
+        "axes.labelsize": 9.2,
+        "legend.fontsize": 8.0,
+        "xtick.labelsize": 8.0,
+        "ytick.labelsize": 8.0,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.grid": True,
+        "grid.linestyle": ":",
+        "grid.alpha": 0.45,
+        "figure.facecolor": "white",
+    })
+
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
-    diagrams = extract_phase_diagrams(rows)
+    passing = [r for r in rows if r.get("status") == "PASS"]
+    solo = [r for r in passing if str(r.get("mode2", "none")) in ("", "none")]
 
-    for diag in diagrams:
-        protos = diag["protos"]
-        xs, ys = diag["xs"], diag["ys"]
-        nx, ny = len(xs), len(ys)
-        ncols = min(4, len(protos))
-        nrows = math.ceil(len(protos) / ncols)
+    # 1. P2: Random Loss Robustness Curve (Util%, QDelay p95, OfferAmp)
+    p2 = [r for r in solo if r.get("matrix") == "P2" and inum(r, "ge_loss_ppm") == 0]
+    if p2:
+        losses = sorted({inum(r, "loss_ppm") for r in p2})
+        rtts = sorted({inum(r, "rtt") for r in p2})
+        protos = ordered_protos({str(r["mode"]) for r in p2})
+        if len(losses) >= 2 and protos:
+            target_rtt = 160 if 160 in rtts else rtts[len(rtts) // 2]
+            x_pos = np.arange(len(losses))
+            x_labels = [f"{lp / 10000:g}%" for lp in losses]
+            step_lbl = 2 if len(losses) > 10 else 1
+            show_idx = sorted({0, len(losses) - 1, *range(1, len(losses), step_lbl)})
 
-        # 1. Faceted 2D Phase Heatmap (Util%)
-        fig, axes = plt.subplots(
-            nrows, ncols,
-            figsize=(max(4.4, 0.52 * nx + 1.4) * ncols, max(3.6, 0.42 * ny + 1.2) * nrows),
-            squeeze=False, dpi=140,
-        )
-        im_ref = None
-        for idx, p in enumerate(protos):
-            ax = axes[idx // ncols][idx % ncols]
-            arr = np.array(diag["util_grids"][p], dtype=float)
-            im_ref = ax.imshow(arr, origin="lower", aspect="auto", cmap="YlGnBu", vmin=0.0, vmax=100.0)
-            ax.set_title(p, fontsize=10, fontweight="bold")
-            ax.set_xticks(range(nx))
-            ax.set_xticklabels(diag["x_ticks"], rotation=45, ha="right", fontsize=7)
-            ax.set_yticks(range(ny))
-            ax.set_yticklabels(diag["y_ticks"], fontsize=7)
-            if idx % ncols == 0:
-                ax.set_ylabel(diag["y_label"], fontsize=8)
-            if idx // ncols == nrows - 1:
-                ax.set_xlabel(diag["x_label"], fontsize=8)
-            if diag["x_has_zero_anchor"]:
-                ax.axvline(0.5, color="white", linestyle="--", linewidth=1.2)
-            if diag["draw_bdp_diagonals"]:
-                for k in range(-ny, nx):
-                    ax.plot([0, nx - 1], [k, k - (nx - 1)], color="white", alpha=0.22, linestyle=":", linewidth=0.8)
-                ax.set_xlim(-0.5, nx - 0.5)
-                ax.set_ylim(-0.5, ny - 0.5)
-            # Annotate cell percentages if grid isn't overly dense
-            if nx <= 12 and ny <= 11:
-                for r_i in range(ny):
-                    for c_i in range(nx):
-                        val = arr[r_i, c_i]
-                        if math.isfinite(val):
-                            txt_c = "white" if val >= 58.0 else "#1a1a1a"
-                            ax.text(c_i, r_i, f"{val:.0f}", ha="center", va="center", color=txt_c, fontsize=6.5)
-        for idx in range(len(protos), nrows * ncols):
-            axes[idx // ncols][idx % ncols].axis("off")
-        fig.suptitle(f"{diag['title']} — Utilization (%)", fontsize=12, fontweight="bold")
-        fig.tight_layout(rect=[0, 0, 0.94, 0.95])
-        if im_ref is not None:
-            cax = fig.add_axes([0.95, 0.12, 0.015, 0.76])
-            fig.colorbar(im_ref, cax=cax, label="Steady-State Utilization (%)")
-        for ext in ("png", "svg"):
-            dest = out_dir / f"heatmap_{diag['slug']}.{ext}"
-            fig.savefig(dest, bbox_inches="tight")
-            written.append(dest)
-        plt.close(fig)
+            fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.4), dpi=150)
+            panels = [
+                ("util_pct", "Steady-State Utilization (%)", (0, 103), False),
+                ("qdelay_p95_ms", "Queueing Delay p95 (ms)", None, False),
+                ("offer_amp", "Offered Load Amplification (x)", None, True),
+            ]
+            for ax, (metric, ylabel, ylim, use_log) in zip(axes, panels):
+                for p in protos:
+                    st = proto_style(p)
+                    ys, ymin, ymax = [], [], []
+                    for lp in losses:
+                        sub_all = [fnum(r, metric) for r in p2 if r["mode"] == p and inum(r, "loss_ppm") == lp]
+                        sub_all = [v for v in sub_all if v is not None]
+                        sub_rtt = [fnum(r, metric) for r in p2 if r["mode"] == p and inum(r, "loss_ppm") == lp and inum(r, "rtt") == target_rtt]
+                        val = _med(sub_rtt)
+                        ys.append(val if val is not None else np.nan)
+                        ymin.append(min(sub_all) if sub_all else np.nan)
+                        ymax.append(max(sub_all) if sub_all else np.nan)
+                    ax.plot(x_pos, ys, **st)
+                    if metric == "util_pct" and len(rtts) > 1 and p in ("sscp-prob", "tcp-bbr"):
+                        ax.fill_between(x_pos, ymin, ymax, color=st["color"], alpha=0.11, lw=0)
+                if 0 in losses:
+                    ax.axvline(0.5, color="#555555", ls="--", lw=1.0, alpha=0.7)
+                ax.set_xticks(show_idx)
+                ax.set_xticklabels([x_labels[i] for i in show_idx], rotation=30, ha="right")
+                ax.set_xlabel("Random Packet Loss (0% anchor | log2 grid)")
+                ax.set_ylabel(ylabel)
+                if ylim:
+                    ax.set_ylim(*ylim)
+                if use_log:
+                    ax.set_yscale("log")
+                    ax.set_yticks([1, 1.5, 2, 3, 5, 10])
+                    ax.yaxis.set_major_formatter(mticker.FormatStrFormatter("%gx"))
+                    ax.set_ylim(0.95, max(3.5, min(20.0, ax.get_ylim()[1])))
 
-        # 2. Winner-Take-All Territory Map (Raw Util vs Quality-Adjusted)
-        if len(protos) >= 2:
-            fig, (ax_u, ax_q) = plt.subplots(
-                1, 2, figsize=(max(11.0, 1.15 * nx + 4.5), max(4.8, 0.52 * ny + 1.8)), dpi=140
-            )
-            for ax, grids, subtitle in [
-                (ax_u, diag["util_grids"], "Throughput Winner (Util %)"),
-                (ax_q, diag["qual_grids"], "Quality-Adjusted Winner (Util / OfferAmp / (1 + Q95/RTT))"),
-            ]:
-                rgba = np.ones((ny, nx, 4), dtype=float)
-                for r_i in range(ny):
-                    for c_i in range(nx):
-                        best_p, best_v = None, -1.0
-                        for p in protos:
-                            v = grids[p][r_i][c_i]
-                            if math.isfinite(v) and v > best_v:
-                                best_v, best_p = v, p
-                        if best_p is not None:
-                            rgb = mcolors.to_rgb(PROTO_COLORS.get(best_p, "#666666"))
-                            alpha = min(1.0, max(0.22, 0.22 + 0.78 * min(best_v, 100.0) / 100.0))
-                            rgba[r_i, c_i, :3] = rgb
-                            rgba[r_i, c_i, 3] = alpha
-                            if nx <= 18 and ny <= 11:
-                                txt_c = "white" if alpha > 0.55 else "#111111"
-                                lbl = f"{PROTO_SHORT.get(best_p, best_p[:4])}\n{best_v:.0f}"
-                                ax.text(c_i, r_i, lbl, ha="center", va="center", color=txt_c,
-                                        fontsize=6.0 if nx > 12 else 6.8, fontweight="bold")
-                ax.imshow(rgba, origin="lower", aspect="auto")
-                ax.set_title(subtitle, fontsize=10, fontweight="bold")
-                ax.set_xticks(range(nx))
-                ax.set_xticklabels(diag["x_ticks"], rotation=45, ha="right", fontsize=7.5)
-                ax.set_yticks(range(ny))
-                ax.set_yticklabels(diag["y_ticks"], fontsize=7.5)
-                ax.set_xlabel(diag["x_label"], fontsize=8.5)
-                ax.set_ylabel(diag["y_label"], fontsize=8.5)
-                if diag["x_has_zero_anchor"]:
-                    ax.axvline(0.5, color="black", linestyle="--", linewidth=1.2)
-            patches = [mpatches.Patch(color=PROTO_COLORS.get(p, "#666666"), label=f"{PROTO_SHORT.get(p, p)} ({p})") for p in protos]
-            fig.legend(handles=patches, loc="lower center", ncol=min(len(protos), 7), fontsize=8, frameon=True)
-            fig.suptitle(f"{diag['title']} — Protocol Territory Map", fontsize=12, fontweight="bold")
-            fig.tight_layout(rect=[0, 0.08, 1, 0.94])
-            for ext in ("png", "svg"):
-                dest = out_dir / f"winner_{diag['slug']}.{ext}"
-                fig.savefig(dest, bbox_inches="tight")
-                written.append(dest)
+            band_note = f"; band: {rtts[0]}-{rtts[-1]} ms" if len(rtts) > 1 else ""
+            axes[0].set_title(f"(a) Utilization (solid: {target_rtt} ms{band_note})")
+            axes[1].set_title(f"(b) Queueing Delay p95 (RTT = {target_rtt} ms)")
+            axes[2].set_title(f"(c) Offered Load Amplification (RTT = {target_rtt} ms)")
+            h, l = axes[0].get_legend_handles_labels()
+            fig.legend(h, l, loc="lower center", ncol=min(len(protos), 7), frameon=True, bbox_to_anchor=(0.5, -0.02))
+            fig.suptitle("P2: Random Loss Robustness (50 Mbps, 1 BDP DropTail)", fontsize=11.5, fontweight="bold", y=1.01)
+            fig.tight_layout(rect=[0, 0.08, 1, 0.96])
+            _save_fig(fig, out_dir, "curve_p2_loss", written)
             plt.close(fig)
 
-        # 3. 2D DCT-II Orthonormal Frequency Spectrum
-        dct_protos = [p for p in protos if p in diag["dct_coeffs"]]
-        if dct_protos:
-            dn_cols = min(4, len(dct_protos))
-            dn_rows = math.ceil(len(dct_protos) / dn_cols)
-            fig, axes = plt.subplots(dn_rows, dn_cols, figsize=(4.0 * dn_cols, 3.6 * dn_rows), squeeze=False, dpi=140)
-            im_d = None
-            all_vals = [math.log10(abs(v) + 1.0) for p in dct_protos for row in diag["dct_coeffs"][p] for v in row]
-            vmax_d = max(all_vals) if all_vals else 1.0
-            for idx, p in enumerate(dct_protos):
-                ax = axes[idx // dn_cols][idx % dn_cols]
-                coeff = np.array(diag["dct_coeffs"][p], dtype=float)
-                mag = np.log10(np.abs(coeff) + 1.0)
-                im_d = ax.imshow(mag, origin="upper", aspect="auto", cmap="magma", vmin=0.0, vmax=vmax_d)
-                st = diag["dct_stats"][p]
-                ax.set_title(
-                    f"{p}\nDC={st['dc_mean']:.1f}% | Ex={st['e_x_pct']:.0f}% Ey={st['e_y_pct']:.0f}% Ec={st['e_couple_pct']:.0f}% Hi={st['e_high_pct']:.1f}%",
-                    fontsize=8.2, fontweight="bold",
-                )
-                ax.set_xlabel("X Spatial Freq u (DCT-II)", fontsize=7.5)
-                ax.set_ylabel("Y Spatial Freq v (DCT-II)", fontsize=7.5)
-            for idx in range(len(dct_protos), dn_rows * dn_cols):
-                axes[idx // dn_cols][idx % dn_cols].axis("off")
-            fig.suptitle(f"{diag['title']} — 2D DCT-II Spectrum (log10(|C|+1))", fontsize=11.5, fontweight="bold")
-            fig.tight_layout(rect=[0, 0, 0.94, 0.94])
-            if im_d is not None:
-                cax = fig.add_axes([0.95, 0.12, 0.015, 0.76])
-                fig.colorbar(im_d, cax=cax, label="log10(|C(u,v)| + 1)")
-            for ext in ("png", "svg"):
-                dest = out_dir / f"dct_{diag['slug']}.{ext}"
-                fig.savefig(dest, bbox_inches="tight")
-                written.append(dest)
+    # 2. P3: Buffer Depth Sensitivity Curve (0.125x -> 16x BDP)
+    p3 = [r for r in solo if r.get("matrix") == "P3" and r.get("qmode") == "droptail"]
+    if p3:
+        qbdps = sorted({round(fnum(r, "qbdp") or 1.0, 4) for r in p3})
+        p3_losses = sorted({inum(r, "loss_ppm") for r in p3})
+        protos = ordered_protos({str(r["mode"]) for r in p3})
+        slices = [lp for lp in (0, 32000) if lp in p3_losses] or p3_losses[:2]
+        if len(qbdps) >= 2 and protos and slices:
+            x_pos = np.arange(len(qbdps))
+            x_labels = [f"{q:g}x" for q in qbdps]
+            n_rows = len(slices)
+            fig, axes = plt.subplots(n_rows, 2, figsize=(12.2, 3.6 * n_rows), dpi=150, sharex=True, squeeze=False)
+            for r_i, lp in enumerate(slices):
+                ltag = f"{lp / 10000:g}% Loss"
+                for c_i, (metric, ylabel, title_s) in enumerate([
+                    ("util_pct", "Steady-State Utilization (%)", f"Utilization — {ltag}"),
+                    ("qdelay_p95_ms", "Queueing Delay p95 (ms)", f"Queueing Delay p95 — {ltag}"),
+                ]):
+                    ax = axes[r_i][c_i]
+                    for p in protos:
+                        ys = []
+                        for qb in qbdps:
+                            sub = [fnum(r, metric) for r in p3 if r["mode"] == p and inum(r, "loss_ppm") == lp and abs((fnum(r, "qbdp") or 0.0) - qb) < 1e-4]
+                            v = _med(sub)
+                            ys.append(v if v is not None else np.nan)
+                        ax.plot(x_pos, ys, **proto_style(p))
+                    ax.set_title(title_s)
+                    ax.set_ylabel(ylabel)
+                    if metric == "util_pct":
+                        ax.set_ylim(0, 103)
+                    else:
+                        ax.set_yscale("symlog", linthresh=10.0)
+                        ax.set_yticks([0, 5, 10, 20, 50, 100, 250, 500, 1000])
+                        ax.yaxis.set_major_formatter(mticker.FormatStrFormatter("%g"))
+                    if r_i == n_rows - 1:
+                        ax.set_xticks(x_pos)
+                        ax.set_xticklabels(x_labels)
+                        ax.set_xlabel("DropTail Queue Depth (x BDP)")
+            h, l = axes[0][0].get_legend_handles_labels()
+            fig.legend(h, l, loc="lower center", ncol=min(len(protos), 7), frameon=True, bbox_to_anchor=(0.5, -0.01))
+            fig.suptitle("P3: Buffer Depth Sensitivity (50 Mbps, RTT = 80 ms)", fontsize=11.5, fontweight="bold", y=0.995)
+            fig.tight_layout(rect=[0, 0.05, 1, 0.96])
+            _save_fig(fig, out_dir, "curve_p3_queue", written)
             plt.close(fig)
 
-    # 4. M7 Control-Theoretic Bode Plot
-    bode_rows = [
-        r for r in rows
-        if r.get("status") == "PASS" and r.get("matrix") == "M7"
-        and fnum(r, "sine_period_s") and fnum(r, "bode_gain_db") is not None
-    ]
-    if bode_rows:
-        fig, (ax_mag, ax_ph) = plt.subplots(2, 1, figsize=(8.5, 6.5), sharex=True, dpi=140)
-        by_p: dict[str, list[tuple[float, float, float]]] = defaultdict(list)
-        for r in bode_rows:
-            tp = fnum(r, "sine_period_s") or 1.0
-            rtt_s = max(0.001, inum(r, "rtt", 100) / 1000.0)
-            fnorm = rtt_s / tp
-            by_p[str(r["mode"])].append((fnorm, fnum(r, "bode_gain_db") or 0.0, fnum(r, "bode_phase_deg") or 0.0))
-        for p in ordered_protos(set(by_p)):
-            agg: dict[float, list[tuple[float, float]]] = defaultdict(list)
-            for fn, gdb, ph in sorted(by_p[p]):
-                agg[round(fn, 6)].append((gdb, ph))
-            xs = sorted(agg)
-            mags = [mean(v[0] for v in agg[x]) for x in xs]
-            phs = [mean(v[1] for v in agg[x]) for x in xs]
-            col = PROTO_COLORS.get(p)
-            ax_mag.plot(xs, mags, marker="o", linewidth=2.0, label=p, color=col)
-            ax_ph.plot(xs, phs, marker="o", linewidth=2.0, label=p, color=col)
-        ax_mag.axhline(-3.0, color="gray", linestyle="--", linewidth=1.0, label="-3 dB")
-        ax_mag.set_xscale("log")
-        ax_mag.set_ylabel("Magnitude |H(jw)| (dB)")
-        ax_mag.set_title("M7 Control-Theoretic Frequency Response (Bode Plot)")
-        ax_mag.grid(True, which="both", linestyle=":", alpha=0.5)
-        ax_mag.legend(fontsize=8, ncol=2)
-        ax_ph.set_xscale("log")
-        ax_ph.set_xlabel("Normalized Frequency f * R0 (cycles / RTT)")
-        ax_ph.set_ylabel("Phase Angle (deg)")
-        ax_ph.grid(True, which="both", linestyle=":", alpha=0.5)
-        fig.tight_layout()
-        for ext in ("png", "svg"):
-            dest = out_dir / f"bode_m7.{ext}"
-            fig.savefig(dest, bbox_inches="tight")
-            written.append(dest)
+    # 3. P1: Bandwidth / BDP Scaling Curve
+    p1 = [r for r in solo if r.get("matrix") == "P1"]
+    if p1:
+        bws = sorted({inum(r, "mbps") for r in p1})
+        rtts = sorted({inum(r, "rtt") for r in p1})
+        p1_losses = sorted({inum(r, "loss_ppm") for r in p1})
+        protos = ordered_protos({str(r["mode"]) for r in p1})
+        if len(bws) >= 2 and protos and p1_losses:
+            show_rtts = [rt for rt in (20, 160) if rt in rtts] or [rtts[len(rtts) // 2]]
+            x_pos = np.arange(len(bws))
+            x_labels = [f"{b}M" if b < 1000 else f"{b / 1000:g}G" for b in bws]
+            fig, axes = plt.subplots(1, len(p1_losses), figsize=(6.2 * len(p1_losses), 4.4), dpi=150, squeeze=False)
+            for c_i, lp in enumerate(p1_losses):
+                ax = axes[0][c_i]
+                for p in protos:
+                    st = proto_style(p)
+                    if len(protos) <= 3 and len(show_rtts) >= 2:
+                        # Virtual SSCP-only view: show both short (20ms dashed) and long (160ms solid) RTT
+                        for rt, ls_ov in [(show_rtts[-1], "-"), (show_rtts[0], "--")]:
+                            ys = [_med([fnum(r, "util_pct") for r in p1 if r["mode"] == p and inum(r, "loss_ppm") == lp and inum(r, "mbps") == bw and inum(r, "rtt") == rt]) for bw in bws]
+                            ax.plot(x_pos, [v if v is not None else np.nan for v in ys],
+                                    color=st["color"], ls=ls_ov, lw=2.2 if (p == "sscp-prob" and ls_ov == "-") else 1.5,
+                                    marker=st["marker"], ms=4.2 if ls_ov == "-" else 3.4,
+                                    alpha=1.0 if ls_ov == "-" else 0.72,
+                                    label=f"{st['label']} ({rt}ms)")
+                    else:
+                        rt = show_rtts[-1]
+                        ys = [_med([fnum(r, "util_pct") for r in p1 if r["mode"] == p and inum(r, "loss_ppm") == lp and inum(r, "mbps") == bw and inum(r, "rtt") == rt]) for bw in bws]
+                        ax.plot(x_pos, [v if v is not None else np.nan for v in ys], **st)
+                ax.set_title(f"Bandwidth Scaling — {lp / 10000:g}% Loss (RTT = {show_rtts[-1]} ms)")
+                ax.set_ylabel("Steady-State Utilization (%)")
+                ax.set_xlabel("Bottleneck Bandwidth (log2)")
+                ax.set_ylim(0, 105)
+                ax.set_xticks(x_pos)
+                ax.set_xticklabels(x_labels, rotation=25 if len(bws) > 6 else 0, ha="right" if len(bws) > 6 else "center")
+            h, l = axes[0][0].get_legend_handles_labels()
+            fig.legend(h, l, loc="lower center", ncol=min(len(l), 6), frameon=True, bbox_to_anchor=(0.5, -0.02))
+            fig.suptitle("P1: Bandwidth / BDP Scaling (1 BDP DropTail)", fontsize=11.5, fontweight="bold", y=1.01)
+            fig.tight_layout(rect=[0, 0.08, 1, 0.96])
+            _save_fig(fig, out_dir, "curve_p1_bw", written)
+            plt.close(fig)
+
+    # 4. P4: Multi-Flow Scaling & Fairness Curve (includes p4-flows-high 64..256 / 1024!)
+    p4 = [r for r in solo if r.get("matrix") == "P4"]
+    if p4:
+        flows_all = sorted({inum(r, "flows", 1) for r in p4})
+        p4_losses = sorted({inum(r, "loss_ppm") for r in p4})
+        protos = ordered_protos({str(r["mode"]) for r in p4})
+        if len(flows_all) >= 2 and protos:
+            x_pos = np.arange(len(flows_all))
+            primary_lp = 32000 if 32000 in p4_losses else p4_losses[0]
+            split_idx = next((i for i, fl in enumerate(flows_all) if fl >= 64), None)
+            fig, axes = plt.subplots(2, 1, figsize=(9.6, 6.8), dpi=150, sharex=True)
+            for r_i, (metric, ylabel, ylim) in enumerate([
+                ("util_pct", "Total Utilization (%)", (0, 105)),
+                ("jain", "Jain Fairness Index", (0, 1.05)),
+            ]):
+                ax = axes[r_i]
+                for p in protos:
+                    ys = [_med([fnum(r, metric) for r in p4 if r["mode"] == p and inum(r, "flows", 1) == fl and inum(r, "loss_ppm") == primary_lp]) for fl in flows_all]
+                    ax.plot(x_pos, [v if v is not None else np.nan for v in ys], **proto_style(p))
+                # Overlay PROB at 0% and 12.8% when present for honest full-range visibility
+                if "sscp-prob" in protos:
+                    for extra_lp, ls_ov in [(0, "--"), (128000, ":")]:
+                        if extra_lp != primary_lp and extra_lp in p4_losses:
+                            ys = [_med([fnum(r, metric) for r in p4 if r["mode"] == "sscp-prob" and inum(r, "flows", 1) == fl and inum(r, "loss_ppm") == extra_lp]) for fl in flows_all]
+                            if any(v is not None for v in ys):
+                                ax.plot(x_pos, [v if v is not None else np.nan for v in ys],
+                                        color=PROTO_STYLE["sscp-prob"]["color"], ls=ls_ov, lw=1.7,
+                                        marker="o", ms=3.5, alpha=0.8,
+                                        label=f"SSCP-PROB ({extra_lp / 10000:g}%)")
+                if split_idx is not None and split_idx > 0:
+                    ax.axvline(split_idx - 0.5, color="#555555", ls="--", lw=1.0, alpha=0.75)
+                ax.set_ylabel(ylabel)
+                ax.set_ylim(*ylim)
+                ax.set_title(f"P4 Multi-Flow — {ylabel} (solid: {primary_lp / 10000:g}% loss)")
+            axes[1].set_xticks(x_pos)
+            axes[1].set_xticklabels([str(f) for f in flows_all])
+            axes[1].set_xlabel("Concurrent Flows N (log2)")
+            h, l = axes[0].get_legend_handles_labels()
+            fig.legend(h, l, loc="lower center", ncol=min(len(l), 5), frameon=True, bbox_to_anchor=(0.5, -0.02))
+            fig.suptitle("P4: Multi-Flow Scaling & Fairness (RTT = 40 ms)", fontsize=11.5, fontweight="bold", y=0.995)
+            fig.tight_layout(rect=[0, 0.06, 1, 0.96])
+            _save_fig(fig, out_dir, "curve_p4_multiflow", written)
+            plt.close(fig)
+
+    # 5. M5: Coexistence Share Curve (A_share % vs Loss % across Queue Types)
+    m5 = [r for r in passing if r.get("matrix") == "M5" and fnum(r, "a_share_pct") is not None]
+    if m5:
+        pairs = sorted({(str(r["mode"]), str(r["mode2"])) for r in m5})
+        q_tokens = sorted({str(r.get("q_token", "")) for r in m5 if r.get("q_token")})
+        m5_losses = sorted({inum(r, "loss_ppm") for r in m5})
+        if len(m5_losses) >= 2 and pairs:
+            q_colors = {"dt:0.25": "#16A085", "dt:1.0": "#0052CC", "dt:4.0": "#C0392B", "fqcodel:4.0": "#E67E22"}
+            ncols = min(3, len(pairs))
+            nrows = math.ceil(len(pairs) / ncols)
+            x_pos = np.arange(len(m5_losses))
+            x_labels = [f"{lp / 10000:g}%" for lp in m5_losses]
+            fig, axes = plt.subplots(nrows, ncols, figsize=(4.8 * ncols, 3.6 * nrows), dpi=150, squeeze=False)
+            for idx, (m1, m2) in enumerate(pairs):
+                ax = axes[idx // ncols][idx % ncols]
+                sub_p = [r for r in m5 if r["mode"] == m1 and r["mode2"] == m2]
+                for qt in q_tokens:
+                    pts = [(x_pos[i], _med([fnum(r, "a_share_pct") for r in sub_p if r.get("q_token") == qt and inum(r, "loss_ppm") == lp]))
+                           for i, lp in enumerate(m5_losses)]
+                    pts = [(xv, yv) for xv, yv in pts if yv is not None]
+                    if pts:
+                        ax.plot([p[0] for p in pts], [p[1] for p in pts],
+                                color=q_colors.get(qt, "#555555"), lw=2.0, marker="o", ms=4.5, label=qt)
+                ax.axhline(50.0, color="#666666", ls="--", lw=1.0, alpha=0.7)
+                ax.set_title(f"{m1} vs {m2}")
+                ax.set_ylim(0, 103)
+                ax.set_xticks(x_pos)
+                ax.set_xticklabels(x_labels)
+                ax.set_xlabel("Random Loss (%)")
+                if idx % ncols == 0:
+                    ax.set_ylabel(f"{m1} Share (%)")
+            for idx in range(len(pairs), nrows * ncols):
+                axes[idx // ncols][idx % ncols].axis("off")
+            h, l = axes[0][0].get_legend_handles_labels()
+            fig.legend(h, l, loc="lower center", ncol=min(len(l), 6), frameon=True, bbox_to_anchor=(0.5, -0.02))
+            fig.suptitle("M5: Cross-Protocol Coexistence Share vs Loss (dashed = 50% fair share)", fontsize=11.5, fontweight="bold", y=1.0)
+            fig.tight_layout(rect=[0, 0.06, 1, 0.96])
+            _save_fig(fig, out_dir, "curve_m5_coex", written)
+            plt.close(fig)
+
+    # 6. M7: Fourier Lock-In Bode Frequency Response (split by loss, single clean RTT/Q slice, complex phase avg)
+    m7 = [r for r in solo if r.get("matrix") == "M7" and fnum(r, "sine_period_s") and fnum(r, "bode_gain_db") is not None]
+    if m7:
+        m7_rtts = sorted({inum(r, "rtt") for r in m7})
+        m7_qs = sorted({str(r.get("q_token", "")) for r in m7})
+        target_rtt = 80 if 80 in m7_rtts else m7_rtts[0]
+        target_q = "dt:1.0" if "dt:1.0" in m7_qs else m7_qs[0]
+        m7_s = [r for r in m7 if inum(r, "rtt") == target_rtt and str(r.get("q_token", "")) == target_q]
+        m7_losses = sorted({inum(r, "loss_ppm") for r in m7_s})
+        periods = sorted({fnum(r, "sine_period_s") or 1.0 for r in m7_s}, reverse=True)
+        protos = ordered_protos({str(r["mode"]) for r in m7_s})
+        if len(periods) >= 2 and protos and m7_losses:
+            x_pos = np.arange(len(periods))
+            rtt_s = target_rtt / 1000.0
+            x_labels = [f"T={t:g}s\n({rtt_s / t:.4g})" for t in periods]
+            ncols = len(m7_losses)
+            fig, axes = plt.subplots(3, ncols, figsize=(6.3 * ncols, 8.4), dpi=150, sharex=True, squeeze=False)
+            for c_i, lp in enumerate(m7_losses):
+                ltag = f"{lp / 10000:g}% Loss"
+                for p in protos:
+                    mags, phs, q95s = [], [], []
+                    for tp in periods:
+                        sub = [r for r in m7_s if r["mode"] == p and inum(r, "loss_ppm") == lp and abs((fnum(r, "sine_period_s") or 0.0) - tp) < 1e-6]
+                        gdb, ph = _complex_mean_bode(sub)
+                        q = _med([fnum(r, "qdelay_p95_ms") for r in sub])
+                        mags.append(gdb if gdb is not None else np.nan)
+                        phs.append(ph if (ph is not None and gdb is not None and gdb > -20.0) else np.nan)
+                        q95s.append(q if q is not None else np.nan)
+                    st = proto_style(p)
+                    axes[0][c_i].plot(x_pos, mags, **st)
+                    axes[1][c_i].plot(x_pos, phs, **st)
+                    axes[2][c_i].plot(x_pos, q95s, **st)
+                axes[0][c_i].axhline(-3.0, color="#666666", ls="--", lw=1.0, label="-3 dB")
+                axes[0][c_i].axhline(0.0, color="#AAAAAA", ls=":", lw=0.9)
+                axes[0][c_i].set_title(f"M7 Bode — {ltag} (RTT = {target_rtt} ms, Q = {target_q})")
+                axes[0][c_i].set_ylim(-65 if lp > 0 else -12, 5.0)
+                axes[1][c_i].set_ylim(-100, 30)
+                axes[1][c_i].axhline(0.0, color="#AAAAAA", ls=":", lw=0.9)
+                if lp > 0:
+                    axes[1][c_i].text(0.02, 0.06, "Phase masked where |H| < -20 dB (collapsed flow)",
+                                      transform=axes[1][c_i].transAxes, fontsize=7.5, color="#666666")
+                axes[2][c_i].set_xticks(x_pos)
+                axes[2][c_i].set_xticklabels(x_labels)
+                axes[2][c_i].set_xlabel("Sinusoid Period T  (Normalized Freq f * R0, cycles/RTT)")
+            q_max = max([axes[2][c].get_ylim()[1] for c in range(ncols)] + [50.0])
+            for c_i in range(ncols):
+                axes[2][c_i].set_ylim(-5, q_max)
+            axes[0][0].set_ylabel("Magnitude |H(jw)| (dB)")
+            axes[1][0].set_ylabel("Phase Lag (deg)")
+            axes[2][0].set_ylabel("Queueing Delay p95 (ms)")
+            h, l = axes[0][0].get_legend_handles_labels()
+            fig.legend(h, l, loc="lower center", ncol=min(len(l), 7), frameon=True, bbox_to_anchor=(0.5, -0.01))
+            fig.suptitle("M7: Dynamic Sinusoidal Bandwidth Tracking (Fourier Lock-In, +/- 50%)", fontsize=11.5, fontweight="bold", y=0.995)
+            fig.tight_layout(rect=[0, 0.04, 1, 0.96])
+            _save_fig(fig, out_dir, "curve_m7_bode", written)
+            plt.close(fig)
+
+    # 7. M8: RFC 9743 Section 7.8-7.9 Step / Transient Response Time-Series
+    m8_bw = [r for r in solo if r.get("matrix") == "M8" and r.get("scenario") == "m8-bw-step" and r.get("step_trace")]
+    if m8_bw:
+        m8_losses = sorted({inum(r, "loss_ppm") for r in m8_bw})
+        protos = ordered_protos({str(r["mode"]) for r in m8_bw})
+        fig, axes = plt.subplots(1, len(m8_losses), figsize=(6.5 * len(m8_losses), 4.4), dpi=150, squeeze=False)
+        for c_i, lp in enumerate(m8_losses):
+            ax = axes[0][c_i]
+            sub_l = [r for r in m8_bw if inum(r, "loss_ppm") == lp]
+            # Draw target capacity step function from first row
+            if sub_l:
+                base_c = float(inum(sub_l[0], "mbps", 100))
+                dur_c = float(inum(sub_l[0], "duration_s", 40))
+                segs = parse_bw_schedule_str(str(sub_l[0].get("bw_schedule", "")))
+                tx, ty = [0.0], [base_c]
+                cur = base_c
+                for tev, rnew in segs:
+                    tx.extend([tev, tev])
+                    ty.extend([cur, rnew])
+                    cur = rnew
+                tx.append(dur_c)
+                ty.append(cur)
+                ax.plot(tx, ty, color="#222222", ls="--", lw=1.4, label="Link Capacity", zorder=1)
+            for p in protos:
+                sub_p = [r for r in sub_l if r["mode"] == p]
+                if not sub_p:
+                    continue
+                # Median across seeds per time bin
+                by_t: dict[float, list[float]] = defaultdict(list)
+                for r in sub_p:
+                    for item in str(r["step_trace"]).split(";"):
+                        if ":" in item:
+                            ts, rs = item.split(":", 1)
+                            by_t[float(ts)].append(float(rs))
+                xs = sorted(by_t)
+                ys = [median(by_t[t]) for t in xs]
+                st = proto_style(p)
+                st["marker"] = ""
+                ax.plot(xs, ys, **st)
+            ax.set_title(f"M8 Bandwidth Step (100M->20M->100M) — {lp / 10000:g}% Loss")
+            ax.set_xlabel("Time (s)")
+            ax.set_ylabel("Delivery Rate (Mbps)")
+            ax.set_ylim(0, 115)
+        h, l = axes[0][0].get_legend_handles_labels()
+        fig.legend(h, l, loc="lower center", ncol=min(len(l), 7), frameon=True, bbox_to_anchor=(0.5, -0.02))
+        fig.suptitle("M8: Bandwidth Step Transient Response (RFC 9743 §7.8-7.9)", fontsize=11.5, fontweight="bold", y=1.01)
+        fig.tight_layout(rect=[0, 0.08, 1, 0.96])
+        _save_fig(fig, out_dir, "curve_m8_step", written)
         plt.close(fig)
 
     return written
@@ -600,7 +785,7 @@ def write_summary_report(
     lines = [
         f"# {title}",
         "",
-        f"- **Spec**: `SSCP-SWEEP-v2` (Unified log2 Phase Grids + 2D DCT-II) | **Total**: `{len(rows)}` | "
+        f"- **Spec**: `SSCP-SWEEP-v2` (Raw-Data Curves + M7 Bode + M8 Step) | **Total**: `{len(rows)}` | "
         f"`PASS={counts['PASS']}`, `FAIL={counts['FAIL']}`, `TIMEOUT={counts['TIMEOUT']}`, "
         f"`INVALID={counts['INVALID']}`, `SKIP={counts['SKIP']}`",
         "",
@@ -621,41 +806,19 @@ def write_summary_report(
             "",
         ]
 
-    # 2D DCT-II Spectral Decomposition Summary
-    diagrams = extract_phase_diagrams(rows)
-    dct_sections = [d for d in diagrams if d["dct_stats"]]
-    if dct_sections:
-        lines += ["## 2D DCT-II Parameter-Space Spectral Decomposition (log2 Grids)", ""]
-        for d in dct_sections:
-            lines += [
-                f"### {d['title']}",
-                "",
-                "| Protocol | Mean Util (DC) | DC Energy % | Pure X-Axis % | Pure Y-Axis % | X*Y Coupling % | High-Freq Cliff % |",
-                "|:---|---:|---:|---:|---:|---:|---:|",
-            ]
-            for p in d["protos"]:
-                st = d["dct_stats"].get(p)
-                if not st:
-                    continue
-                lines.append(
-                    f"| `{p}` | {st['dc_mean']:.1f}% | {st['e_dc_pct']:.1f}% | {st['e_x_pct']:.1f}% | "
-                    f"{st['e_y_pct']:.1f}% | {st['e_couple_pct']:.1f}% | {st['e_high_pct']:.1f}% |"
-                )
-            lines.append("")
-
-    # Operating limits summary
+    # Operating limits summary (raw metrics only)
     limits = compute_operating_limits(rows)
     if limits:
         lines += [
-            "## Operating Limits & Critical Thresholds",
+            "## Operating Limits & Critical Thresholds (Raw Metrics)",
             "",
-            "| Protocol | Intercont Loss (Util < 50%) | Peak OfferAmp | Min Multi-Flow Jain | Max Zero Flows | M7 Bode Avg |",
-            "|:---|:---|:---|---:|---:|---:|",
+            "| Protocol | 160ms Loss (Util < 50%) | Peak OfferAmp | Min Multi-Flow Jain | Max Zero Flows | M7 Bode Med (0% / 3.2%) | M8 Step-Up T80 (0% / 3.2%) |",
+            "|:---|:---|:---|---:|---:|:---|---:|",
         ]
         for lm in limits:
             lines.append(
                 f"| `{lm['mode']}` | {lm['loss_util_lt_50']} | {lm['max_offer_amp']} | "
-                f"{lm['min_mf_jain']} | {lm['max_zero_flows']} | {lm['bode_avg_db']} |"
+                f"{lm['min_mf_jain']} | {lm['max_zero_flows']} | {lm['bode_med_db']} | {lm['step_up_t80']} |"
             )
         lines.append("")
 
@@ -684,10 +847,10 @@ def write_summary_report(
         lines += [
             f"## Matrix {mat}",
             "",
-            "| Scenario | Mode | Flows | Link / RTT / Q | Loss | Steady Mbps (Δ) | Util % | QDelay p95 ms | OfferAmp | Jain | ZeroF | Bode dB / deg | Status |",
-            "|:---|:---|---:|:---|:---|---:|---:|---:|---:|---:|---:|---:|:---:|",
+            "| Scenario | Mode | Flows | Link / RTT / Q | Loss | Steady Mbps (Δ) | Util % | QDelay p95 ms | OfferAmp | Jain | ZeroF | Dynamic (Bode / Step) | Status |",
+            "|:---|:---|---:|:---|:---|---:|---:|---:|---:|---:|---:|:---|:---:|",
         ]
-        for r in sorted(by_matrix[mat], key=lambda x: (str(x.get("scenario")), inum(x, "flows", 1), inum(x, "rtt"), inum(x, "loss_ppm"), inum(x, "ge_loss_ppm"), str(x.get("q_token", "")), fnum(x, "sine_period_s") or 0.0, str(x.get("mode")), str(x.get("mode2", "")))):
+        for r in sorted(by_matrix[mat], key=lambda x: (str(x.get("scenario")), inum(x, "flows", 1), inum(x, "rtt"), inum(x, "loss_ppm"), inum(x, "ge_loss_ppm"), str(x.get("q_token", "")), fnum(x, "sine_period_s") or 0.0, str(x.get("mode")), str(x.get("mode2", "")), inum(x, "seed", 1))):
             m_lbl = r["mode"] if str(r.get("mode2", "none")) in ("", "none") else f"{r['mode']}+{r['mode2']}"
             rtt_s = f"{inum(r, 'rtt')}/{inum(r, 'rtt2')}ms" if inum(r, "rtt2") else f"{inum(r, 'rtt')}ms"
             rev_s = f"/{inum(r, 'rev_mbps')}M" if inum(r, "rev_mbps") and inum(r, "rev_mbps") != inum(r, "mbps") else ""
@@ -702,6 +865,8 @@ def write_summary_report(
                 loss_s += f" + {r['jitter_mode']}({fnum(r, 'jitter_ms') or 0:g}ms)"
             if fnum(r, "sine_period_s"):
                 loss_s += f" + sin({fnum(r, 'sine_period_s'):g}s)"
+            if r.get("bw_schedule"):
+                loss_s += f" + step({r['bw_schedule']})"
 
             mbps_v = fnum(r, "steady_mbps")
             delta_s = ""
@@ -717,19 +882,23 @@ def write_summary_report(
             j_str = f"{jv:.3f}" if (inum(r, "flows", 1) > 1 and jv is not None) else "-"
             zf_str = str(inum(r, "zero_flows")) if inum(r, "flows", 1) > 1 else "-"
             if fnum(r, "bode_gain_db") is not None:
-                bode_str = f"{fnum(r, 'bode_gain_db'):+.1f} / {fnum(r, 'bode_phase_deg'):+.0f}°"
+                dyn_str = f"{fnum(r, 'bode_gain_db'):+.1f}dB / {fnum(r, 'bode_phase_deg'):+.0f}°"
+            elif fnum(r, "step_up_t80_s") is not None or fnum(r, "step_down_t_s") is not None:
+                sd = f"{fnum(r, 'step_down_t_s'):.1f}s" if fnum(r, "step_down_t_s") is not None else "-"
+                su = f"{fnum(r, 'step_up_t80_s'):.1f}s" if fnum(r, "step_up_t80_s") is not None else "-"
+                dyn_str = f"dn:{sd} up:{su}"
             else:
-                bode_str = "-"
+                dyn_str = "-"
             lines.append(
                 f"| {r.get('scenario')} | `{m_lbl}` | {inum(r, 'flows', 1)} | {env} | {loss_s} | "
-                f"{mbps_str} | {util_str} | {qd_str} | {amp_str} | {j_str} | {zf_str} | {bode_str} | **{r.get('status')}** |"
+                f"{mbps_str} | {util_str} | {qd_str} | {amp_str} | {j_str} | {zf_str} | {dyn_str} | **{r.get('status')}** |"
             )
         lines.append("")
 
     if plot_dir is not None:
         plots = render_plots(rows, plot_dir)
         if plots:
-            lines += ["## Generated Phase Heatmaps, Winner Maps, 2D DCT & Bode Plots", ""]
+            lines += ["## Generated Raw-Data Curve Plots", ""]
             for p in sorted(plots):
                 if p.suffix == ".png":
                     lines.append(f"- `{p.name}`")
@@ -743,7 +912,7 @@ def write_summary_report(
 if __name__ == "__main__":
     import argparse
 
-    ap = argparse.ArgumentParser(description="Analyze SSCP-SWEEP-v2 CSV/JSONL and render Heatmaps, Winner Maps, 2D DCT, and Bode plots.")
+    ap = argparse.ArgumentParser(description="Analyze SSCP-SWEEP-v2 CSV/JSONL and render raw-data curve plots.")
     ap.add_argument("input", type=Path, help="summary.csv or results.jsonl")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--baseline", type=Path)
@@ -757,6 +926,7 @@ if __name__ == "__main__":
         with p.open(encoding="utf-8", newline="") as fp:
             return list(csv.DictReader(fp))
 
+    import json
     rows = _load(args.input)
     base_rows = _load(args.baseline) if (args.baseline and args.baseline.exists()) else None
     write_summary_report(args.out, rows, title=args.title, baseline_rows=base_rows,

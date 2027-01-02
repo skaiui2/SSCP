@@ -1,4 +1,4 @@
-"""Declarative SSCP-SWEEP-v1 specification loader and Cartesian expander."""
+"""Declarative SSCP-SWEEP-v2 specification loader and Cartesian expander."""
 from __future__ import annotations
 
 import hashlib
@@ -103,6 +103,7 @@ def expand_profile(
         sine_alpha = float(block.get("sine_alpha", 0.5))
         sine_cycles = int(block.get("sine_cycles", 8))
         sine_warm_cycles = int(block.get("sine_warmup_cycles", 2))
+        bw_schedule = str(block.get("bw_schedule", ""))
         stagger_ms = int(block.get("stagger_ms", 0))
         seeds_all = [int(s) for s in _as_list(spec, block.get("seeds"), [1])]
         rev_mbps_cfg = block.get("rev_mbps")
@@ -191,6 +192,7 @@ def expand_profile(
                     "preserve_order": int(po) if (jitter_mode != "none" and float(j_ms) > 0) else 0,
                     "sine_period_s": float(sine_p),
                     "sine_alpha": sine_alpha if float(sine_p) > 0 else 0.0,
+                    "bw_schedule": bw_schedule,
                     "stagger_ms": stagger_ms,
                     "duration_s": duration_s,
                     "steady_s": steady_s,

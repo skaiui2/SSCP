@@ -68,7 +68,9 @@
       {"matrix": "M5", "scenario": "m5-coex-quick", "pairs": "@W.M_quick", "mbps": [50], "delay_ms": [40], "q": ["dt:1.0", "dt:4.0", "fqcodel:4.0"], "flows": [2], "loss_pct": [0, 3.20], "duration_s": 30, "steady_s": 10, "seeds": [1]},
       {"matrix": "M6", "scenario": "m6-hetero-rtt", "protocols": "@W.P", "mbps": [50], "delay_ms": [10], "delay2_ms": 80, "q": ["dt:1.0"], "flows": [2], "loss_pct": [0, 3.20], "duration_s": 30, "steady_s": 10, "seeds": [1]},
       {"matrix": "M6", "scenario": "m6-rev-narrow", "protocols": "@W.P", "mbps": [80], "rev_mbps": 5, "delay_ms": [20], "q": ["dt:1.0"], "flows": [1], "loss_pct": [0], "duration_s": 20, "steady_s": 6, "seeds": [1]},
-      {"matrix": "M7", "scenario": "m7-bode-quick", "protocols": "@W.P", "mbps": [50], "delay_ms": [40], "q": ["dt:1.0"], "flows": [1], "sine_period_s": [4, 16, 64], "sine_alpha": 0.5, "sine_cycles": 8, "sine_warmup_cycles": 2, "seeds": [1]}
+      {"matrix": "M7", "scenario": "m7-bode-quick", "protocols": "@W.P", "mbps": [50], "delay_ms": [40], "q": ["dt:1.0"], "flows": [1], "sine_period_s": [4, 16, 64], "sine_alpha": 0.5, "sine_cycles": 8, "sine_warmup_cycles": 2, "seeds": [1]},
+      {"matrix": "M8", "scenario": "m8-bw-step", "protocols": "@W.P", "mbps": [100], "bw_schedule": "12000:20,24000:100", "delay_ms": [40], "q": ["dt:1.0"], "flows": [1], "loss_pct": [0, 3.20], "duration_s": 40, "steady_s": 4, "seeds": [1]},
+      {"matrix": "M8", "scenario": "m8-flow-join", "protocols": "@W.P", "mbps": [50], "delay_ms": [40], "q": ["dt:1.0"], "flows": [2], "stagger_ms": 10000, "loss_pct": [0, 3.20], "duration_s": 36, "steady_s": 12, "seeds": [1]}
     ],
     "ns3_full": [
       {"matrix": "P1", "scenario": "p1-bw-rtt", "protocols": "@W.P", "mbps": "@V.B_log", "delay_ms": "@V.d_log", "q": ["dt:1.0"], "flows": [1], "loss_pct": [0, 3.20], "duration_s": 30, "steady_s": 10, "seeds": [1]},
@@ -76,15 +78,17 @@
       {"matrix": "P3", "scenario": "p3-queue-loss", "protocols": "@W.P", "mbps": [50], "delay_ms": [40], "q": "@V.Q_log", "flows": [1], "loss_pct": "@V.L_log", "duration_s": 30, "steady_s": 10, "seeds": [1]},
       {"matrix": "P4", "scenario": "p4-flows-loss", "protocols": "@W.P", "mbps": [80], "delay_ms": [20], "q": ["pkts:256"], "flows": "@W.N_low", "loss_pct": "@V.L_oct", "duration_s": 18, "steady_s": 6, "seeds": [1]},
       {"matrix": "P4", "scenario": "p4-flows-high", "protocols": "@W.P", "mbps": [160], "delay_ms": [20], "q": ["pkts:1024"], "flows": [64, 128, 256], "loss_pct": [0, 3.20], "duration_s": 12, "steady_s": 4, "seeds": [1]},
-      {"matrix": "M1b", "scenario": "m1b-intercont-ge20", "protocols": "@W.P_intercont", "mbps": [50], "delay_ms": [80], "q": ["dt:1.0"], "flows": [1], "ge_loss_pct": "@V.G_log", "ge_burst_ms": 20, "duration_s": 36, "steady_s": 12, "seeds": [1]},
+      {"matrix": "M1b", "scenario": "m1b-intercont-ge20", "protocols": "@W.P_intercont", "mbps": [50], "delay_ms": [80], "q": ["dt:1.0"], "flows": [1], "ge_loss_pct": "@V.G_log", "ge_burst_ms": 20, "duration_s": 36, "steady_s": 12, "seeds": "@W.S"},
       {"matrix": "M2", "scenario": "m2-aqm-highloss", "protocols": "@W.P", "mbps": [50], "delay_ms": [40], "q": ["fqcodel:4.0", "pie:4.0"], "flows": [1], "loss_pct": "@V.L_oct", "duration_s": 30, "steady_s": 10, "seeds": [1]},
-      {"matrix": "M3", "scenario": "m3-jitter-exp", "protocols": "@W.P", "mbps": [80], "delay_ms": [20, 80], "q": ["dt:1.0"], "flows": [1, 4, 16], "jitter_mode": "exp", "jitter_ms": 15, "preserve_order": [0, 1], "duration_s": 24, "steady_s": 8, "seeds": [1]},
+      {"matrix": "M3", "scenario": "m3-jitter-exp", "protocols": "@W.P", "mbps": [80], "delay_ms": [20, 80], "q": ["dt:1.0"], "flows": [1, 4, 16], "jitter_mode": "exp", "jitter_ms": 15, "preserve_order": [0, 1], "duration_s": 24, "steady_s": 8, "seeds": "@W.S"},
       {"matrix": "M3", "scenario": "m3-policer", "protocols": "@W.P", "mbps": [80], "delay_ms": [20], "q": ["policer:16384", "policer:32768", "policer:65536", "policer:131072"], "flows": [1, 4], "duration_s": 24, "steady_s": 8, "seeds": [1]},
       {"matrix": "M5", "scenario": "m5-coex", "pairs": "@W.M", "mbps": [50], "delay_ms": [40], "q": ["dt:0.25", "dt:1.0", "dt:4.0", "fqcodel:4.0"], "flows": [2, 8], "loss_pct": [0, 0.80, 3.20, 12.80], "duration_s": 36, "steady_s": 12, "seeds": [1]},
       {"matrix": "M5", "scenario": "m5-coex-kcp", "pairs": [["sscp-prob", "kcp-nocc"]], "mbps": [50], "delay_ms": [80], "q": ["dt:1.0", "dt:4.0", "fqcodel:4.0"], "flows": [2], "loss_pct": [0, 3.20, 12.80], "duration_s": 36, "steady_s": 12, "seeds": [1]},
       {"matrix": "M6", "scenario": "m6-hetero-rtt", "protocols": "@W.P", "mbps": [50], "delay_ms": [10], "delay2_ms": 80, "q": ["dt:1.0", "dt:4.0", "fqcodel:4.0"], "flows": [2, 8], "loss_pct": [0, 0.80, 3.20, 12.80], "duration_s": 36, "steady_s": 12, "seeds": [1]},
       {"matrix": "M6", "scenario": "m6-rev-impair", "protocols": "@W.P", "mbps": [80], "rev_mbps": 5, "delay_ms": [20, 80], "q": ["dt:1.0"], "flows": [1, 8], "loss_pct": [0, 1.60, 12.80], "duration_s": 24, "steady_s": 8, "seeds": [1]},
-      {"matrix": "M7", "scenario": "m7-bode-full", "protocols": "@W.P", "mbps": [50], "delay_ms": [40, 80], "q": ["dt:1.0", "dt:4.0"], "flows": [1], "loss_pct": [0, 3.20], "sine_period_s": "@V.F_sin", "sine_alpha": 0.5, "sine_cycles": 8, "sine_warmup_cycles": 2, "seeds": [1]}
+      {"matrix": "M7", "scenario": "m7-bode-full", "protocols": "@W.P", "mbps": [50], "delay_ms": [40, 80], "q": ["dt:1.0", "dt:4.0"], "flows": [1], "loss_pct": [0, 3.20], "sine_period_s": "@V.F_sin", "sine_alpha": 0.5, "sine_cycles": 8, "sine_warmup_cycles": 2, "seeds": [1]},
+      {"matrix": "M8", "scenario": "m8-bw-step", "protocols": "@W.P", "mbps": [100], "bw_schedule": "12000:20,24000:100", "delay_ms": [40], "q": ["dt:1.0"], "flows": [1], "loss_pct": [0, 3.20], "duration_s": 40, "steady_s": 4, "seeds": "@W.S"},
+      {"matrix": "M8", "scenario": "m8-flow-join", "protocols": "@W.P", "mbps": [50], "delay_ms": [40], "q": ["dt:1.0"], "flows": [2], "stagger_ms": 10000, "loss_pct": [0, 3.20], "duration_s": 36, "steady_s": 12, "seeds": "@W.S"}
     ],
     "quick": [
       {"matrix": "P2", "scenario": "p2-rtt-loss", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": "@V.d_oct", "q": ["dt:1.0"], "flows": [1], "loss_pct": "@V.L_oct_sub", "duration_s": 15, "steady_s": 5, "seeds": [1]},
@@ -94,21 +98,23 @@
       {"matrix": "P4", "scenario": "p4-flows-clean", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20], "q": ["pkts:256"], "flows": [1, 4, 16, 32], "duration_s": 8, "steady_s": 2, "seeds": [1]},
       {"matrix": "P4", "scenario": "p4-flows-256", "protocols": "@W.P_sscp", "mbps": [320], "delay_ms": [20], "q": ["pkts:1024"], "flows": [64, 128, 256], "duration_s": 6, "steady_s": 2, "seeds": [1]},
       {"matrix": "M6", "scenario": "m6-rev-narrow", "protocols": "@W.P_sscp", "mbps": [80], "rev_mbps": 5, "delay_ms": [20], "q": ["dt:1.0"], "flows": [1], "duration_s": 12, "steady_s": 4, "seeds": [1]},
-      {"matrix": "M7", "scenario": "m7-bode", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": [40], "q": ["dt:1.0"], "flows": [1], "sine_period_s": [4, 16], "sine_alpha": 0.5, "sine_cycles": 8, "sine_warmup_cycles": 2, "seeds": [1]}
+      {"matrix": "M7", "scenario": "m7-bode", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": [40], "q": ["dt:1.0"], "flows": [1], "sine_period_s": [4, 16], "sine_alpha": 0.5, "sine_cycles": 8, "sine_warmup_cycles": 2, "seeds": [1]},
+      {"matrix": "M8", "scenario": "m8-bw-step", "protocols": "@W.P_sscp", "mbps": [100], "bw_schedule": "12000:20,24000:100", "delay_ms": [40], "q": ["dt:1.0"], "flows": [1], "loss_pct": [0, 3.20], "duration_s": 40, "steady_s": 4, "seeds": [1]}
     ],
     "scenarios": [
       {"matrix": "P1", "scenario": "p1-bw-rtt", "protocols": "@W.P_sscp", "mbps": "@V.B_log", "delay_ms": "@V.d_log", "q": ["dt:1.0"], "flows": [1], "loss_pct": [0, 3.20], "duration_s": 24, "steady_s": 8, "seeds": [1]},
-      {"matrix": "P1", "scenario": "p1-bw-rtt", "protocols": "@W.P_sscp", "mbps": [640, 1280], "delay_ms": "@V.d_log", "q": ["dt:1.0"], "flows": [1], "loss_pct": [0, 3.20], "duration_s": 12, "steady_s": 4, "seeds": [1]},
+      {"matrix": "P1", "scenario": "p1-bw-rtt", "protocols": "@W.P_sscp", "mbps": [640, 1280], "delay_ms": "@V.d_log", "q": ["dt:1.0"], "flows": [1], "loss_pct": [0, 3.20], "duration_s": 24, "steady_s": 10, "seeds": [1]},
       {"matrix": "P2", "scenario": "p2-rtt-loss", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": "@V.d_log", "q": ["dt:1.0"], "flows": [1], "loss_pct": "@V.L_log", "duration_s": 24, "steady_s": 8, "seeds": [1]},
       {"matrix": "P3", "scenario": "p3-queue-loss", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": [40], "q": "@V.Q_log", "flows": [1], "loss_pct": "@V.L_log", "duration_s": 24, "steady_s": 8, "seeds": [1]},
       {"matrix": "P4", "scenario": "p4-flows-loss", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20], "q": ["pkts:256"], "flows": "@W.N_low", "loss_pct": "@V.L_oct", "duration_s": 12, "steady_s": 4, "seeds": [1]},
       {"matrix": "P4", "scenario": "p4-flows-high", "protocols": "@W.P_sscp", "mbps": [640], "delay_ms": [20], "q": ["pkts:2048"], "flows": [64, 128, 256, 512, 1024], "loss_pct": [0, 3.20], "duration_s": 6, "steady_s": 2, "seeds": [1]},
-      {"matrix": "M1b", "scenario": "m1b-intercont-ge20", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": [80], "q": ["dt:1.0"], "flows": [1], "ge_loss_pct": "@V.G_log", "ge_burst_ms": 20, "duration_s": 24, "steady_s": 8, "seeds": [1, 7]},
-      {"matrix": "M3", "scenario": "m3-jitter-exp", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20, 80], "q": ["pkts:256"], "flows": [1, 4, 16, 64], "jitter_mode": "exp", "jitter_ms": 15, "preserve_order": [0, 1], "duration_s": 15, "steady_s": 5, "seeds": [7]},
+      {"matrix": "M1b", "scenario": "m1b-intercont-ge20", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": [80], "q": ["dt:1.0"], "flows": [1], "ge_loss_pct": "@V.G_log", "ge_burst_ms": 20, "duration_s": 24, "steady_s": 8, "seeds": "@W.S"},
+      {"matrix": "M3", "scenario": "m3-jitter-exp", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20, 80], "q": ["pkts:256"], "flows": [1, 4, 16, 64], "jitter_mode": "exp", "jitter_ms": 15, "preserve_order": [0, 1], "duration_s": 15, "steady_s": 5, "seeds": "@W.S"},
       {"matrix": "M3", "scenario": "m3-policer", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20], "q": ["policer:16384", "policer:32768", "policer:65536", "policer:131072"], "flows": [1, 4, 16], "duration_s": 15, "steady_s": 5, "seeds": [1]},
       {"matrix": "M6", "scenario": "m6-rev-narrow", "protocols": "@W.P_sscp", "mbps": [80], "rev_mbps": 5, "delay_ms": [20, 80], "q": ["dt:1.0"], "flows": [1, 8, 32], "loss_pct": [0, 1.60, 12.80], "duration_s": 18, "steady_s": 6, "seeds": [1]},
       {"matrix": "M6", "scenario": "m6-rev-sym-loss", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20, 80], "q": ["dt:1.0"], "flows": [1], "loss_pct": [1.60, 6.40, 12.80, 25.60], "rev_sym_loss": true, "duration_s": 24, "steady_s": 8, "seeds": [1]},
-      {"matrix": "M7", "scenario": "m7-bode", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": [40, 80], "q": ["dt:1.0", "dt:4.0"], "flows": [1], "loss_pct": [0, 3.20], "sine_period_s": "@V.F_sin", "sine_alpha": 0.5, "sine_cycles": 8, "sine_warmup_cycles": 2, "seeds": [1]}
+      {"matrix": "M7", "scenario": "m7-bode", "protocols": "@W.P_sscp", "mbps": [50], "delay_ms": [40, 80], "q": ["dt:1.0", "dt:4.0"], "flows": [1], "loss_pct": [0, 3.20], "sine_period_s": "@V.F_sin", "sine_alpha": 0.5, "sine_cycles": 8, "sine_warmup_cycles": 2, "seeds": [1]},
+      {"matrix": "M8", "scenario": "m8-bw-step", "protocols": "@W.P_sscp", "mbps": [100], "bw_schedule": "12000:20,24000:100", "delay_ms": [40], "q": ["dt:1.0"], "flows": [1], "loss_pct": [0, 3.20], "duration_s": 40, "steady_s": 4, "seeds": "@W.S"}
     ],
     "multiflow": [
       {"matrix": "P4", "scenario": "p4-flows-loss", "protocols": "@W.P_sscp", "mbps": [80], "delay_ms": [20], "q": ["pkts:256"], "flows": "@W.N_low", "loss_pct": "@V.L_oct", "duration_s": 12, "steady_s": 4, "seeds": [1]},

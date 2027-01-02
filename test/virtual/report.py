@@ -1,5 +1,15 @@
 import csv
+import sys
+from pathlib import Path
 from statistics import median
+
+_SWEEP_DIR = Path(__file__).resolve().parents[1] / "sweep"
+if str(_SWEEP_DIR) not in sys.path:
+    sys.path.insert(0, str(_SWEEP_DIR))
+try:
+    from analyze_plot import compute_operating_limits as _compute_operating_limits
+except Exception:
+    _compute_operating_limits = None
 
 CC_NAMES = {0: "PROB", 1: "AIMD", 2: "CUBIC"}
 
@@ -133,6 +143,22 @@ def write_report(root, rows, expected=None, baseline_rows=None, baseline_label="
 
     base_cases = {}
     base_envs = {}
+    if _compute_operating_limits is not None and any(r.get("mode") for r in rows):
+        limits = _compute_operating_limits(rows)
+        if limits:
+            lines += [
+                "## Operating Limits & Critical Thresholds (Raw Metrics)",
+                "",
+                "| Protocol | 160ms Loss (Util < 50%) | Peak OfferAmp | Min Multi-Flow Jain | Max Zero Flows | M7 Bode Med (0% / 3.2%) | M8 Step-Up T80 (0% / 3.2%) |",
+                "|:---|:---|:---|---:|---:|:---|---:|",
+            ]
+            for lm in limits:
+                lines.append(
+                    f"| `{lm['mode']}` | {lm['loss_util_lt_50']} | {lm['max_offer_amp']} | "
+                    f"{lm['min_mf_jain']} | {lm['max_zero_flows']} | {lm['bode_med_db']} | {lm['step_up_t80']} |"
+                )
+            lines.append("")
+
     if baseline_rows:
         for b in baseline_rows:
             base_cases[case_key(b)] = b

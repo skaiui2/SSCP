@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: ['main']
   schedule:
-    # Daily 02:00 Beijing time (18:00 UTC) — runs full SSCP-SWEEP-v1 ns-3 + virtual matrices
+    # Daily 02:00 Beijing time (18:00 UTC) — runs full SSCP-SWEEP-v2 ns-3 + virtual matrices
     - cron: '0 18 * * *'
   workflow_dispatch:
     inputs:
@@ -16,7 +16,7 @@ on:
         default: full
         options: [full, fast]
       profile:
-        description: Virtual network sweep profile (SSCP-SWEEP-v1)
+        description: Virtual network sweep profile (SSCP-SWEEP-v2)
         type: choice
         default: scenarios
         options: [scenarios, multiflow, quick]
@@ -26,10 +26,10 @@ on:
         default: all
         options: [all, both, aimd, cubic, prob]
       ns3_profile:
-        description: ns-3 cross-protocol profile (auto = quick on push/PR, full on daily schedule)
+        description: ns-3 cross-protocol profile (auto = full on push/PR/schedule)
         type: choice
         default: auto
-        options: [auto, quick, full, none]
+        options: [auto, full, quick, none]
       baseline_ref:
         description: Optional git tag/commit for side-by-side WAN baseline (e.g. v4.0)
         type: string
@@ -455,7 +455,7 @@ jobs:
           }, indent=2) + "\n", encoding="utf-8")
           PY
 
-      - name: Run deduplicated quick network sweep (SSCP-SWEEP-v1)
+      - name: Run deduplicated quick network sweep (SSCP-SWEEP-v2)
         shell: bash
         env:
           CC: ${{ inputs.cc || 'all' }}
@@ -477,7 +477,7 @@ jobs:
           retention-days: 7
 
   sweep:
-    name: Full Virtual Sweep SSCP-SWEEP-v1 (shard ${{ matrix.shard }}/8)
+    name: Full Virtual Sweep SSCP-SWEEP-v2 (shard ${{ matrix.shard }}/8)
     if: ${{ inputs.scope != 'fast' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -495,7 +495,7 @@ jobs:
           cmake -S test -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target sscp_virtual -j2
 
-      - name: Sweep configured network environments (SSCP-SWEEP-v1)
+      - name: Sweep configured network environments (SSCP-SWEEP-v2)
         shell: bash
         env:
           PROFILE: ${{ inputs.profile || 'scenarios' }}
@@ -721,7 +721,7 @@ jobs:
   ns3-quick:
     name: ns-3 Cross-Protocol Quick (shard ${{ matrix.shard }}/6)
     needs: [ns3-sdk]
-    if: ${{ inputs.scope != 'fast' && (inputs.ns3_profile || 'auto') != 'none' && ((github.event_name != 'schedule' && (inputs.ns3_profile || 'auto') == 'auto') || inputs.ns3_profile == 'quick') }}
+    if: ${{ inputs.scope != 'fast' && inputs.ns3_profile == 'quick' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -747,7 +747,7 @@ jobs:
             -DSSCP_KCP_DIR="$HOME/.cache/ns3-3.45-sdk/kcp"
           cmake --build build-ns3 --target sscp_ns3_bench -j4
 
-      - name: Run ns-3 SSCP-SWEEP-v1 quick shard
+      - name: Run ns-3 SSCP-SWEEP-v2 quick shard
         shell: bash
         run: |
           set -euo pipefail
@@ -772,7 +772,7 @@ jobs:
   ns3-full:
     name: ns-3 Cross-Protocol Full Matrix (shard ${{ matrix.shard }}/12)
     needs: [ns3-sdk]
-    if: ${{ inputs.scope != 'fast' && (inputs.ns3_profile || 'auto') != 'none' && ((github.event_name == 'schedule' && (inputs.ns3_profile || 'auto') == 'auto') || inputs.ns3_profile == 'full') }}
+    if: ${{ inputs.scope != 'fast' && (inputs.ns3_profile || 'auto') != 'none' && (inputs.ns3_profile || 'auto') != 'quick' }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     strategy:
@@ -798,7 +798,7 @@ jobs:
             -DSSCP_KCP_DIR="$HOME/.cache/ns3-3.45-sdk/kcp"
           cmake --build build-ns3 --target sscp_ns3_bench -j4
 
-      - name: Run ns-3 SSCP-SWEEP-v1 full shard
+      - name: Run ns-3 SSCP-SWEEP-v2 full shard
         shell: bash
         run: |
           set -euo pipefail
@@ -902,7 +902,7 @@ jobs:
           merge-multiple: true
           path: ns3-shards
 
-      - name: Setup matplotlib environment for Radar and Bode plots
+      - name: Setup matplotlib environment for Raw-Data Curve and Bode plots
         shell: bash
         run: |
           set -euo pipefail
@@ -1387,7 +1387,7 @@ jobs:
 
           append_md("Linux netns Cross-Protocol Arena", "arena/report.md")
           append_md("ns-3 Step-0 Physical Calibration (C1-C5)", "ns3-cal/report.md")
-          append_md("ns-3 Cross-Protocol Sweep (SSCP-SWEEP-v1)", "ns3/report.md")
+          append_md("ns-3 Cross-Protocol Sweep (SSCP-SWEEP-v2)", "ns3/report.md")
 
           text = "\n".join(parts) + "\n"
           max_bytes = 900 * 1024

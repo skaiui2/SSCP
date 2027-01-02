@@ -18,7 +18,12 @@ from report import write_report
 SWEEP_DIR = Path(__file__).resolve().parents[1] / "sweep"
 if str(SWEEP_DIR) not in sys.path:
     sys.path.insert(0, str(SWEEP_DIR))
-from analyze_plot import compute_bode_from_series, render_plots  # noqa: E402
+from analyze_plot import (  # noqa: E402
+    compute_bode_from_series,
+    compute_step_from_series,
+    effective_bw_mbps,
+    render_plots,
+)
 from spec_loader import CC_NAME_MAP, SSCP_MODE_TO_CC, expand_profile, shard_cases  # noqa: E402
 
 CC_NAMES = {0: "PROB", 1: "AIMD", 2: "CUBIC"}
@@ -112,7 +117,7 @@ if config.get("spec_version") in ("SSCP-SWEEP-v1", "SSCP-SWEEP-v2"):
             "jitter_mode": c["jitter_mode"],
             "jitter_ms": int(round(c["jitter_ms"])),
             "preserve_order": c["preserve_order"],
-            "bw_schedule": "",
+            "bw_schedule": c.get("bw_schedule", ""),
             "bw_period_ms": 0,
             "sine_period_s": c["sine_period_s"],
             "sine_period_ms": int(round(c["sine_period_s"] * 1000)),
@@ -123,12 +128,13 @@ if config.get("spec_version") in ("SSCP-SWEEP-v1", "SSCP-SWEEP-v2"):
             "steady_s": c["steady_s"],
             "flows": c["flows"],
             "seed": c["seed"],
+            "id": c["id"],
             "require_zero_rto": False,
         })
     if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
         parser.error("Invalid shard index/count")
     total_cases = len(cases)
-    cases = shard_cases([dict(c, id=f"{i}") for i, c in enumerate(cases)], args.shard_index, args.shard_count)
+    cases = shard_cases(cases, args.shard_index, args.shard_count)
 else:
     fields = ("mbps", "delay_ms", "loss_ppm", "bytes", "seconds", "flows", "seed",
               "queue_packets", "queue_bytes", "queue_ms", "policer_burst",
@@ -261,6 +267,8 @@ def run(case):
         command += ["--bw-schedule", str(bwsched)]
         if bwper:
             command += ["--bw-period-ms", str(bwper)]
+        if not sine_ms:
+            command += ["--series-csv", str(series_csv)]
     if ge_loss_ppm:
         command += ["--ge-loss-ppm", str(ge_loss_ppm), "--ge-burst-ms", str(ge_burst_ms)]
     if rev_mbps != rate:
@@ -347,6 +355,18 @@ def run(case):
             float(sine_ms) / 1000.0, float(steady_s), float(seconds),
         )
         row.update(bode)
+        if bode["bode_gain_lin"] is None:
+            row["status"] = "INVALID"
+            failures.append("bode_demod_failed")
+
+    if bwsched and row["status"] == "PASS":
+        step = compute_step_from_series(
+            series_csv, float(rate), str(bwsched), 0, float(seconds),
+        )
+        row.update(step)
+
+    if row["status"] == "PASS" and series_csv.exists():
+        series_csv.unlink(missing_ok=True)
 
     row["success"] = (row["status"] == "PASS")
     row["failure_reason"] = ", ".join(failures)
@@ -358,7 +378,10 @@ def run(case):
     ms = row.get("simulated_ms", 0)
     retrans = row.get("retrans_packets", 0)
     data_tx = row.get("data_tx_packets", 0)
-    eff_rate = effective_rate_mbps(rate, bwsched, bwper, ms)
+    if bwsched and not bwper and steady_s and seconds > steady_s:
+        eff_rate = effective_bw_mbps(float(rate), str(bwsched), float(steady_s), float(seconds))
+    else:
+        eff_rate = effective_rate_mbps(rate, bwsched, bwper, ms)
     eff_bytes = row.get("received_bytes", 0) if seconds else (size * flows)
     new_pkts = (eff_bytes + 1429) // 1430 if eff_bytes else 0
     row["time_s"] = round(ms / 1000, 3) if ms else 0
